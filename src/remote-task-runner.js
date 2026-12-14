@@ -10,6 +10,7 @@
  *    或中途读取过跨群/不可信消息，自动进入 `tainted` 污染态——硬拦截外部带参链接数据外带，并对跨会话外发强制挂起手机端 `#答` 人工确认。
  */
 import { executeRoutedTask, normalizeTaskModel, remoteCatalog, taskEffort, taskSelection } from './remote-task-cli.js';
+import { deliverTaskFile } from './remote-task-file.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -858,6 +859,7 @@ export function createRemoteTaskRunner({
       throw err;
     }
     const action = String(payload.action || 'status').trim();
+    if (task.fileMode && action !== 'ask_owner') throw new Error('附件任务禁止读写其他会话');
 
     if (action === 'status') {
       const contacts = await collectContacts({ fetchLive: false });
@@ -1028,13 +1030,17 @@ export function createRemoteTaskRunner({
 
   async function runTaskLifecycle(task) {
     const { originKey, platform } = task;
-    const streamFirstBubble = getCfg()?.remoteTask?.streamFirstBubble !== false;
+    const streamFirstBubble = !task.fileMode && getCfg()?.remoteTask?.streamFirstBubble !== false;
 
     let firstBubbleSent = false;
     let streamedRawPrefix = '';
     let sentWaitingApprovalHint = false;
 
     try {
+      if (task.fileMode && (platform !== 'qq' || !api || !getBot()?.call)) {
+        throw new Error('成品附件需要 QQ 和 AGY CLI');
+      }
+      if (task.fileMode && !task.taskText) throw new Error('请在 --file 后填写任务，例如生成九九乘法表 HTML');
       if (api) {
         const catalog = await remoteCatalog(api);
         if (task.turnState.aborted) return;
@@ -1116,13 +1122,19 @@ export function createRemoteTaskRunner({
         return;
       }
 
+      let deliveredName;
+      if (task.fileMode) {
+        deliveredName = await deliverTaskFile(task, getBot(), redactSensitiveText,
+          () => isAuthorizedAdmin({userId:task.userId, channel:platform}) && !task.revoked);
+        if (task.turnState.aborted) return;
+      }
       task.status = 'completed';
       task.finishedAt = Date.now();
       task.tokenExpiresAt = Date.now() + TASK_TOKEN_AFTER_DONE_GRACE_MS;
       task.timings = res?.timings || null;
       if (res?.conversationId) task.conversationId = res.conversationId;
 
-      let finalBody = String(res?.response ?? '');
+      let finalBody = deliveredName ? `✅ [${task.taskId}] 已上传成品文件 ${deliveredName}` : String(res?.response ?? '');
       if (streamedRawPrefix && finalBody.startsWith(streamedRawPrefix)) {
         finalBody = finalBody.slice(streamedRawPrefix.length);
       } else if (firstBubbleSent && finalBody.includes('||')) {
@@ -1149,6 +1161,10 @@ export function createRemoteTaskRunner({
       log(`[remote-task] 任务 ${task.taskId} 执行失败: ${task.error}`);
       await sendDirectIm(originKey, `❌ 远程任务 [${task.taskId}] 执行失败：${task.error}`, task);
     } finally {
+      if (task.delivery) {
+        await fs.promises.rm(task.delivery.cwd, { recursive: true, force: true }).catch(() => log('[remote-task] 清理附件工作区失败'));
+        delete task.delivery;
+      }
       for (const rec of pendingDecisionsById.values()) {
         if (rec.taskId !== task.taskId) continue;
         rec.status = 'cancelled';
@@ -1186,13 +1202,16 @@ export function createRemoteTaskRunner({
 
     const now = Date.now();
     const timeoutMs = Number(getCfg()?.remoteTask?.timeoutMs) || DEFAULT_TASK_TIMEOUT_MS;
+    const fileFlag = /^--file(?:\s+|$)/i;
+    const instruction = String(taskText ?? '').trim();
     const task = {
       taskId,
       taskToken,
       originKey,
       platform,
       userId: String(userId ?? ''),
-      taskText: String(taskText ?? '').trim(),
+      taskText: instruction.replace(fileFlag, ''),
+      fileMode: fileFlag.test(instruction),
       model,
       effort: modelOverride ? '' : taskEffort(getCfg()?.remoteTask?.effort),
       status: 'running',

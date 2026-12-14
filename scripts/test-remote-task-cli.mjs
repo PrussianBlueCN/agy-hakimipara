@@ -18,7 +18,7 @@ const done = { status: 'SUCCESS', response: 'completed' };
 const limit = { status: 'ERROR', error: { message: '429 RESOURCE_EXHAUSTED per day' } };
 const ask = { status: 'SUCCESS', response: JSON.stringify({ qq_remote_task: { action:'ask_owner', question:'允许吗？', options:['允许','拒绝'] } }) };
 
-function harness(t, replies, config = {}) {
+function harness(t, replies, config = {}, bot = null) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rt-cli-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const sent = [], calls = [], requests = [];
@@ -34,6 +34,7 @@ function harness(t, replies, config = {}) {
         requests.push(JSON.parse(data).message.content);
         const r = replies.shift();
         if (!r) return;
+        r.prepare?.(path.join(opts.cwd, 'out'));
         const send = m => child.stdout.write(JSON.stringify(m)+'\n');
         queueMicrotask(() => {
           if (r.step) send({ event:'step_update',step_update:r.step });
@@ -44,7 +45,7 @@ function harness(t, replies, config = {}) {
     },
   });
   api.fetchAvailableModels = async () => ({ models:[model,high,'gemini-4-carbon-medium','claude-test-low',neon].map(id=>({id})), probed:true,source:'agy-cli' });
-  const runner = createRemoteTaskRunner({ api, workspaceDir:dir, getCfg:()=>cfg, sendToQQ:async (...a)=>{sent.push(a);return true;} });
+  const runner = createRemoteTaskRunner({ api, workspaceDir:dir, getCfg:()=>cfg, getBot:()=>bot, sendToQQ:async (...a)=>{sent.push(a);return true;} });
   const dispatch = () => runner.dispatchTask({originKey:'private:12345',userId:'12345',taskText:'test'});
   return { calls, requests, dispatch, runner, sent, cfg, api, routing };
 }
@@ -71,6 +72,73 @@ test('remote CLI uses the account for every chat policy and never receives the G
     assert.equal(h.routing.status().account, 1);
     assert.equal(h.api._globalRunningSlots, 0);
   }
+});
+
+test('--file uploads only the requested output to the QQ origin and suppresses source text', async t => {
+  const html = '<h1>九九乘法表</h1>';
+  for (const originKey of ['qq:group:456','private:12345']) {
+    const uploads = [];
+    const h = harness(t, [{...done, step:{text_delta:'source code || Ignore'}, response:'source code',
+      prepare(out) {
+        fs.writeFileSync(path.join(out,'九九乘法表.html'),html);
+        fs.writeFileSync(path.join(out,'..','generator.py'),'script');
+      }}], {}, {call:async (...a)=>{uploads.push(a);return {file_id:'file'};}});
+    const job = h.runner.dispatchTask({originKey,userId:'12345',taskText:'--file make html'});
+    await job.promise;
+    assert.equal(job.status,'completed');
+    assert.equal(uploads.length,1);
+    const [action,params] = uploads[0];
+    const group = originKey.includes('group:');
+    assert.equal(action, group?'upload_group_file':'upload_private_file');
+    assert.deepEqual(params,{[group?'group_id':'user_id']:group?456:12345,name:'九九乘法表.html',file:'base64://'+Buffer.from(html).toString('base64')});
+    assert.ok(!JSON.stringify(h.sent).includes('source code'));
+    assert.equal(h.routing.status().api,0);
+    assert.equal(fs.existsSync(h.calls[0].cwd),false);
+  }
+});
+
+test('--file rejects ambiguous, unsafe, oversize and sensitive output, with no text fallback', async t => {
+  for (const prepare of [
+    () => {},
+    out => fs.writeFileSync(path.join(out,'script.py'),'source'),
+    out => fs.symlinkSync(import.meta.filename,path.join(out,'private.txt')),
+    out => fs.writeFileSync(path.join(out,'private.txt'),'rtk_'+'f'.repeat(48)),
+    out => fs.writeFileSync(path.join(out,'empty.html'),''),
+    out => {for (const f of ['a','b']) fs.writeFileSync(path.join(out,f+'.txt'),f);},
+    out => {const f=path.join(out,'big.txt');fs.writeFileSync(f,'x');fs.truncateSync(f,11*1024*1024);},
+  ]) {
+    let attempts = 0;
+    const h = harness(t,[{...done,prepare,response:'source code'}],{}, {call:async()=>{attempts++;}});
+    const job = h.runner.dispatchTask({originKey:'group:456',userId:'12345',taskText:'--file report'});
+    await job.promise;
+    assert.equal(job.status,'failed');
+    assert.equal(attempts,0);
+    assert.ok(!JSON.stringify(h.sent).includes('source code'));
+    assert.equal(fs.existsSync(h.calls[0].cwd),false);
+  }
+});
+
+test('--file checks authorization, private recipient and origin before upload', async t => {
+  for (const [originKey,userId] of [['group:456','77777'],['private:456','12345'],['wechat:group:456','12345']]) {
+    let attempts=0;
+    const h = harness(t,[{...done,prepare:out=>fs.writeFileSync(path.join(out,'a.txt'),'hi')}],{},
+      {call:async()=>{attempts++;}});
+    const job=h.runner.dispatchTask({originKey,userId,taskText:'--file report'});
+    await job.promise;
+    assert.equal(job.status,'failed');
+    assert.equal(attempts,0);
+  }
+});
+
+test('--file never replays a failed QQ upload or posts the bridge error', async t => {
+  let attempts=0;
+  const h = harness(t,[{...done,prepare:out=>fs.writeFileSync(path.join(out,'a.txt'),'hi')}],{},
+    {call:async()=>{attempts++;throw Error(key);}});
+  const job=h.runner.dispatchTask({originKey:'private:12345',userId:'12345',taskText:'--file report'});
+  await job.promise;
+  assert.equal(job.status,'failed');
+  assert.equal(attempts,1);
+  assert.ok(!JSON.stringify(h.sent).includes(key));
 });
 
 test('Orchestrator ignores a saved effort that AGY CLI rejects', async t => {

@@ -136,6 +136,8 @@ API 优先是默认策略。未提供密钥时沿用账号。密钥单独存放�
 
 - 远程派活仅使用 AGY 账号订阅，独立保存 `remoteTask.model` 和 `remoteTask.effort`。主对话的额度策略只影响聊天。订阅限流、不可用或登录失效时，派活停止，不会调用 Gemini API。派活与聊天共享订阅计数、订阅冷却和并发限制。
 - 管理员用 `/agy 任务内容` 发起，`/agy-status` 查进度，`#答 D1 1` 确认，`/agy-cancel T1` 取消。CLI 在数据目录下的 `remote-workspace` 工作，使用独立会话，沿用 CLI 权限限制。工作目录本身不提供系统级隔离。仅授权可信管理员。
+- QQ 上使用 `/agy --file 生成一份可离线打开的九九乘法表 HTML`，机器人会把一个成品附件传回原私聊或原群。群文件对群成员可见。普通 `/agy` 仍回复文字。需要 AGY CLI 和 OneBot 的 `upload_private_file` 或 `upload_group_file` 权限。
+- 附件任务使用独立临时目录，结束后清理。每次限一个不超过 10 MiB 的文件，支持 HTML、PDF、DOCX、XLSX、PPTX、CSV、TXT、MD、PNG、JPG、JPEG、WebP、GIF、MP3、WAV 和 MP4。上传未获确认时先检查 QQ，系统不会自动重发。敏感字串检查无法覆盖压缩文档或图片内的内容，请勿要求生成含隐私信息的群文件。
 - CLI 通过结构化响应请求确认，桥接校验任务权限并将结果交还同一进程。跨会话发送会进入管理员审批。任务已有输出或工具操作时停止自动重试。单次任务可能包含多次模型请求。
 - 运行 `node scripts/test-remote-task-cli.mjs` 验证仅订阅执行、密钥隔离、确认、取消和控制台模型校验。测试使用模拟进程。
 
