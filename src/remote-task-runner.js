@@ -55,7 +55,7 @@ export function normalizeRemoteTaskConfig(raw = {}) {
   return {
     enabled: src.enabled === true,
     model: normModel,
-    effort: taskEffort(src.effort),
+    effort: taskEffort(src.effort, normModel),
     allowWechat: src.allowWechat === true,
     extraAllowedIds,
     streamFirstBubble: src.streamFirstBubble !== false,

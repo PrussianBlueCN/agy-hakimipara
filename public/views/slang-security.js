@@ -691,6 +691,11 @@ function populateTaskModels(r) {
   const suffix = /-(low|medium|high|xhigh|max)$/;
   function refreshEffort(initial) {
     const model = select.value;
+    if (catalog?.orchestratorModels?.includes(model)) {
+      effort.replaceChildren(new Option('由 AGY 分别设置规划和执行强度', ''));
+      effort.disabled = true;
+      return;
+    }
     const family = model.replace(suffix, '');
     const levels = catalog?.efforts || [];
     const available = suffix.test(model)

@@ -6,20 +6,23 @@ import { AGY_ACCEPTED_EFFORT_OPTIONS, buildAgyCliEnv, classifyUpstreamError } fr
 const levelSuffix = /-(low|medium|high|xhigh|max)$/;
 const idPattern = /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,139}$/;
 const legacy = new Set(['pro', 'flash', 'flash_lite']);
+// Orchestrator controls planner and executor levels separately. AGY rejects --effort.
+const isOrchestrator = id => /^gemini-pro-orchestrator(?:-|$)/.test(id);
 
 export function normalizeTaskModel(value) {
   const id = String(value ?? '').trim();
   return idPattern.test(id) ? id : '';
 }
 
-export function taskEffort(value) {
-  return AGY_ACCEPTED_EFFORT_OPTIONS.includes(value) ? value : '';
+export function taskEffort(value, model) {
+  return !isOrchestrator(model) && AGY_ACCEPTED_EFFORT_OPTIONS.includes(value) ? value : '';
 }
 
 export async function remoteCatalog(api) {
   const { models, source, probed } = await api.fetchAvailableModels();
   const ids = models.map(m => m.id).filter(id => normalizeTaskModel(id) && !legacy.has(id));
   return { ids, source, probed: Boolean(probed), policy: 'account-only',
+    orchestratorModels: ids.filter(isOrchestrator),
     next: api.getCircuitStatus().open ? '' : 'account',
     defaultModel: api.defaultModel, efforts: AGY_ACCEPTED_EFFORT_OPTIONS };
 }
@@ -36,6 +39,7 @@ export function taskSelection(catalog, model, effort = '') {
   }
   if (!id || !ids.includes(id)) throw new Error('当前 AGY 清单没有此任务模型，请在远程派活页重新选择');
   if (effort && !taskEffort(effort)) throw new Error('不支持的任务推理强度');
+  if (isOrchestrator(id)) return { model: id, effort: '' };
   if (effort && levelSuffix.test(id)) {
     id = id.replace(levelSuffix, '-' + effort);
     if (!ids.includes(id)) throw new Error('当前模型未提供所选强度');

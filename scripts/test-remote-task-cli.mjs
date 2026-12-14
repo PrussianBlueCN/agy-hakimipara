@@ -13,6 +13,7 @@ import { createRemoteTaskRoutes } from '../src/routes/remote-task.js';
 const key = 'offline-remote-test-secret';
 const model = 'gemini-4-hydrogen-low';
 const high = 'gemini-4-hydrogen-high';
+const neon = 'gemini-pro-orchestrator-neon';
 const done = { status: 'SUCCESS', response: 'completed' };
 const limit = { status: 'ERROR', error: { message: '429 RESOURCE_EXHAUSTED per day' } };
 const ask = { status: 'SUCCESS', response: JSON.stringify({ qq_remote_task: { action:'ask_owner', question:'允许吗？', options:['允许','拒绝'] } }) };
@@ -42,7 +43,7 @@ function harness(t, replies, config = {}) {
       return child;
     },
   });
-  api.fetchAvailableModels = async () => ({ models:[model,high,'gemini-4-carbon-medium','claude-test-low'].map(id=>({id})), probed:true,source:'agy-cli' });
+  api.fetchAvailableModels = async () => ({ models:[model,high,'gemini-4-carbon-medium','claude-test-low',neon].map(id=>({id})), probed:true,source:'agy-cli' });
   const runner = createRemoteTaskRunner({ api, workspaceDir:dir, getCfg:()=>cfg, sendToQQ:async (...a)=>{sent.push(a);return true;} });
   const dispatch = () => runner.dispatchTask({originKey:'private:12345',userId:'12345',taskText:'test'});
   return { calls, requests, dispatch, runner, sent, cfg, api, routing };
@@ -70,6 +71,18 @@ test('remote CLI uses the account for every chat policy and never receives the G
     assert.equal(h.routing.status().account, 1);
     assert.equal(h.api._globalRunningSlots, 0);
   }
+});
+
+test('Orchestrator ignores a saved effort that AGY CLI rejects', async t => {
+  const h = harness(t, [done]);
+  Object.assign(h.cfg.remoteTask, {model:neon, effort:'high'});
+  const job = h.dispatch();
+  await job.promise;
+  assert.equal(job.status, 'completed');
+  assert.equal(job.effort, '');
+  assert.ok(h.calls[0].args.includes(neon));
+  assert.equal(h.calls[0].args.includes('--effort'), false);
+  assert.equal(h.routing.status().api, 0);
 });
 
 test('no API fallback after subscription quota, tool, partial reply or authentication errors', async t => {
@@ -157,6 +170,9 @@ test('panel validates real models and supported effort variants, keeps main sett
   assert.equal(selection.model, model);
   assert.equal(catalog.policy, 'account-only');
   assert.equal(catalog.next, 'account');
+  assert.deepEqual(catalog.orchestratorModels, [neon]);
+  assert.equal((await request({model:neon,effort:'high'})).data.config.effort, '');
+  assert.deepEqual((await request()).data.selection, {model:neon,effort:''});
   assert.ok(catalog.ids.includes('claude-test-low'));
   assert.equal(h.routing.status().policy, 'api-first');
   assert.equal((await request({model:'not-real'})).code,400);
