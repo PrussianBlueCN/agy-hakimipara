@@ -9,6 +9,8 @@ import { ensureRuntimeInitialized, resolveNodeRuntimeExecutable } from '../runti
 import { runSystemDoctor } from '../doctor.js';
 import { probeClientLsSpeedupHealth } from '../client-ls-runner.js';
 import {
+  CUSTOM_UPDATE_NOTICE,
+  requiresManualMerge,
   isSafeGitBranchName,
   normalizeUpdaterConfig,
   resolveUpdaterTarget,
@@ -310,7 +312,8 @@ export function createUsageAndSystemRoutes(ctx) {
             channel: qChannel,
             branch: qBranch,
           });
-          const targetRoot = fs.existsSync(getInstalledPluginDir()) ? getInstalledPluginDir() : CODE_ROOT;
+          const managed = requiresManualMerge(CODE_ROOT);
+          const targetRoot = !managed && fs.existsSync(getInstalledPluginDir()) ? getInstalledPluginDir() : CODE_ROOT;
           const checkRes = await checkPluginUpdate({
             codeRoot: targetRoot,
             repo: target.repo,
@@ -320,6 +323,7 @@ export function createUsageAndSystemRoutes(ctx) {
           });
           sendJson({
             ...checkRes,
+            manualMerge: managed || requiresManualMerge(targetRoot),
             betaEnabled: checkRes.channel === 'beta',
             notifyOwnerQQ: updCfg.notifyOwnerQQ,
             updaterConfig: updCfg,
@@ -413,6 +417,10 @@ export function createUsageAndSystemRoutes(ctx) {
         return true;
       }
       if (req.method === 'POST' && url.pathname === '/api/system/update-apply') {
+        if (requiresManualMerge(CODE_ROOT) || requiresManualMerge(getInstalledPluginDir())) {
+          sendJson({ ok: false, error: CUSTOM_UPDATE_NOTICE }, 409, { safeError: true });
+          return true;
+        }
         if (globalThis.__qqCatUpdateBusy) {
           sendJson({ ok: false, error: '正在执行在线更新，请勿重复点击' }, 409, { safeError: true });
           return true;

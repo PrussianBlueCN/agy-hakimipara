@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -678,4 +679,33 @@ test('BetaUpdater-6: system-proxy 收到响应头后断流 AbortSignal 即时中
   );
   assert.equal(hungChild.timedOut, true);
   assert.equal(hungChild.idleTimedOut, true);
+});
+
+test('custom 分支保留上游检查并在备份或覆盖前拒绝在线更新', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'custom-updater-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  execFileSync('git', ['init', '-q', '-b', 'custom'], { cwd: dir });
+  const dst = path.join(dir, 'separate-install');
+  const handler = createUsageAndSystemRoutes({
+    getCfg: () => ({}), CODE_ROOT: dir, ROOT: dir,
+    getInstalledPluginDir: () => dst,
+    checkPluginUpdate: async ({ codeRoot }) => ({ ok: true, hasUpdate: codeRoot === dir }),
+    performOnlineUpdate: async () => assert.fail('update must not run'),
+  });
+  const call = async (method, action) => {
+    let result;
+    await handler({ method, headers: {} }, {}, new URL('/api/system/update-' + action, 'http://localhost'), {
+      readBody: async () => ({}),
+      sendJson: (body, status = 200) => { result = { body, status }; },
+    });
+    return result;
+  };
+  const check = await call('GET', 'check');
+  assert.equal(check.body.manualMerge, true);
+  assert.equal(check.body.hasUpdate, true);
+  assert.equal((await call('POST', 'apply')).status, 409);
+  await assert.rejects(performOnlineUpdate({ codeRoot: dir, targetPluginDir: dst }), /update:preview/);
+  await assert.rejects(performOnlineUpdate({ codeRoot: dst, targetPluginDir: dir }), /update:preview/);
+  assert.equal(fs.existsSync(dst), false);
+  assert.equal(fs.existsSync(path.join(dir, 'state')), false);
 });

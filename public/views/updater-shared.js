@@ -1059,6 +1059,22 @@ document.getElementById('openExternalBrowser').addEventListener('click', async f
       if (rem.commitDate) remBits.push(new Date(rem.commitDate).toLocaleString('zh-CN', { hour12: false }));
       remoteMetaEl.textContent = remBits.join(' ｜ ') || rem.repo || '';
 
+      if (r.manualMerge) {
+        remoteBranchAvailable = false;
+        applyBtn.disabled = true;
+        applyBtn.textContent = '定制分支 · 手动合并';
+        if (bannerApplyBtn) bannerApplyBtn.hidden = true;
+        currentRemoteUpdateKey = r.hasUpdate ? 'custom:' + rem.shortSha : '';
+        openBtn.classList.toggle('has-update', Boolean(r.hasUpdate));
+        badgeDot.hidden = !r.hasUpdate;
+        btnLabel.textContent = r.hasUpdate ? '上游更新 ' + remVerLabel : 'v' + locDisp + ' · custom';
+        if (bannerTitleEl) bannerTitleEl.textContent = '上游有更新 ' + remVerLabel;
+        if (bannerDescEl) bannerDescEl.textContent = '定制分支已保护。请在服务器运行 npm run update:preview 检查合并冲突。';
+        if (bannerEl) bannerEl.hidden = !r.hasUpdate || readDismissedUpdateKey() === currentRemoteUpdateKey;
+        statusMsgEl.textContent = '已停用覆盖更新。请在服务器运行 npm run update:preview 检查冲突，审核后手动合并。';
+        statusMsgEl.className = 'meta';
+        return;
+      }
       if (r.hasUpdate) {
         currentRemoteUpdateKey = `${isBetaChan ? 'beta' : 'stable'}:${remDisp ? `v${remDisp}` : 'commit'}@${rem.shortSha || ''}`;
         openBtn.classList.add('has-update');

@@ -264,6 +264,17 @@ export function readGitHeadMeta(repoDir) {
   }
 }
 
+export const CUSTOM_UPDATE_NOTICE = 'custom 分支已保护。请运行 npm run update:preview 检查上游冲突，审核后手动合并。';
+
+export function requiresManualMerge(dir = CODE_ROOT) {
+  if (!dir || !fs.existsSync(path.join(dir, '.git'))) return false;
+  const ref = spawnSync('git', ['symbolic-ref', '--quiet', 'HEAD'], {
+    cwd: dir, timeout: 5000, encoding: 'utf8', windowsHide: true,
+  });
+  // A failed Git lookup must not turn a protected checkout into an install target.
+  return ref.status !== 0 || ref.stdout.trim() === 'refs/heads/custom';
+}
+
 /** 获取插件目标安装目录（~/.gemini/config/plugins/agy-hakimipara） */
 export function getInstalledPluginDir() {
   const pluginsRoot = process.env.ANTIGRAVITY_CONFIG_DIR
@@ -1702,6 +1713,10 @@ export async function performOnlineUpdate({
     throw new Error(`非法的更新分支名称：${effectiveBranch}`);
   }
   const dstDir = targetPluginDir ? path.resolve(targetPluginDir) : getInstalledPluginDir();
+
+  if (requiresManualMerge(codeRoot) || requiresManualMerge(dstDir)) {
+    throw new Error(CUSTOM_UPDATE_NOTICE);
+  }
 
   // 安全保护：若当前直接在带有 .git 的本地开发仓库运行且目标也是该开发仓库，检查是否有未提交改动
   if (path.resolve(codeRoot) === dstDir && fs.existsSync(path.join(dstDir, '.git'))) {

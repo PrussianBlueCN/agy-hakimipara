@@ -11,13 +11,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   checkPluginUpdate,
+  requiresManualMerge,
+  CUSTOM_UPDATE_NOTICE,
   getInstalledPluginDir,
   isSafeGitBranchName,
   normalizeUpdaterConfig,
   performOnlineUpdate,
   resolveUpdaterTarget,
 } from '../src/self-updater.js';
-import { resolveDataDir } from '../src/runtime-paths.js';
+import { CODE_ROOT, resolveDataDir } from '../src/runtime-paths.js';
 import { discoverClientLanguageServer, callClientLsRpc } from '../src/client-ls-runner.js';
 
 const args = process.argv.slice(2);
@@ -46,7 +48,12 @@ const target = resolveUpdaterTarget(savedUpdaterCfg, {
   branch: explicitBranch,
 });
 const channelLabel = target.channel === 'beta' ? `🧪 Beta 尝鲜版 (${target.branch})` : `🛡️ 正式版 (${target.branch})`;
-const targetPluginDir = getInstalledPluginDir();
+const managed = requiresManualMerge(CODE_ROOT);
+const targetPluginDir = managed ? CODE_ROOT : getInstalledPluginDir();
+if (managed && !checkOnly) {
+  console.error(CUSTOM_UPDATE_NOTICE);
+  process.exit(1);
+}
 
 try {
   const status = await checkPluginUpdate({
@@ -69,7 +76,9 @@ try {
   console.log(`[update] 远端最新版本: v${status.remote.version || '未知'} (${status.remote.shortSha})${remoteSuffix}`);
 
   if (checkOnly) {
-    if (status.hasUpdate) {
+    if (managed) {
+      console.log(CUSTOM_UPDATE_NOTICE);
+    } else if (status.hasUpdate) {
       console.log('[update] 🔔 发现新版本可用！运行 `npm run update` 即可一键升级。');
     } else if (status.canSwitchToStable) {
       console.log('[update] ↩ 当前运行 Beta 版，运行 `npm run update -- --stable` 可切回正式版。');

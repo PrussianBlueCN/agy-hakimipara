@@ -10,7 +10,7 @@ import { DEFAULT_DOUYIN_CONFIG, createDouyinWatchManager, getBeijingDateParts, n
 import {
   DEFAULT_QZONE_CONFIG, createQzoneClient, filterPublicSafeMemoriesForQzone, normalizeQzoneConfig,
 } from '../qzone-client.js';
-import { checkPluginUpdate, getInstalledPluginDir, normalizeUpdaterConfig, resolveUpdaterTarget } from '../self-updater.js';
+import { checkPluginUpdate, requiresManualMerge, getInstalledPluginDir, normalizeUpdaterConfig, resolveUpdaterTarget } from '../self-updater.js';
 import { discoverClientLanguageServer, callClientLsRpc } from '../client-ls-runner.js';
 import { processVisionBackfillTask } from '../async-vision-backfill.js';
 import { createAutoHealWatchdog } from '../auto-heal-watchdog.js';
@@ -479,7 +479,8 @@ export function createCompanionAndSlowRuntime({
       if (!Number.isSafeInteger(ownerId) || ownerId <= 0 || !bot?.isConnected) return;
       const updCfg = normalizeUpdaterConfig(cfg.updater);
       const target = resolveUpdaterTarget(updCfg);
-      const targetRoot = fs.existsSync(getInstalledPluginDir()) ? getInstalledPluginDir() : CODE_ROOT;
+      const managed = requiresManualMerge(CODE_ROOT);
+      const targetRoot = !managed && fs.existsSync(getInstalledPluginDir()) ? getInstalledPluginDir() : CODE_ROOT;
       const res = await checkPluginUpdate({
         codeRoot: targetRoot,
         repo: target.repo,
@@ -505,7 +506,8 @@ export function createCompanionAndSlowRuntime({
       const msg = [
         headLine,
         summary ? `更新摘要：${summary}` : '',
-        '打开 Antigravity 右侧控制台点击顶部更新横幅即可一键无损热更新（白名单、角色卡与猫猫记忆不会丢失）。',
+        managed ? '定制分支已保护，请在服务器运行 npm run update:preview 检查合并冲突。'
+          : '打开 Antigravity 右侧控制台点击顶部更新横幅即可一键无损热更新（白名单、角色卡与猫猫记忆不会丢失）。',
       ].filter(Boolean).join('\n');
       await bot.call('send_private_msg', { user_id: ownerId, message: msg }, { timeoutMs: 15000 });
       atomicWriteJson(updateNotifyStateFile, {

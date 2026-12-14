@@ -111,6 +111,12 @@ npm start
 1. 在第 3 步确认 **AI 推理引擎**（默认 `自动优先客户端内置引擎 · 免装 CLI`，客户端开启时自动直连内置 Language Server、实时探测当前账号开放的可用模型并静默归档猫猫会话；也可手动切换为纯客户端或 `agy` CLI 模式），在顶部栏选择模型（日常水群推荐轻量省额度的 `Gemini 4 Hydrogen (Low/Medium)` 或 `Gemini 4 Neon`，插件也会自动适配仅开放单一模型的账号）。
 2. 在左侧 **「人格与角色」** 页选择内置角色卡（默认 `星空猫娘`，另含 `小猫`、`傲娇助手` 等），或新建属于你的专属猫猫人设，立刻在群里 `@` 它开聊！
 
+### 维护 custom 分支
+
+`main` 跟踪原作者的 `upstream/main`，`custom` 保存本地定制，推送到自己的 `origin/custom`。在 custom 分支上，控制台仍会检查上游版本，覆盖式更新已停用。
+
+在干净的 custom 工作区运行 `npm run update:preview`，使用 Git 2.38 或更高版本抓取上游 main，列出新增提交并预演合并。预演不会切换分支、改写工作区或部署。检查差异和冲突后，在独立工作区合并并运行 `npm run check` 与 `npm run privacy-scan:history`。审核通过后再更新部署分支。预演通过仅表示 Git 能自动合并，仍需测试。
+
 ### 主对话优先使用 Gemini API
 
 1. 准备 Node.js 22.13 或更新版本，安装依赖后用 `npm start` 启动。API 通道需要支持 `modelProvider` 的本机 `agy` CLI。订阅通道仍使用已登录的 Antigravity 客户端或 CLI，请保持其默认账号认证设置。
