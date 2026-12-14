@@ -1,0 +1,217 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
+import { createConsoleAdminRoutes } from '../src/routes/console-admin.js';
+import { AgyApiClient } from '../src/agy-client.js';
+import { QuotaRouting, nextPacificMidnight } from '../src/quota-routing.js';
+
+const key = 'offline-fake-gemini-key';
+const daily = { error: { message: 'RESOURCE_EXHAUSTED', code: 429, details: ['RequestsPerDayPerProject'] } };
+const ok = { response: 'ok' };
+
+function harness(results, config = {}, envKey = key) {
+  const calls = [], events = [];
+  const routing = new QuotaRouting({ config, envKey });
+  const client = new AgyApiClient({
+    quotaRouting: routing, maxConcurrentTurns: 1, resolveKey: () => 'group:1',
+    routeContext: k => ' history for ' + k,
+    spawnImpl(bin, args, { env }) {
+      calls.push({ args, env });
+      const child = new EventEmitter();
+      child.stdin = new PassThrough();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      const result = results.shift();
+      assert.ok(result, 'unexpected extra attempt');
+      const warm = args.includes('--input-format');
+      child.exitCode = child.signalCode = null;
+      child.kill = () => { child.exitCode = 0; child.emit('close', 0); };
+      queueMicrotask(() => {
+        const send = data => child.stdout.write(JSON.stringify(data) + '\n');
+        send({ event: 'init', conversation_id: 'conv-' + calls.length });
+        if (result.step) send({ event: 'step_update', step_update: result.step });
+        send({ event: 'result', result: { status: result.error ? 'ERROR' : 'SUCCESS', ...result } });
+        if (!warm) child.emit('close', result.error ? 1 : 0);
+      });
+      return child;
+    },
+  });
+  client._muxConsumers.add({ push: envelope => events.push(envelope.payload.event) });
+  const run = (id = 'session') => client._runTurn(client._ensureSessionRecord(id), { promptText: 'hello' });
+  return { run, calls, events, client, routing };
+}
+
+{
+  const { calls, client, run, routing, events } = harness([daily, ok, ok], { model: 'gemini-test' });
+  await run();
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].env.GEMINI_API_KEY, key);
+  assert.ok(calls[0].args.includes('{"modelProvider":"gemini"}'));
+  assert.ok(calls[0].args.includes('gemini-test'));
+  assert.ok(!calls[0].args.join(' ').includes(key));
+  assert.ok(!calls[1].args.includes('--settings'));
+  assert.equal(calls[1].env.GEMINI_API_KEY, undefined);
+  assert.ok(!calls[1].args.includes('--conversation'));
+  assert.ok(calls[1].args.some(a => a.includes('history for group:1')));
+  assert.equal(events.filter(e => e.type === 'turn/start').length, 1);
+  assert.equal(events.at(-1).data.reason.kind, 'completed');
+  assert.equal(events.at(-1).data.turnId, events.find(e => e.type === 'turn/start').data.turnId);
+  assert.equal(client.getCircuitStatus().open, false);
+  const status = routing.status();
+  assert.equal(status.reason, 'daily');
+  assert.equal(status.next, 'account');
+  await run();
+  assert.equal(calls[2].env.GEMINI_API_KEY, undefined);
+  assert.ok(calls[2].args.includes('conv-2'));
+  assert.equal(routing.status(false, status.until).next, 'api');
+  assert.equal(routing.status(false, status.until).api, 0);
+}
+{
+  const h = harness([daily, ok, ok]);
+  h.client.warmPoolEnabled = true;
+  await h.run();
+  assert.ok(!h.calls[0].args.includes('--input-format'));
+  assert.ok(h.calls[1].args.includes('--input-format'));
+  assert.equal(h.calls[1].env.GEMINI_API_KEY, undefined);
+  assert.equal(h.client._warmPool.size, 1);
+  h.routing.configure({ model: 'gemini-test' });
+  await h.run();
+  assert.equal(h.calls[2].env.GEMINI_API_KEY, key);
+  assert.equal(h.client._warmPool.size, 0);
+  assert.equal(h.events.at(-1).data.backend, 'gemini-api');
+  assert.ok(!h.calls[2].args.includes('--conversation'));
+  h.client.closeAllWarmProcesses();
+}
+{
+  const h = harness([daily]);
+  h.client.setBackendMode('client-ls');
+  let usedLs = false;
+  h.client._runTurnViaClientLs = async (session, job) => {
+    usedLs = true;
+    assert.equal(session.conversationId, null);
+    assert.equal(job.route.channel, 'account');
+    assert.ok(job.switched);
+  };
+  await h.run();
+  assert.ok(usedLs);
+}
+{
+  const h = harness([{ error: 'DNS lookup failed' }]);
+  await h.run();
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.routing.status().next, 'api');
+}
+for (const step of [{ step_type: 'tool', state: 'ACTIVE', tool_name: 'qq_send_message' },
+  { step_type: 'assistant', text_delta: 'partial' }]) {
+  const h = harness([{ ...daily, step }]);
+  await h.run();
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.events.at(-1).data.reason.kind, 'error');
+  assert.equal(h.routing.status().next, 'account');
+}
+{
+  const h = harness([{ error: '429 retry in 70s' }, ok], { policy: 'account-first' });
+  await h.run();
+  assert.equal(h.calls[1].env.GEMINI_API_KEY, key);
+  assert.equal(h.client.getCircuitStatus().open, true);
+  assert.equal(h.client.getLiveStatus().quotaRouting.next, 'api');
+}
+{
+  const h = harness([daily, daily]);
+  await h.run();
+  await h.run();
+  assert.equal(h.calls.length, 2);
+  assert.equal(h.client.getLiveStatus().quotaRouting.next, '');
+}
+{
+  const h = harness([ok, ok], { dailyLimit: 1 });
+  await Promise.all([h.run('a'), h.run('b')]);
+  assert.deepEqual(h.calls.map(c => c.env.GEMINI_API_KEY), [key, undefined]);
+  assert.equal(h.routing.status().reason, 'limit');
+}
+{
+  const h = harness([{ error: 'API_KEY_INVALID ' + key }]);
+  await h.run();
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.routing.status().reason, 'auth');
+  assert.ok(!JSON.stringify([h.events, h.client.getLiveStatus()]).includes(key));
+}
+{
+  const h = harness([{ error: '429 retry in 90s' }], { policy: 'api-only' });
+  await h.run();
+  await h.run();
+  assert.equal(h.calls.length, 1);
+  const q = h.routing.status();
+  assert.equal(q.reason, 'rate');
+  assert.ok(q.until - Date.now() > 80000);
+  assert.equal(h.routing.status(false, q.until).next, 'api');
+}
+for (const [policy, envKey] of [['account-only', key], ['api-first', '']]) {
+  const h = harness([ok], { policy }, envKey);
+  await h.run();
+  assert.equal(h.calls[0].env.GEMINI_API_KEY, undefined);
+}
+{
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'quota-routing-'));
+  try {
+    const router = new QuotaRouting({ dir });
+    assert.throws(() => router.configure({ policy: 'api-only' }));
+    assert.throws(() => router.configure({ model: '--invalid' }));
+    assert.throws(() => router.configure({ dailyLimit: -1 }));
+    router.configure({}, key);
+    router.begin('api').fail('429 requests per day');
+    assert.equal(fs.statSync(path.join(dir, 'gemini-api.key')).mode & 0o777, 0o600);
+    const restored = new QuotaRouting({ dir });
+    assert.equal(restored.status().api, 1);
+    assert.equal(restored.status().next, 'account');
+    assert.equal(restored.status().hasKey, true);
+    assert.ok(!JSON.stringify(restored).includes(key));
+    restored.configure({}, '', true);
+    assert.equal(new QuotaRouting({ dir }).status().hasKey, false);
+  } finally { fs.rmSync(dir, { recursive: true }); }
+}
+{
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'quota-admin-'));
+  try {
+    const api = new AgyApiClient({ quotaRouting: new QuotaRouting({ dir }) });
+    api.refreshClientLsStatus = async () => ({ connected: false });
+    let saved = {}, reply, code;
+    const handler = createConsoleAdminRoutes({
+      ROOT: dir, STATE_DIR: dir, api, cfg: { agy: {} }, log: () => {},
+      safeResolveAgyBinary: () => 'agy', checkDsh: async () => {},
+      onebotHealthSnapshot: () => ({}),
+      readConfigObject: () => structuredClone(saved),
+      atomicWriteJson: (_, value) => { saved = value; },
+    });
+    async function request(body, headers = {}) {
+      reply = null;
+      await handler({ method: body ? 'POST' : 'GET', headers }, null,
+        { pathname: body ? '/api/agy/config' : '/api/onebot/config' },
+        { readBody: async () => body, sendJson: (r, c = 200) => { reply = r; code = c; } });
+      assert.ok(reply);
+      assert.ok(!JSON.stringify([saved, reply]).includes(key));
+    }
+    const quotaRouting = { policy: 'api-first', model: 'gemini-test', dailyLimit: 10 };
+    await request({ quotaRouting, geminiApiKey: key }, { 'x-agent-token': 'no' });
+    assert.equal(code, 403);
+    await request({ quotaRouting, geminiApiKey: key });
+    assert.equal(code, 200, reply.error);
+    assert.deepEqual(saved.agy.quotaRouting, quotaRouting);
+    await request({ quotaRouting, geminiApiKey: '' });
+    await request();
+    assert.equal(reply.agy.quotaRouting.hasKey, true);
+    assert.equal(reply.agy.quotaRouting.next, 'api');
+    await request({ quotaRouting, clearGeminiApiKey: true });
+    await request();
+    assert.equal(reply.agy.quotaRouting.hasKey, false);
+    assert.equal(reply.agy.quotaRouting.next, 'account');
+  } finally { fs.rmSync(dir, { recursive: true }); }
+}
+for (const [today, tomorrow] of [
+  ['2026-03-08T08:00Z', '2026-03-09T07:00Z'],
+  ['2026-11-01T07:00Z', '2026-11-02T08:00Z'],
+]) assert.equal(nextPacificMidnight(Date.parse(today)), Date.parse(tomorrow));
+console.log('PASS quota routing, fallback, isolation, guards, caps, recovery, key storage and DST');

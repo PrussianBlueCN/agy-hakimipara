@@ -257,6 +257,36 @@ function collectObFormPayload() {
   };
 }
 
+function renderQuotaStatus(agy, loadFields = false) {
+  const q = agy?.quotaRouting;
+  const el = document.getElementById('quotaStatus');
+  if (!q) {
+    el.textContent = '额度设置不可用，请检查桥接版本';
+    return;
+  }
+  if (loadFields) {
+    const policy = document.getElementById('quotaPolicy');
+    policy.disabled = false;
+    policy.value = q.policy;
+    document.getElementById('quotaModel').value = q.model;
+    document.getElementById('quotaDaily').value = q.dailyLimit;
+  }
+  const reason = { daily: '日配额耗尽', limit: '已达回合上限', rate: '暂时限流', auth: '鉴权失败，请检查密钥' };
+  const key = q.keySource === 'file' ? '已保存密钥' : q.keySource === 'env' ? '使用环境变量' : '未配置密钥';
+  const next = { api: 'Gemini API', account: '订阅' }[q.next] || '暂停';
+  const warning = q.next === 'api' && !agy.binaryExists ? ' · 未找到 agy CLI' : '';
+  const cooldown = q.until ? ' · ' + reason[q.reason] + '，预计 ' + new Date(q.until).toLocaleString() + ' 重试' : '';
+  el.textContent = key + ' · 下一回合 ' + next + ' · 今日 API ' + q.api + ' 回合 / 订阅 ' + q.account + ' 回合' + cooldown + warning;
+  el.className = 'meta' + (warning || q.reason === 'auth' || !q.next ? ' err' : '');
+}
+
+document.getElementById('quotaRefresh').addEventListener('click', async function () {
+  this.disabled = true;
+  try { renderQuotaStatus((await api('/api/onebot/config')).agy); }
+  catch { showConsoleToast('额度读取失败'); }
+  finally { this.disabled = false; }
+});
+
 async function loadOnboardingConfig() {
   try {
     const [r, w] = await Promise.all([api('/api/onebot/config'), api('/api/whitelist')]);
@@ -284,6 +314,7 @@ async function loadOnboardingConfig() {
       }
 
       if (r.agy) {
+        renderQuotaStatus(r.agy, true);
         const modeSel = document.getElementById('obAgyBackendMode');
         const bMode = r.agy.backendMode || 'auto';
         if (modeSel) modeSel.value = bMode;
@@ -824,13 +855,25 @@ document.getElementById('obSaveAgyBinBtn').addEventListener('click', async funct
     const binaryPath = document.getElementById('obAgyBinInput').value.trim();
     const botAgyHomeEnabled = Boolean(document.getElementById('obBotAgyHomeEnabled')?.checked);
     const botAgyHomePath = document.getElementById('obBotAgyHomeInput')?.value?.trim() || '';
+    const policy = document.getElementById('quotaPolicy');
+    const key = document.getElementById('quotaKey');
+    const clear = document.getElementById('quotaClear');
+    if (policy.disabled) throw new Error('请等待额度设置加载完成');
     const r = await api('/api/agy/config', 'POST', {
+      quotaRouting: {
+        policy: policy.value, model: document.getElementById('quotaModel').value.trim(),
+        dailyLimit: Number(document.getElementById('quotaDaily').value),
+      },
+      geminiApiKey: key.value.trim(),
+      clearGeminiApiKey: clear.checked,
       backendMode,
       binaryPath,
       botAgyHomeEnabled,
       botAgyHomePath,
     });
     if (r.ok) {
+      key.value = '';
+      clear.checked = false;
       renderBotAgyHomePanel(r);
       renderAgyEngineBadge(r);
       const syncTip = r.credentialSync?.hasCredentials

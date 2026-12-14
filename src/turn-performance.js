@@ -57,7 +57,7 @@ function categories(t) {
   const model = /^(?:gemini|claude|gpt|flash|pro|opus|sonnet|model)(?:[_.-][a-z0-9]+)*$/i.test(t.model)
     && t.model.length <= 64 && !/\d{6}/.test(t.model) ? t.model : 'other';
   return {
-    backend: ['client-ls', 'agy-cli'].includes(t.backend) ? t.backend : 'unknown',
+    backend: ['client-ls', 'agy-cli', 'gemini-api'].includes(t.backend) ? t.backend : 'unknown',
     model,
     conversation: t.fresh == null ? 'unknown' : t.fresh ? 'first' : 'continued',
     content: ['image', 'text', 'other'].includes(t.content) ? t.content : 'unknown',

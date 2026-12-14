@@ -225,6 +225,7 @@ export function createConfigAndTokenGuard({
           : { ok: true, value: '' };
         const effBotHome = safeHomeCheck.ok ? safeHomeCheck.value : '';
         return {
+          quotaRouting: file.agy?.quotaRouting,
           performance: performanceOptions(file.agy?.performance),
           backendMode: ['auto', 'client-ls', 'agy-cli'].includes(String(file.agy?.backendMode || '').trim())
             ? String(file.agy.backendMode).trim()

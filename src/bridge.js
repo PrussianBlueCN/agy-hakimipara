@@ -3,6 +3,7 @@
 // 支持 NapCatQQ / Lagrange.OneBot / LLOneBot 等任意标准 OneBot v11 机器人框架，
 // 支持反向 WebSocket、正向 WebSocket 与 HTTP API 多模式热切换。
 import fs from 'node:fs';
+import { QuotaRouting } from './quota-routing.js';
 import http from 'node:http';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -420,6 +421,19 @@ async function main() {
   }
 
   const api = new AgyApiClient({
+    quotaRouting: new QuotaRouting({
+      dir: STATE_DIR, config: cfg.agy?.quotaRouting, log, protect: rememberProtectedCredential,
+      envKey: process.env.GEMINI_API_KEY || '',
+    }),
+    routeContext: key => {
+      if (!key || currentMode !== 'reserved2') return '';
+      const st = findSocialV2StateReadOnly(key);
+      if (!st) return '';
+      const guard = resolveEffectiveContextGuard(cfg.agy?.contextGuard, key);
+      const history = buildCarryoverDigestV2(st, guard.carryoverMessages ?? 14);
+      return ['', '【切换推理通道，以下仅供衔接上下文，请勿重复执行已完成操作】',
+        currentRoleHintV2(key), formatInitialPromptV2(key), history].join('\n');
+    },
     backendMode: cfg.agy?.backendMode || 'auto',
     performance: cfg.agy?.performance,
     recordPerformance: (...args) => runtimeMetrics.recordPerformance(...args),
@@ -1347,7 +1361,7 @@ async function main() {
 
   const {
     appendSocialV2Message, appendSocialV2Poke, evaluateWakeTriggerV2, buildV2TargetTokenHeader,
-    compressPrivateSessionSummaryV2, buildWakePromptV2, buildWakeReminderPromptV2,
+    buildCarryoverDigestV2, compressPrivateSessionSummaryV2, buildWakePromptV2, buildWakeReminderPromptV2,
     sendWakePromptV2, cancelReplyCheckV2, scheduleReplyCheckV2, isConversationBusyV2,
     isDirectedWakeReason, isTimerWakeReason, extendPendingMessageMergeV2, scheduleWakeV2,
     replayPendingWakeReasonsV2, setupSleepTimerV2, cancelProactiveCheckV2,
@@ -1683,6 +1697,7 @@ async function main() {
   loadInitialPrompts();
 
   const remoteTaskRunner = createRemoteTaskRunner({
+    api: isAgyBackend ? api : null,
     ROOT,
     stateDir: STATE_DIR,
     workspaceDir: ROOT,

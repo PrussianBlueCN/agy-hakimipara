@@ -1625,7 +1625,7 @@ function renderSidebarServiceMonitor(status) {
       : (useClientLs ? Boolean(agy.clientLsConnected) : (agy.binaryExists !== undefined ? Boolean(agy.binaryExists) : ready)))
     : ready;
   const activeTurns = Number.isFinite(Number(agy.activeTurns)) ? Number(agy.activeTurns) : 0;
-  const engName = isAgy ? (useClientLs ? 'AGY 内置' : 'AGY CLI') : '推理引擎';
+  const engName = agy.quotaRouting?.next === 'api' ? 'Gemini API' : isAgy ? (useClientLs ? 'AGY 内置' : 'AGY CLI') : '推理引擎';
   const engState = engineReady ? 'ok' : 'err';
   const engVal = engineReady ? (activeTurns > 0 ? `思考中 (${activeTurns})` : '运行中') : '未就绪';
   setSidebarMonitorRow('smRowEngine', 'smDotEngine', 'smNameEngine', 'smValEngine', engName, engState, engVal);
@@ -1729,32 +1729,36 @@ function updateOverview(status, modeLabel) {
   const ready = status.dshReady !== undefined ? Boolean(status.dshReady) : Boolean(status.dshConnected);
   if (isAgy) {
     const agy = status.agy || {};
-    const useClientLs = agy.backend === 'client-ls';
+    const apiNext = agy.quotaRouting?.next === 'api';
+    if (agy.quotaRouting && typeof renderQuotaStatus === 'function') renderQuotaStatus(agy);
+    const useClientLs = !apiNext && agy.backend === 'client-ls';
+    const engineName = apiNext ? 'Gemini API' : useClientLs ? '客户端引擎' : 'AGY CLI';
+    const engineModel = (apiNext && agy.quotaRouting.model) || agy.defaultModel;
     const agyReady = agy.engineReady !== undefined
       ? Boolean(agy.engineReady)
       : (useClientLs ? Boolean(agy.clientLsConnected) : (agy.binaryExists !== undefined ? Boolean(agy.binaryExists) : ready));
     const activeTurns = Number.isFinite(Number(agy.activeTurns)) ? Number(agy.activeTurns) : currentActiveTurns;
     updateLiveActiveBadge(activeTurns);
-    if (agy.defaultModel) updateLiveModelChip(agy.defaultModel, agy.defaultEffort);
+    if (engineModel) updateLiveModelChip(engineModel, agy.defaultEffort);
     if (!agyReady) {
       connection.textContent = useClientLs ? '客户端引擎未连接' : 'AGY CLI 未就绪';
       connection.className = 'status-badge offline';
       if (metricDsh) { metricDsh.textContent = '未就绪'; metricDsh.className = 'err'; }
       if (metricDshHint) {
-        metricDshHint.textContent = useClientLs
+        metricDshHint.textContent = apiNext ? 'Gemini API 需要安装支持 API 密钥的 agy CLI' : useClientLs
           ? '请保持 Google Antigravity 客户端窗口开启，或在接入页切换引擎'
           : '未检测到 agy CLI，推荐在「机器人接入」页切换为客户端内置引擎';
       }
     } else if (activeTurns > 0) {
-      connection.textContent = `${useClientLs ? '客户端引擎' : 'AGY CLI'} 思考中 (${activeTurns})`;
+      connection.textContent = `${engineName} 思考中 (${activeTurns})`;
       connection.className = 'status-badge online';
       if (metricDsh) { metricDsh.textContent = `思考中 (${activeTurns})`; metricDsh.className = 'ok'; }
-      if (metricDshHint) metricDshHint.textContent = `${agy.defaultModel || currentLiveModel || 'Antigravity'} · ${activeTurns} 个活跃回合`;
+      if (metricDshHint) metricDshHint.textContent = `${engineModel || currentLiveModel || 'Antigravity'} · ${activeTurns} 个活跃回合`;
     } else {
-      connection.textContent = useClientLs ? '客户端引擎就绪' : 'AGY CLI (Ultra) 就绪';
+      connection.textContent = engineName + ' 就绪';
       connection.className = 'status-badge online';
-      if (metricDsh) { metricDsh.textContent = useClientLs ? '内置引擎就绪' : 'AGY CLI 就绪'; metricDsh.className = 'ok'; }
-      if (metricDshHint) metricDshHint.textContent = `${agy.defaultModel || currentLiveModel || 'Antigravity'} · ${useClientLs ? '免 CLI 直连' : '随时响应'}`;
+      if (metricDsh) { metricDsh.textContent = engineName + ' 就绪'; metricDsh.className = 'ok'; }
+      if (metricDshHint) metricDshHint.textContent = `${engineModel || currentLiveModel || 'Antigravity'} · ${useClientLs ? '免 CLI 直连' : '随时响应'}`;
     }
     if (currentConsolePage === 'live' && !document.hidden && typeof ensureLiveStream === 'function') ensureLiveStream();
   } else {

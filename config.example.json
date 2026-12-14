@@ -2,6 +2,11 @@
   "backend": "agy-cli",
   "agy": {
     "backendMode": "auto",
+    "quotaRouting": {
+      "policy": "api-first",
+      "model": "",
+      "dailyLimit": 0
+    },
     "performance": {
       "metrics": true,
       "adaptiveConcurrency": true,
@@ -82,6 +87,7 @@
   "remoteTask": {
     "enabled": false,
     "model": "pro",
+    "effort": "",
     "allowWechat": false,
     "extraAllowedIds": "",
     "streamFirstBubble": true,

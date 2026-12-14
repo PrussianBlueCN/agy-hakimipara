@@ -311,6 +311,7 @@ export function createConsoleAdminRoutes(ctx) {
           });
           return {
             backendMode: api.backendMode || cfg.agy?.backendMode || 'auto',
+            quotaRouting: live.quotaRouting,
             activeBackend: live.backend || 'client-ls',
             clientLsConnected: Boolean(ls.connected),
             clientLsAddress: ls.address || '',
@@ -1014,6 +1015,14 @@ export function createConsoleAdminRoutes(ctx) {
         botAgyHomePath: normalizedCustomPath,
         botAgyHome: effectiveBotHome,
       };
+      if (body.quotaRouting !== undefined) {
+        try {
+          nextAgy.quotaRouting = api.routing.configure(body.quotaRouting, body.geminiApiKey, body.clearGeminiApiKey === true);
+        } catch (error) {
+          sendJson({ ok: false, error: error.code ? '无法写入本地额度设置，请检查数据目录权限' : error.message }, 400);
+          return true;
+        }
+      }
       if (body.maxConcurrentTurns !== undefined) {
         const nextMax = normalizeMaxConcurrentTurns(body.maxConcurrentTurns, 2);
         nextAgy.maxConcurrentTurns = nextMax;
@@ -1024,6 +1033,7 @@ export function createConsoleAdminRoutes(ctx) {
       file.agy = nextAgy;
       atomicWriteJson(configFile, file);
       if (!cfg.agy || typeof cfg.agy !== 'object') cfg.agy = {};
+      cfg.agy.quotaRouting = nextAgy.quotaRouting;
       cfg.agy.backendMode = nextBackendMode;
       cfg.agy.binaryPath = resolvedBin;
       cfg.agy.botAgyHomeEnabled = nextIsoEnabled;

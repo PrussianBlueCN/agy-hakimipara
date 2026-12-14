@@ -655,8 +655,8 @@ function renderRemoteTaskStatus(cfg, st) {
       ? ` <button type="button" class="small danger" data-rt-cancel="${esc(t.taskId)}" style="padding:1px 7px;font-size:11.5px">中止</button>`
       : '';
     return `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:4px 0;border-bottom:1px solid rgba(127,127,127,.12);flex-wrap:wrap">`
-      + `<span><b>${esc(t.taskId)}</b> [${esc(t.model)}] · <code>${esc(t.originKey)}</code> · ${stText} · ${taintHtml}</span>`
-      + `<span>预热:${esc(t.standbySource || '—')}${stopBtn}</span>`
+      + `<span><b>${esc(t.taskId)}</b> [${esc(t.reportedModel || t.model)}] · <code>${esc(t.originKey)}</code> · ${stText} · ${taintHtml}</span>`
+      + `<span>${esc(t.channel === 'api' ? 'Gemini API' : t.channel === 'account' ? '订阅' : '')} · ${esc(t.backend || t.standbySource || '—')}${stopBtn}</span>`
       + `</div>`;
   }).join('');
   listEl.innerHTML = rowsHtml;
@@ -677,6 +677,43 @@ function renderRemoteTaskStatus(cfg, st) {
   });
 }
 
+function populateTaskModels(r) {
+  const select = document.getElementById('rtModel');
+  const effort = document.getElementById('rtEffort');
+  const hint = document.getElementById('rtRouteHint');
+  if (!select || !effort || !hint) return;
+  const { catalog, selection, config } = r;
+  const ids = catalog ? (catalog.source === 'fallback' ? [] : catalog.ids) : ['pro', 'flash', 'flash_lite'];
+  const chosen = selection?.model || config.model;
+  select.replaceChildren(...ids.map(id => new Option(id, id)));
+  if (!ids.includes(chosen)) select.add(new Option(chosen + '（清单中不可用）', chosen), 0);
+  select.value = chosen;
+  const suffix = /-(low|medium|high|xhigh|max)$/;
+  function refreshEffort(initial) {
+    const model = select.value;
+    const family = model.replace(suffix, '');
+    const levels = catalog?.efforts || [];
+    const available = suffix.test(model)
+      ? levels.filter(level => ids.includes(family + '-' + level)) : ['', ...levels];
+    effort.replaceChildren(...available.map(level => new Option(level || '模型默认', level)));
+    effort.value = model.match(suffix)?.[1] || (initial ? selection?.effort || '' : '');
+    effort.disabled = !ids.includes(model) || !catalog;
+  }
+  select.onchange = () => refreshEffort(false);
+  effort.onchange = () => {
+    if (suffix.test(select.value)) select.value = select.value.replace(suffix, '-' + effort.value);
+  };
+  refreshEffort(true);
+  const engine = r.backend === 'client-ls' ? '桌面客户端' : 'AGY CLI';
+  hint.textContent = !catalog ? '仅使用订阅 · 桌面客户端'
+    : !ids.length ? '未读取到可用的订阅模型，请检查 AGY 登录后重新加载。'
+    : !catalog.next ? '订阅通道冷却中，请稍后再派活。不会切换至 API。'
+    : '仅使用订阅 · ' + engine + '。订阅额度不足时停止任务，不会切换至 API。';
+  for (const el of [document.getElementById('rtPrewarmBtn'), document.getElementById('rtBootPrewarm')?.closest('label')]) {
+    if (el) el.hidden = Boolean(catalog && (catalog.next !== 'account' || r.backend !== 'client-ls'));
+  }
+}
+
 async function loadRemoteTaskPanel({ fillForm = true } = {}) {
   const enabledEl = document.getElementById('rtEnabled');
   if (!enabledEl) return;
@@ -686,8 +723,7 @@ async function loadRemoteTaskPanel({ fillForm = true } = {}) {
     const cfg = r.config || {};
     if (fillForm) {
       enabledEl.checked = cfg.enabled === true;
-      const modelEl = document.getElementById('rtModel');
-      if (modelEl) modelEl.value = ['pro', 'flash', 'flash_lite'].includes(cfg.model) ? cfg.model : 'pro';
+      populateTaskModels(r);
       const extraEl = document.getElementById('rtExtraAllowedIds');
       if (extraEl) extraEl.value = cfg.extraAllowedIds || '';
       const ackEl = document.getElementById('rtAckText');
@@ -699,7 +735,7 @@ async function loadRemoteTaskPanel({ fillForm = true } = {}) {
       const prewarmEl = document.getElementById('rtBootPrewarm');
       if (prewarmEl) prewarmEl.checked = cfg.bootPrewarm !== false;
     }
-    renderRemoteTaskStatus(cfg, r.status || {});
+    renderRemoteTaskStatus({ ...cfg, model: r.selection?.model || cfg.model }, r.status || {});
   } catch {}
 }
 window.loadRemoteTaskPanel = loadRemoteTaskPanel;
@@ -716,14 +752,18 @@ async function saveRemoteTaskConfig({ fromToggle = false } = {}) {
   }
   const payload = {
     enabled: enabledEl.checked,
-    model: document.getElementById('rtModel')?.value || 'pro',
+    model: document.getElementById('rtModel')?.value || '',
+    effort: document.getElementById('rtEffort')?.value || '',
     extraAllowedIds: (document.getElementById('rtExtraAllowedIds')?.value || '').trim(),
     ackText: (document.getElementById('rtAckText')?.value || '').trim(),
     allowWechat: document.getElementById('rtAllowWechat')?.checked === true,
     streamFirstBubble: document.getElementById('rtStreamFirstBubble')?.checked !== false,
     bootPrewarm: document.getElementById('rtBootPrewarm')?.checked !== false,
   };
-  const r = await api('/api/remote-task/config', 'POST', payload);
+  let r;
+  try { r = await api('/api/remote-task/config', 'POST', fromToggle ? { enabled: payload.enabled } : payload); }
+  catch (err) { r = { ok: false, error: err.message }; }
+  if (!r.ok && fromToggle) enabledEl.checked = !enabledEl.checked;
   if (msg) {
     if (r.ok) {
       msg.textContent = r.config?.enabled
@@ -736,7 +776,8 @@ async function saveRemoteTaskConfig({ fromToggle = false } = {}) {
     }
   }
   if (r.ok) {
-    renderRemoteTaskStatus(r.config, r.status || {});
+    if (fromToggle) await loadRemoteTaskPanel();
+    else renderRemoteTaskStatus(r.config, r.status || {});
   }
 }
 
@@ -747,7 +788,7 @@ document.getElementById('rtSaveBtn')?.addEventListener('click', () => {
   void saveRemoteTaskConfig({ fromToggle: false });
 });
 document.getElementById('rtRefreshBtn')?.addEventListener('click', () => {
-  void loadRemoteTaskPanel({ fillForm: false });
+  void loadRemoteTaskPanel();
 });
 document.getElementById('rtPrewarmBtn')?.addEventListener('click', async () => {
   const msg = document.getElementById('rtSaveMsg');

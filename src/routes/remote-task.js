@@ -8,6 +8,7 @@
  * - POST /api/remote-task/prewarm    : 手动触发备用任务会话预热
  * - POST /api/remote-task/cancel     : 从控制台一键中止运行中的远程任务
  */
+import { remoteCatalog, taskSelection } from '../remote-task-cli.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { refreshClientLsOnebotMcp } from '../client-ls-runner.js';
@@ -53,9 +54,15 @@ export function createRemoteTaskRoutes(ctx) {
 
     if (req.method === 'GET' && url.pathname === '/api/remote-task/config') {
       const liveCfg = typeof ctx.getCfg === 'function' ? ctx.getCfg() : (ctx.cfg || {});
+      const config = normalizeRemoteTaskConfig(liveCfg?.remoteTask);
+      const catalog = ctx.api?.routing ? await remoteCatalog(ctx.api) : null;
+      let selection = null;
+      if (catalog) {
+        try { selection = taskSelection(catalog, config.model, config.effort); } catch {}
+      }
       sendJson({
-        ok: true,
-        config: normalizeRemoteTaskConfig(liveCfg?.remoteTask),
+        ok: true, config, catalog, selection,
+        backend: ctx.api?.getLiveStatus?.().backend,
         status: runner.getStatusSnapshot(),
       });
       return true;
@@ -70,6 +77,17 @@ export function createRemoteTaskRoutes(ctx) {
         ...(body && typeof body === 'object' ? body : {}),
       };
       const nextCfg = normalizeRemoteTaskConfig(mergedInput);
+      // Always allow switching off even when discovery/login is unavailable.
+      if (nextCfg.enabled && ctx.api?.routing && (body.model !== undefined || body.effort !== undefined)) {
+        try {
+          const catalog = await remoteCatalog(ctx.api);
+          if (!catalog.probed && catalog.source === 'fallback') throw new Error('未获取到 AGY 实际模型清单');
+          Object.assign(nextCfg, taskSelection(catalog, mergedInput.model, mergedInput.effort));
+        } catch (error) {
+          sendJson({ ok: false, error: error.message }, 400);
+          return true;
+        }
+      }
 
       if (typeof ctx.readConfigObject === 'function' && typeof ctx.atomicWriteJson === 'function' && ctx.ROOT) {
         const configFile = path.join(ctx.ROOT, 'config.json');

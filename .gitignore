@@ -33,3 +33,21 @@ roles/*.md
 # 系统杂项
 .DS_Store
 Thumbs.db
+
+# 本地凭据、会话与部署备份
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+*.pfx
+*.sqlite
+*.sqlite-*
+*.db
+*.db-*
+*.session
+*credentials*.json
+console-token
+remote-workspace/
+*.bundle

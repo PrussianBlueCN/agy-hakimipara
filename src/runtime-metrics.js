@@ -132,7 +132,7 @@ export function createRuntimeMetrics({ maxLatencySamples = 120, startedAt = Date
     fastTagUsed = false,
     nowMs = Date.now(),
   } = {}) {
-    if (backend === 'client-ls' || backend === 'agy-cli') actualBackend = backend;
+    if (['client-ls', 'agy-cli', 'gemini-api'].includes(backend)) actualBackend = backend;
     if (replied) repliedTurns += 1;
     else silentTurns += 1;
     pushSample(latencies, latencyMs);

@@ -9,6 +9,7 @@
  * 5. 单次任务专属 `taskToken`（rtk_*）隔离 + 因果污染追踪（Taint Tracking）：凡群内触发、带合并转发/非管理员引用、
  *    或中途读取过跨群/不可信消息，自动进入 `tainted` 污染态——硬拦截外部带参链接数据外带，并对跨会话外发强制挂起手机端 `#答` 人工确认。
  */
+import { executeRoutedTask, normalizeTaskModel, remoteCatalog, taskEffort, taskSelection } from './remote-task-cli.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -41,7 +42,7 @@ export const DEFAULT_REMOTE_TASK_CONFIG = Object.freeze({
 
 export function normalizeRemoteTaskConfig(raw = {}) {
   const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
-  const normModel = normalizeModelFlag(src.model) || DEFAULT_REMOTE_TASK_CONFIG.model;
+  const normModel = normalizeModelFlag(src.model) || normalizeTaskModel(src.model) || DEFAULT_REMOTE_TASK_CONFIG.model;
   const rawIds = src.extraAllowedIds ?? src.extraAllowedQQs ?? '';
   const extraAllowedIds = Array.isArray(rawIds)
     ? rawIds.map((v) => String(v ?? '').trim()).filter(Boolean).join(', ')
@@ -54,6 +55,7 @@ export function normalizeRemoteTaskConfig(raw = {}) {
   return {
     enabled: src.enabled === true,
     model: normModel,
+    effort: taskEffort(src.effort),
     allowWechat: src.allowWechat === true,
     extraAllowedIds,
     streamFirstBubble: src.streamFirstBubble !== false,
@@ -245,6 +247,7 @@ export function createRemoteTaskRunner({
   getSocialV2 = () => ({ conversations: new Map() }),
   getBot = () => null,
   sqliteMemory = null,
+  api = null,
   executeClientLsTurnFn = executeClientLsTurn,
   createStandbyCascadeFn = createStandbyClientLsCascade,
   redactSensitiveText = (s) => String(s ?? ''),
@@ -271,9 +274,9 @@ export function createRemoteTaskRunner({
   const pendingIdsBySession = new Map();
 
   function resolveConfiguredModel(overrideModel = '') {
-    const ov = normalizeModelFlag(overrideModel);
+    const ov = normalizeModelFlag(overrideModel) || normalizeTaskModel(overrideModel);
     if (ov) return ov;
-    const cfgModel = normalizeModelFlag(getCfg()?.remoteTask?.model);
+    const cfgModel = normalizeTaskModel(getCfg()?.remoteTask?.model);
     return cfgModel || 'pro';
   }
 
@@ -327,6 +330,8 @@ export function createRemoteTaskRunner({
 
   function prewarmStandby(requestedModel = '') {
     if (!isEnabled()) return Promise.resolve(null);
+    if (api && (api.getCircuitStatus().open
+        || api.getLiveStatus().backend !== 'client-ls')) return Promise.resolve(null);
     const model = resolveConfiguredModel(requestedModel);
     const existing = standbyPool.get(model);
     if (existing && (Date.now() - existing.createdAt) < STANDBY_MAX_AGE_MS) {
@@ -1022,7 +1027,7 @@ export function createRemoteTaskRunner({
   }
 
   async function runTaskLifecycle(task) {
-    const { model, originKey, platform } = task;
+    const { originKey, platform } = task;
     const streamFirstBubble = getCfg()?.remoteTask?.streamFirstBubble !== false;
 
     let firstBubbleSent = false;
@@ -1030,23 +1035,22 @@ export function createRemoteTaskRunner({
     let sentWaitingApprovalHint = false;
 
     try {
-      const standbyPick = await popStandbyOrNull(model);
-      task.standbySource = standbyPick.source;
-      const standbyEntry = standbyPick.entry;
-      const promptText = buildRemoteTaskSystemPrompt(task);
+      if (api) {
+        const catalog = await remoteCatalog(api);
+        if (task.turnState.aborted) return;
+        Object.assign(task, taskSelection(catalog, task.model, task.effort));
+        if (!catalog.probed && catalog.source === 'fallback') throw new Error('未获取到 AGY 实际模型清单，请检查登录状态后重试');
+      }
+      const { model } = task;
       const platformTag = platform === 'wechat' ? '微信任务' : 'QQ任务';
       const customTitle = `[${platformTag}#${task.taskId}] ${task.taskText.replace(/\s+/g, ' ').slice(0, 24)}`;
       const customTags = ['im-task', platform === 'wechat' ? 'wechat-task' : 'qq-task'];
 
-      const res = await executeClientLsTurnFn({
+      const opts = {
         workspaceDir,
         stateDir,
-        conversationId: standbyEntry?.cascadeId || '',
-        standbyBootstrap: Boolean(standbyEntry?.cascadeId),
-        standbyCascadeConfig: standbyEntry?.cascadeConfig || null,
         sessionKey: originKey,
         model,
-        promptText,
         timeoutMs: Number(getCfg()?.remoteTask?.timeoutMs) || DEFAULT_TASK_TIMEOUT_MS,
         turnState: task.turnState,
         rawEnvelope: true,
@@ -1087,7 +1091,23 @@ export function createRemoteTaskRunner({
             }
           }
         },
-      });
+      };
+      const desktop = async () => {
+        const { entry, source } = await popStandbyOrNull(model);
+        task.standbySource = source;
+        if (task.turnState.aborted) return { aborted: true };
+        return executeClientLsTurnFn({
+          ...opts, promptText: buildRemoteTaskSystemPrompt(task),
+          conversationId: entry?.cascadeId || '',
+          standbyBootstrap: Boolean(entry?.cascadeId),
+          standbyCascadeConfig: entry?.cascadeConfig || null,
+        });
+      };
+      const cliAction = (command) => {
+        if (command.action === 'send_cross_chat') task.taintReasons.add('cli_external_send');
+        return handleMcpAction(task.taskToken, command);
+      };
+      const res = api ? await executeRoutedTask(api, task, opts, cliAction, desktop) : await desktop();
 
       if (task.turnState.aborted || res?.aborted) {
         task.status = 'cancelled';
@@ -1125,9 +1145,16 @@ export function createRemoteTaskRunner({
         return;
       }
       task.status = 'failed';
-      task.error = String(err?.message ?? err).slice(0, 240);
+      task.error = redactTaskSecrets(String(err?.message ?? err), task).slice(0, 240);
       log(`[remote-task] 任务 ${task.taskId} 执行失败: ${task.error}`);
       await sendDirectIm(originKey, `❌ 远程任务 [${task.taskId}] 执行失败：${task.error}`, task);
+    } finally {
+      for (const rec of pendingDecisionsById.values()) {
+        if (rec.taskId !== task.taskId) continue;
+        rec.status = 'cancelled';
+        removePendingDecisionRecord(rec);
+        rec.resolve({ ok: false, cancelled: true, decisionId: rec.decisionId });
+      }
     }
   }
 
@@ -1167,6 +1194,7 @@ export function createRemoteTaskRunner({
       userId: String(userId ?? ''),
       taskText: String(taskText ?? '').trim(),
       model,
+      effort: modelOverride ? '' : taskEffort(getCfg()?.remoteTask?.effort),
       status: 'running',
       taintReasons,
       standbySource: 'pending',
@@ -1399,6 +1427,10 @@ export function createRemoteTaskRunner({
         originKey: t.originKey,
         platform: t.platform,
         model: t.model,
+        effort: t.effort,
+        channel: t.channel,
+        reportedModel: t.reportedModel,
+        backend: t.backend,
         status: t.status,
         standbySource: t.standbySource,
         tainted: t.taintReasons.size > 0,

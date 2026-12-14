@@ -1,3 +1,4 @@
+import { QuotaRouting } from './quota-routing.js';
 import { loadMonitor } from './load-monitor.js';
 import { TURN_CLOCK, performanceOptions } from './turn-performance.js';
 import fs from 'node:fs';
@@ -219,7 +220,7 @@ const EFFORT_LABELS = {
 const SENSITIVE_ARG_KEY_RE = /(?:^|[_-])(token|secret|password|passwd|apikey|api_key|authorization|cookie|credential)$/i;
 const MODEL_HAS_EFFORT_SUFFIX_RE = /-(low|medium|high|xhigh|max)$/i;
 
-const RATE_LIMIT_ERR_RE = /(?<![-\w])429\b|rate[\s_-]?limit|resource_exhausted|too many requests|quota\s+exceeded|insufficient_quota/i;
+const RATE_LIMIT_ERR_RE = /(?<![-\w])429\b|rate[\s_-]?limit|resource_exhausted|too many requests|quota\s+(?:exceeded|exhausted)|insufficient_quota/i;
 const FATAL_AUTH_TOS_ERR_RE = /(?<![-\w])403\b|permission_denied|terms of service|account\s+(?:suspended|disabled)|authentication\s+(?:required|failed)|not\s+(?:authenticated|logged\s+into\s+antigravity)/i;
 
 export function classifyUpstreamError(errorText) {
@@ -1119,6 +1120,8 @@ export function buildAgyCliEnv({
   injectSystemProxy = true,
 } = {}) {
   const safeBase = baseEnv && typeof baseEnv === 'object' ? { ...baseEnv } : { ...process.env };
+  // Only the dedicated Gemini child receives this secret.
+  delete safeBase.GEMINI_API_KEY;
   if (dataDir && !safeBase.QQ_CAT_DATA_DIR) {
     safeBase.QQ_CAT_DATA_DIR = path.resolve(String(dataDir));
   }
@@ -1181,6 +1184,8 @@ function estimateSlotCost(session, job, background) {
 
 export class AgyApiClient {
   constructor({
+    quotaRouting = new QuotaRouting(),
+    routeContext = () => '',
     backendMode = 'auto',
     performance,
     recordPerformance,
@@ -1212,6 +1217,8 @@ export class AgyApiClient {
     maxLiveHistory = 500,
     modelsCacheTtlMs = 5 * 60 * 1000,
   } = {}) {
+    this.routing = quotaRouting;
+    this.routeContext = routeContext;
     this.perf = performanceOptions(performance);
     this.recordPerformance = recordPerformance;
     this.backendMode = AGY_BACKEND_MODES.includes(String(backendMode || '').trim())
@@ -2043,6 +2050,7 @@ export class AgyApiClient {
       },
       warmPoolSize: this._warmPool.size,
       maxConcurrentTurns: this.maxConcurrentTurns,
+      quotaRouting: this.routing.status(this.getCircuitStatus().open),
       circuitBreaker: this.getCircuitStatus(),
       sessions,
     };
@@ -2469,6 +2477,9 @@ export class AgyApiClient {
   }
 
   prewarmSessionForUpcomingTurn(sessionId, { nowMs = Date.now(), reason = 'debounce_prewarm' } = {}) {
+    if (this.routing.status(this.getCircuitStatus().open).next !== 'account') {
+      return { prewarmed: false, prepared: false, reason: 'quota_routing' };
+    }
     const sid = String(sessionId || '');
     if (!sid) return { prewarmed: false, reason: 'missing_session_id' };
     const s = this._sessions.get(sid);
@@ -2495,6 +2506,9 @@ export class AgyApiClient {
    * 使 rotateSessionConversation 或首轮 _runTurnViaClientLs 可直接原子晋升接管，消除冷启动毛刺。
    */
   prepareStandbySession(sessionId, { reason = 'prewash', allowFreshSession = false } = {}) {
+    if (this.routing.status(this.getCircuitStatus().open).next !== 'account') {
+      return { prewarmed: false, prepared: false, reason: 'quota_routing' };
+    }
     const sid = String(sessionId || '');
     if (!sid) return { prepared: false, reason: 'missing_session_id' };
     const s = this._sessions.get(sid);
@@ -3154,34 +3168,7 @@ export class AgyApiClient {
         retryCount: wake?.retryCount || 0, content: wake?.content, chat: wake?.chat,
       };
     }
-    // 1. 熔断器前置快速拦截（防止遇到 429 / 403 时多群并发重试撞击风控墙）
-    const cb = this.getCircuitStatus();
-    if (cb.open) {
-      const waitSec = Math.max(1, Math.ceil(cb.remainingMs / 1000));
-      const turnNum = (session.turnSeq = (session.turnSeq || 0) + 1);
-      const cbTurnId = `t-cb-${turnNum}`;
-      session.lastTurnId = cbTurnId;
-      const msg = `Antigravity 熔断保护冷却中（剩余 ${waitSec}s）：${cb.reason}`;
-      this._emitSessionEvent(session.sessionId, 'turn/start', { turn: turnNum, turnId: cbTurnId, [TURN_CLOCK]: job.clock });
-      this._emitLive({
-        type: 'turn_error',
-        sessionId: session.sessionId,
-        turnId: cbTurnId,
-        model: session.model || this.defaultModel,
-        effort: session.effort ?? this.defaultEffort,
-        status: 'CIRCUIT_OPEN',
-        durationSeconds: 0,
-        error: msg,
-      });
-      this._emitSessionEvent(session.sessionId, 'turn/end', {
-        turn: turnNum,
-        turnId: cbTurnId,
-        reason: { kind: 'error', message: msg, error: { message: msg } },
-      });
-      return;
-    }
-
-    // 2. 跨群全局并发信号量控制（仅首次进入时申请槽位，递归重试沿用当前已持有的槽位防死锁）
+    // 跨群全局并发信号量控制（仅首次进入时申请槽位，递归重试沿用当前已持有的槽位防死锁）
     if (!isRetryWithoutConversation) {
       const isBackground = job?.priority === 'background' || (Boolean(job?.silent) && !job.lookupContinuation);
       let cancelWaitFn = null;
@@ -3254,6 +3241,20 @@ export class AgyApiClient {
     return this._runTurnWithSlot(session, job, true);
   }
 
+  _fallbackChannel(job, channel) {
+    if (job.switched) return '';
+    const status = this.routing.status(this.getCircuitStatus().open);
+    if (channel === 'api' && status.accountReady) return 'account';
+    if (channel === 'account' && status.apiReady) return 'api';
+    return '';
+  }
+
+  _switchChannel(session, job, next) {
+    job.switched = true;
+    job.route = this.routing.begin(next);
+    return this._runTurnWithSlot(session, job, true);
+  }
+
   async _runTurnWithSlot(session, job, isRetryWithoutConversation = false) {
     if (!isRetryWithoutConversation) {
       const autoRot = this.checkAndRotateIfNeeded(session.sessionId);
@@ -3265,7 +3266,41 @@ export class AgyApiClient {
       job.clock.selectAt ??= Date.now();
       if (isRetryWithoutConversation) job.clock.retryCount++;
     }
-    const chosenBackend = await this._selectTurnBackend();
+    // Check again after slot acquisition, so queued sessions observe the latest quota.
+    const cb = this.getCircuitStatus();
+    const status = this.routing.status(cb.open);
+    if (!job.route && !status.next) {
+      const waitSec = Math.max(1, Math.ceil(cb.remainingMs / 1000));
+      const turnNum = (session.turnSeq = (session.turnSeq || 0) + 1);
+      const cbTurnId = `t-cb-${turnNum}`;
+      session.lastTurnId = cbTurnId;
+      const msg = cb.open && status.policy !== 'api-only'
+        ? `Antigravity 熔断保护冷却中（剩余 ${waitSec}s）：${cb.reason}`
+        : status.hasKey ? `Gemini API 暂停，原因 ${status.reason}，恢复时间 ${new Date(status.until).toISOString()}`
+          : '请先配置 Gemini API Key';
+      this._emitSessionEvent(session.sessionId, 'turn/start', { turn: turnNum, turnId: cbTurnId, [TURN_CLOCK]: job.clock });
+      this._emitLive({
+        type: 'turn_error',
+        sessionId: session.sessionId,
+        turnId: cbTurnId,
+        model: session.model || this.defaultModel,
+        effort: session.effort ?? this.defaultEffort,
+        status: 'CIRCUIT_OPEN',
+        durationSeconds: 0,
+        error: msg,
+      });
+      this._emitSessionEvent(session.sessionId, 'turn/end', {
+        turn: turnNum,
+        turnId: cbTurnId,
+        reason: { kind: 'error', message: msg, error: { message: msg } },
+      });
+      return;
+    }
+
+    job.route ??= this.routing.begin(status.next);
+    const route = job.route;
+    const useApi = route.channel === 'api';
+    const chosenBackend = useApi ? 'gemini-api' : await this._selectTurnBackend();
     if (job.clock) {
       job.clock.selectedAt ??= Date.now();
       job.clock.backend = chosenBackend;
@@ -3275,14 +3310,33 @@ export class AgyApiClient {
       session.activeTurn.finished = true;
       return;
     }
-    if (session.lastBackend && session.lastBackend !== chosenBackend && session.conversationId) {
+    const apiModel = this.routing.config.model || (/^gemini-/i.test(session.model || this.defaultModel)
+      ? session.model || this.defaultModel : DEFAULT_AGY_MODEL);
+    // Legacy sessions without a backend and promoted LS standbys belong to the account.
+    const previousBackend = session._standbyBootstrapPending ? 'client-ls' : session.lastBackend;
+    const changingRoute = previousBackend
+      ? previousBackend !== chosenBackend
+      : useApi && Boolean(session.conversationId);
+    if (changingRoute || (useApi && session.conversationModel && session.conversationModel !== apiModel)) {
       this.log(`[agy-client] 会话 ${session.sessionId} 推理引擎从 ${session.lastBackend} 切换至 ${chosenBackend}，已重置会话绑定`);
       session.conversationId = null;
       session.conversationModel = null;
+      session._standbyBootstrapPending = false;
+      session._standbyCascadeConfig = null;
+      session.convTurns = 0;
+      session.lastPromptTokens = 0;
+      session.rotationCount = (session.rotationCount || 0) + 1;
+      job.routeContext = this.routeContext(this._resolveSessionKey(session.sessionId)) || '';
       this._closeWarmProcess(session.sessionId);
+      this._closeStandbyWarmProcess(session.sessionId);
       this._saveState();
     }
     session.lastBackend = chosenBackend;
+    if (job.routeContext) {
+      // Keep the original prompt (especially target and identity instructions) intact.
+      job.originalPrompt ??= job.promptText;
+      job.promptText = job.originalPrompt + job.routeContext.slice(0, Math.max(0, 24000 - job.originalPrompt.length));
+    }
 
     if (chosenBackend === 'client-ls') {
       return this._runTurnViaClientLs(session, job);
@@ -3290,10 +3344,10 @@ export class AgyApiClient {
 
     const sessionId = session.sessionId;
     const turnNumber = isRetryWithoutConversation ? session.turnSeq : (session.turnSeq = (session.turnSeq || 0) + 1);
-    const turnId = `t-${sessionId}-${turnNumber}-${Date.now().toString(36)}`;
-    let turnModel = session.model || this.defaultModel;
+    const turnId = job.routeTurnId ??= `t-${sessionId}-${turnNumber}-${Date.now().toString(36)}`;
+    let turnModel = useApi ? apiModel : session.model || this.defaultModel;
     if (
-      !this._modelsCache
+      !useApi && !this._modelsCache
       && !this._hasCustomSpawn
       && !this._hasCustomExecFile
       && (/^gemini-3\.8-flash/i.test(turnModel) || /^gemini-4-argon-(?:low|medium|high)$/i.test(turnModel))
@@ -3304,7 +3358,7 @@ export class AgyApiClient {
       session.activeTurn.finished = true;
       return;
     }
-    if (Array.isArray(this._modelsCache) && this._modelsCache.length > 0 && this._modelsProbed) {
+    if (!useApi && Array.isArray(this._modelsCache) && this._modelsCache.length > 0 && this._modelsProbed) {
       const compatModel = pickBestAvailableAgyModel(turnModel, this._modelsCache);
       if (compatModel && compatModel !== turnModel) {
         this.log(`[agy-client] 模型 "${turnModel}" 不在当前账号可用列表中，自动适配为 "${compatModel}"`);
@@ -3328,6 +3382,7 @@ export class AgyApiClient {
       '--output-format', 'stream-json',
       '--model', turnModel,
     ];
+    if (useApi) cliArgs.push('--settings', '{"modelProvider":"gemini"}');
     // 模型 ID 已携带强度后缀（如 -low/-medium/-high/-xhigh/-max）时不重复传 --effort，避免 agy.exe 冲突报错
     if (!MODEL_HAS_EFFORT_SUFFIX_RE.test(turnModel) && turnEffort && AGY_ACCEPTED_EFFORT_OPTIONS.includes(turnEffort)) {
       cliArgs.push('--effort', turnEffort);
@@ -3357,12 +3412,12 @@ export class AgyApiClient {
     session.activeTurn = turnState;
     session.lastTurnId = turnId;
 
+    this._emitSessionEvent(sessionId, 'model/selection', {
+      provider: useApi ? 'gemini-api' : 'antigravity',
+      model: turnModel,
+      reasoningEffort: turnEffort === 'none' ? undefined : turnEffort,
+    });
     if (!isRetryWithoutConversation) {
-      this._emitSessionEvent(sessionId, 'model/selection', {
-        provider: 'antigravity',
-        model: turnModel,
-        reasoningEffort: turnEffort === 'none' ? undefined : turnEffort,
-      });
       this._emitSessionEvent(sessionId, 'turn/start', {
         turn: turnNumber, turnId,
         ...(job.clock ? { [TURN_CLOCK]: job.clock } : {}),
@@ -3387,6 +3442,7 @@ export class AgyApiClient {
     let emittedAnyAssistantText = false;
     let emittedAnyUsage = false;
     let lastCliPromptTokens = 0;
+    let sawTool = false;
     let finalResult = null;
     let stderrText = '';
     let spawnError = null;
@@ -3465,7 +3521,7 @@ export class AgyApiClient {
     };
 
     const handleNdjsonLine = (line) => {
-      const trimmed = line.trim();
+      const trimmed = route.redact(line.trim());
       if (!trimmed || !trimmed.startsWith('{')) return;
       let msg;
       try {
@@ -3545,6 +3601,7 @@ export class AgyApiClient {
         }
 
         if (stepType === 'tool') {
+          sawTool = true;
           if (job.clock) job.clock.tools = true;
           const rawToolName = String(su.tool_name || su.tool_info?.name || '');
           const toolInfo = su.tool_info && typeof su.tool_info === 'object' ? su.tool_info : {};
@@ -3622,7 +3679,7 @@ export class AgyApiClient {
               turn: turnNumber,
               step: stepIndex,
               model: turnModel,
-              provider: 'antigravity',
+              provider: useApi ? 'gemini-api' : 'antigravity',
               usage: normUsage,
               message: {
                 role: 'assistant',
@@ -3641,7 +3698,7 @@ export class AgyApiClient {
     };
 
     let turnDurationOverride = null;
-    const exitCode = this.warmPoolEnabled
+    const exitCode = !useApi && this.warmPoolEnabled
       ? await (async () => {
         let entry;
         try {
@@ -3774,7 +3831,7 @@ export class AgyApiClient {
             cwd: this.workspaceDir,
             stdio: ['pipe', 'pipe', 'pipe'],
             windowsHide: true,
-            env: buildAgyCliEnv({ botAgyHome: this.botAgyHome, dataDir: this.dataDir, boundKey, boundToken, mcpProfile }),
+            env: route.env(buildAgyCliEnv({ botAgyHome: this.botAgyHome, dataDir: this.dataDir, boundKey, boundToken, mcpProfile })),
           });
         } catch (error) {
           spawnError = error;
@@ -3862,13 +3919,29 @@ export class AgyApiClient {
         : Number(((Date.now() - startedAt) / 1000).toFixed(3)));
 
     const resultStatus = String(finalResult?.status || '').toUpperCase();
-    const resultErrorText = String(finalResult?.error?.message || finalResult?.error || stderrText.trim() || '');
+    const detail = finalResult?.error;
+    const resultErrorText = route.redact(String(detail?.message || (detail && typeof detail === 'object'
+      ? JSON.stringify(detail) : detail) || stderrText.trim() || ''));
+    const failed = exitCode !== 0 || Boolean(resultStatus && resultStatus !== 'SUCCESS') || Boolean(detail);
+    const safeToRetry = !turnState.aborted && !timedOut && !thinkingGuardReason && !spawnError
+      && !sawTool && !emittedAnyAssistantText && !stepTextByIndex.size && !finalResult?.response;
+    if (failed && !turnState.aborted && !timedOut && !thinkingGuardReason && !spawnError) {
+      const cause = typeof detail === 'object' && detail ? JSON.stringify(detail) : resultErrorText;
+      const { isRateLimit, isFatalAuth } = classifyUpstreamError(cause);
+      const auth = isFatalAuth || /api[_ ]?key[_ ]?invalid|API key (?:is )?(?:not valid|expired)|\b401\b/i.test(cause);
+      if (useApi && (isRateLimit || auth)) route.fail(cause, Date.now(), auth);
+      if (isRateLimit && !auth && safeToRetry) {
+        const fallback = this._fallbackChannel(job, route.channel);
+        if (fallback) {
+          if (!useApi) this._tripCircuitIfMatched(cause);
+          return this._switchChannel(session, job, fallback);
+        }
+      }
+    }
 
     // If CLI rejected an unavailable/retired model (e.g., gemini-3.8-flash-* or tier-restricted model), probe real models & retry once.
     if (
-      !isRetryWithoutConversation
-      && !turnState.aborted
-      && !timedOut
+      !useApi && safeToRetry && !isRetryWithoutConversation
       && emittedToolCalls.size === 0
       && !emittedAnyAssistantText
       && (exitCode !== 0 || (resultStatus && resultStatus !== 'SUCCESS'))
@@ -3889,9 +3962,7 @@ export class AgyApiClient {
       } catch {}
     }
     if (
-      !isRetryWithoutConversation
-      && !turnState.aborted
-      && !timedOut
+      safeToRetry && !isRetryWithoutConversation
       && usedConversationId
       && emittedToolCalls.size === 0
       && !emittedAnyAssistantText
@@ -3924,7 +3995,7 @@ export class AgyApiClient {
       this._emitSessionEvent(sessionId, 'turn/end', {
         turn: turnNumber,
         turnId,
-        backend: 'agy-cli',
+        backend: chosenBackend,
         reason: { kind: 'aborted', message: 'turn aborted by user or session reset' },
       });
       return;
@@ -3943,7 +4014,7 @@ export class AgyApiClient {
         turn: turnNumber,
         step: finalStep,
         model: turnModel,
-        provider: 'antigravity',
+        provider: useApi ? 'gemini-api' : 'antigravity',
         usage: !emittedAnyUsage ? normFinalUsage : undefined,
         message: {
           role: 'assistant',
@@ -3952,7 +4023,7 @@ export class AgyApiClient {
       });
     }
 
-    const succeeded = !spawnError && !timedOut && !thinkingGuardReason && exitCode === 0 && (!resultStatus || resultStatus === 'SUCCESS');
+    const succeeded = !spawnError && !timedOut && !thinkingGuardReason && !failed;
 
     if (succeeded) {
       const finalCtx = lastCliPromptTokens
@@ -3978,7 +4049,7 @@ export class AgyApiClient {
       this._emitSessionEvent(sessionId, 'turn/end', {
         turn: turnNumber,
         turnId,
-        backend: 'agy-cli',
+        backend: chosenBackend,
         reason: { kind: 'completed' },
       });
     } else {
@@ -3989,7 +4060,7 @@ export class AgyApiClient {
           : timedOut
             ? `agy 回合超时 (${Math.ceil(this.turnTimeoutMs / 1000)}s)`
             : (resultErrorText || `agy 进程异常退出 (exit=${exitCode}, status=${resultStatus || 'ERROR'})`);
-      this._tripCircuitIfMatched(errMsg);
+      if (!useApi) this._tripCircuitIfMatched(errMsg);
       this._emitLive({
         type: 'turn_error',
         sessionId,
@@ -4004,7 +4075,7 @@ export class AgyApiClient {
       this._emitSessionEvent(sessionId, 'turn/end', {
         turn: turnNumber,
         turnId,
-        backend: 'agy-cli',
+        backend: chosenBackend,
         reason: {
           kind: 'error',
           message: errMsg,
@@ -4017,8 +4088,8 @@ export class AgyApiClient {
 
   async _runTurnViaClientLs(session, job) {
     const sessionId = session.sessionId;
-    const turnNumber = (session.turnSeq = (session.turnSeq || 0) + 1);
-    const turnId = `t-${sessionId}-${turnNumber}-${Date.now().toString(36)}`;
+    const turnNumber = job.switched ? session.turnSeq : (session.turnSeq = (session.turnSeq || 0) + 1);
+    const turnId = job.routeTurnId ??= `t-${sessionId}-${turnNumber}-${Date.now().toString(36)}`;
     const turnModel = session.model || this.defaultModel;
     const turnEffort = session.effort ?? this.defaultEffort;
     // client-ls 会话在服务端强绑定创建时的模型；若目标模型与已绑模型不一致，自动归档旧会话并新建会话，
@@ -4069,21 +4140,23 @@ export class AgyApiClient {
       model: turnModel,
       reasoningEffort: turnEffort === 'none' ? undefined : turnEffort,
     });
-    this._emitSessionEvent(sessionId, 'turn/start', {
-      turn: turnNumber, turnId,
-      ...(job.clock ? { [TURN_CLOCK]: job.clock } : {}),
-      priority: job.priority, guidedWake: job.guidedWake === true,
-      ...(job.wakeTiming ? { wakeTiming: { ...job.wakeTiming, enqueuedAt: job.enqueuedAt } } : {}),
-    });
-    this._emitLive({
-      type: 'turn_start',
-      sessionId,
-      turnId,
-      model: turnModel,
-      effort: turnEffort,
-      conversationId: session.conversationId || null,
-      promptPreview,
-    });
+    if (!job.switched) {
+      this._emitSessionEvent(sessionId, 'turn/start', {
+        turn: turnNumber, turnId,
+        ...(job.clock ? { [TURN_CLOCK]: job.clock } : {}),
+        priority: job.priority, guidedWake: job.guidedWake === true,
+        ...(job.wakeTiming ? { wakeTiming: { ...job.wakeTiming, enqueuedAt: job.enqueuedAt } } : {}),
+      });
+      this._emitLive({
+        type: 'turn_start',
+        sessionId,
+        turnId,
+        model: turnModel,
+        effort: turnEffort,
+        conversationId: session.conversationId || null,
+        promptPreview,
+      });
+    }
 
     const emittedToolCalls = new Map();
     const emittedToolResults = new Set();
@@ -4363,6 +4436,15 @@ export class AgyApiClient {
       turnState.finished = true;
       const durationSeconds = Number(((Date.now() - startedAt) / 1000).toFixed(3));
       const errMsg = error?.message || String(error);
+      if (!turnState.aborted && !error?.timedOut && !error?.thinkingGuardTripped
+        && !emittedToolCalls.size && !emittedToolResults.size && !streamedTextSteps.size
+        && !emittedAnyAssistantText && classifyUpstreamError(errMsg).isRateLimit) {
+        const fallback = this._fallbackChannel(job, 'account');
+        if (fallback) {
+          this._tripCircuitIfMatched(errMsg);
+          return this._switchChannel(session, job, fallback);
+        }
+      }
       const isThirdPartyQuotaOnGemini = hadExistingConv
         && Boolean(session.conversationId)
         && /third[-_\s]?party\s+quota|please\s+switch\s+to\s+gemini/i.test(errMsg)

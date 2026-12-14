@@ -575,6 +575,7 @@ export function createTokenAndModeLifecycle({
   const rediscoverDshBase = async () => false;
   const isAgyEngineReady = (live) => {
     if (!live) return false;
+    if (live.quotaRouting?.next === 'api') return Boolean(live.binaryExists);
     const m = live.backendMode || 'auto';
     if (m === 'client-ls') return Boolean(live.clientLsConnected);
     if (m === 'agy-cli') return Boolean(live.binaryExists);
@@ -616,7 +617,7 @@ export function createTokenAndModeLifecycle({
         setDshReady(true);
         lastMode = currentMode;
         if (isAgyBackend) {
-          const engDesc = agyLive?.backend === 'client-ls'
+          const engDesc = agyLive?.quotaRouting?.next === 'api' ? 'Gemini API (AGY CLI)' : agyLive?.backend === 'client-ls'
             ? `客户端内置引擎 (${agyLive.clientLsAddress || '本地连接'})`
             : 'AGY CLI';
           log(`Antigravity 后端已就绪（引擎: ${engDesc}，模型: ${cfg.agy.model}，思考强度: ${cfg.agy.effort}，模式: ${currentMode}）`);
