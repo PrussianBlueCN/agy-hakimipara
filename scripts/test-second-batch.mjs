@@ -9911,6 +9911,8 @@ test('agy-image-studio outfit extraction: 扒衣提示词、上传/库内提取�
       readConfigObject: () => ({}),
       atomicWriteJson: () => {},
       extractImageImpl: async ({ prompt, referenceImages, outputDir, style }) => {
+        assert.deepEqual(referenceImages[0].buffer, validPng);
+        assert.equal(referenceImages[0].mimeType, 'image/png');
         extractCalls.push({ prompt, refLen: referenceImages?.length || 0, style });
         fs.mkdirSync(outputDir, { recursive: true });
         generatedOutPath = path.join(outputDir, `out-${extractCalls.length}.png`);
@@ -9980,7 +9982,7 @@ test('agy-image-studio outfit extraction: 扒衣提示词、上传/库内提取�
     assert.match(htmlSrc, /id="refOutfitExtractBtn"/);
     assert.match(htmlSrc, /id="refOutfitSaveBtn"/);
     assert.match(uiSrc, /\/api\/ref-images\/extract-outfit/);
-    assert.match(uiSrc, /👗 扒衣/);
+    assert.match(uiSrc, /👗 提取服饰/);
   } finally {
     try { fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 40 }); } catch {}
   }

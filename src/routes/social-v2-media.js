@@ -3,9 +3,8 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { generateImageWithCodex } from '../codex-imagegen.js';
+import { generateStudioImage } from '../studio-image.js';
 import { getBeijingParts } from '../agy-daily-schedule.js';
-import { generateImageViaComfyUi, generateImageViaOpenAiCompat } from '../ref-image-lib.js';
 import { formatForwardResponse } from '../forward.js';
 import { getImageDimensions, mimeFromBuffer, mimeFromUrl } from '../bridge/media-pipeline.js';
 import { truncateText } from '../md-to-plain.js';
@@ -486,41 +485,12 @@ export function createSocialV2MediaRoutes(ctx) {
             }
           }
         }
-        const useComfyUiStudio = studioCfg?.provider === 'comfyui' && Boolean(studioCfg.comfyuiBaseUrl);
-        const useOpenAiStudio = studioCfg?.provider === 'openai-compat' && Boolean(studioCfg.apiBaseUrl && studioCfg.apiKey);
-        const genRes = useComfyUiStudio
-          ? await generateImageViaComfyUi({
-              baseUrl: studioCfg.comfyuiBaseUrl,
-              checkpoint: studioCfg.comfyuiCheckpoint || '',
-              negativePrompt: studioCfg.comfyuiNegativePrompt,
-              steps: studioCfg.comfyuiSteps,
-              cfg: studioCfg.comfyuiCfg,
-              workflowJson: studioCfg.comfyuiWorkflowJson || '',
-              prompt: promptText,
-              referenceImages: refBuffers,
-              shape: String(body.shape || '1:1 square').trim(),
-              outputDir: path.join(ctx.ROOT, 'cat-workspace', 'codex-out'),
-              timeoutMs: 180_000,
-            })
-          : (useOpenAiStudio
-            ? await generateImageViaOpenAiCompat({
-                baseUrl: studioCfg.apiBaseUrl,
-                authToken: studioCfg.apiKey,
-                model: studioCfg.model || 'gpt-image-1',
-                prompt: promptText,
-                referenceImages: refBuffers,
-                shape: String(body.shape || '1:1 square').trim(),
-                outputDir: path.join(ctx.ROOT, 'cat-workspace', 'codex-out'),
-                timeoutMs: 90_000,
-              })
-            : await generateImageWithCodex({
-                prompt: promptText,
-                referenceImages: refBuffers,
-                shape: String(body.shape || '1:1 square').trim(),
-                transparent: Boolean(body.transparent),
-                outputDir: path.join(ctx.ROOT, 'cat-workspace', 'codex-out'),
-                timeoutMs: 135_000,
-              }));
+        const genRes = await generateStudioImage(studioCfg, {
+          prompt: promptText, referenceImages: refBuffers,
+          shape: String(body.shape || '1:1 square').trim(),
+          transparent: Boolean(body.transparent),
+          outputDir: path.join(ctx.ROOT, 'cat-workspace', 'codex-out'),
+        });
         outFile = genRes.outputPath;
 
         qqSendStarted = true;
@@ -528,7 +498,7 @@ export function createSocialV2MediaRoutes(ctx) {
           replyToMessageId: body.replyToMessageId,
           atUserId: body.atUserId,
         });
-        const engineLabel = useComfyUiStudio ? '本地 ComfyUI' : (useOpenAiStudio ? 'OpenAI 兼容接口' : 'Codex');
+        const { engineLabel } = genRes;
         ctx.log(`[codex-imagegen] 已通过 ${engineLabel} 生成并发送图片 ${key} (${Math.round(genRes.elapsedMs / 1000)}s, ${Math.round(genRes.bytes / 1024)}KB${appliedRefImages.length ? `, 自动命中参考图=${appliedRefImages.map((x) => x.name).join('/')}` : ''})`);
         ctx.appendActivity(`${key} [reserved2] 发送 ${engineLabel} 生成图片`);
         sendJson({
@@ -544,7 +514,7 @@ export function createSocialV2MediaRoutes(ctx) {
           ctx.botPermissions.releaseImageQuota?.({ groupId: String(id), sessionKey: key, reservation: codexReserve.reservation });
         }
         ctx.log(`[codex-imagegen] 失败 ${key}:`, error?.message ?? error);
-        sendJson({ ok: false, error: `Codex 生图发送失败：${error?.message ?? error}` }, 500, { safeError: true });
+        sendJson({ ok: false, error: `生图发送失败：${error?.message ?? error}` }, 500, { safeError: true });
       } finally {
         if (outFile) {
           try { fs.unlinkSync(outFile); } catch {}

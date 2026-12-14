@@ -678,7 +678,7 @@ export function createWakePromptAndScheduler(deps) {
     // 纯文字、原生及已配置 API 的回合都无需同步遍历本机 PATH。
     const hasCodexOrApi = intentSniff.needsImageGen && v2ToolEnabled('codexGenerateImage')
       && (hasOpenAiStudio || hasComfyUiStudio
-        || (!(isAgyNativeStudio && v2ToolEnabled('sendGeneratedImage')) && Boolean(resolveCodexBinary())));
+        || (studioCfg.provider === 'codex' && Boolean(resolveCodexBinary())));
     const proactiveImageHint = studioCfg.proactiveStrategy === 'contextual'
       ? '；当聊到穿搭、自拍或适合配图的场景时，可主动调画图或自拍工具分享一张图（保持克制，不刷屏）'
       : '';
@@ -688,11 +688,9 @@ export function createWakePromptAndScheduler(deps) {
         ? `【AI 画图与改图（AGY 原生生图）】当有人让你画图、发自拍或参考图片二创时：若当前环境提供同步 \`generate_image\` 工具请优先同步生图（命中下方本地参考图时**必须**在 \`ImagePaths: [...]\` 参数中传入对应本地路径；画自己时外貌严格以「⭐本人」参考图为准，勿照抄冲突的角色卡外貌文字）；若使用 \`invoke_subagent(TypeName="image-generator")\` 异步生图，可先调 \`qq_send_message\` 回一句简短等待（如“稍等我画一下～”），**收到生图路径后必须立即调用 \`qq_send_generated_image(key, imagePath, token, replyToMessageId?)\` 把图实际发到 QQ，绝对不能只口头回复“画好了”而不发图！**${proactiveImageHint}。\n\n`
         : (hasCodexOrApi
           ? `【AI 画图与改图】当有人让你用画图/生图，或参考群内某张图改图/二创时，直接调用 qq_codex_generate_image(key, prompt, token, referenceMessageIds?, shape?, replyToMessageId?) 即可一步生成并发出（宿主会自动挂载生图工作室参考图，无需再调 qq_send_generated_image）${proactiveImageHint}；若用 image-generator 子代理画图，收到成图路径后必须紧接着调用 \`qq_send_generated_image\` 发出，绝对不能只说“画好了”而不发图。\n\n`
-          : (v2ToolEnabled('sendGeneratedImage')
-            ? `【AI 画图与改图】需要画图或生成图片时，若用同步 \`generate_image\` 或异步 \`image-generator\` 子代理画完后，收到成图路径必须立即调用 \`qq_send_generated_image(key, imagePath, token)\` 实际发到 QQ，绝对不能只说“画好了”而不发图${proactiveImageHint}。\n\n`
-            : '')));
+          : ''));
     let turnRefs = [];
-    const refImageLine = (intentSniff.needsImageGen && (v2ToolEnabled('sendGeneratedImage') || v2ToolEnabled('codexGenerateImage')))
+    const refImageLine = imageGenLine
       ? (() => {
           const lowerQuery = String(contextQuery || '').toLowerCase();
           const hitsDynamicSelfName = selfNameCandidates.some((n) => lowerQuery.includes(n.toLowerCase()));
@@ -1082,7 +1080,7 @@ export function createWakePromptAndScheduler(deps) {
         const self = refs[0]?.isSelf ? '【本人外貌最高优先级】以首张本人参考图为准，忽略冲突的角色卡外貌。' : '';
         const tool = hasCodexOrApi
           ? '用 qq_codex_generate_image 生成并发出，宿主自动附带参考图。'
-          : (v2ToolEnabled('sendGeneratedImage') ? '用 generate_image 生成并调用 qq_send_generated_image 发出。' : '');
+          : (isAgyNativeStudio && v2ToolEnabled('sendGeneratedImage') ? '用 generate_image 生成并调用 qq_send_generated_image 发出。' : '');
         for (let count = refs.length; count > 0; count--) {
           const paths = refs.slice(0, count).map(ref => ref.filePath);
           const compact = `【生图】${tool}${self}ImagePaths: ${JSON.stringify(paths)}\n\n`;

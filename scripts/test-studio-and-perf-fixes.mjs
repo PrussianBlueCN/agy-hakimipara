@@ -826,3 +826,62 @@ test('记忆向量仅批量读取缺失项，同毫秒覆盖、外部写入和�
     fs.rmSync(stateDir, { recursive: true, force: true });
   }
 });
+
+test('工作室试画和提取通过 -i 传递实际原图，预览不入库，接口变化时不出图', async t => {
+  const { Readable } = await import('node:stream');
+  const { createExtensionsAndStickersRoutes } = await import('../src/routes/extensions-and-stickers.js');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'studio-preview-'));
+  const cli = path.join(root, 'mock.mjs');
+  const original = { CODEX_HOME: process.env.CODEX_HOME, CODEX_BIN: process.env.CODEX_BIN };
+  t.after(() => {
+    for (const [key, value] of Object.entries(original)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  process.env.CODEX_HOME = root;
+  process.env.CODEX_BIN = cli;
+  const store = createRefImageStore({ rootDir: root });
+  const src = store.add({ name: 'rain', dataBase64: TINY_PNG_B64, fileName: 'rain.png' });
+  const handler = createExtensionsAndStickersRoutes({ ROOT: root, refImageStore: store });
+  async function request(action, body, headers = {}) {
+    const req = Object.assign(Readable.from([Buffer.from(JSON.stringify(body))]), { method: 'POST', headers });
+    let result;
+    await handler(req, {}, { pathname: '/api/ref-images/' + action }, {
+      readBody: () => body,
+      sendJson: (payload, code = 200) => { result = { ...payload, code }; },
+    });
+    return result;
+  }
+  const preview = { provider: 'codex', prompt: 'rain', referenceIds: [src.id] };
+  assert.equal((await request('studio-preview', preview, {'x-agent-token':'test'})).code, 403);
+  assert.match((await request('studio-preview', preview)).error, /接口已改变/);
+  assert.match((await request('extract-outfit', { sourceRefId: src.id })).error, /AGY 原生/);
+  store.updateStudioConfig({provider:'openai-compat'});
+  assert.match((await request('extract-outfit', {sourceRefId:src.id})).error, /密钥/);
+  store.updateStudioConfig({ provider: 'codex' });
+  fs.writeFileSync(cli, `import fs from 'node:fs';
+    const i = process.argv.indexOf('-i');
+    const file = process.argv[i + 1];
+    if (i < 0 || !file.endsWith('.png') || fs.readFileSync(file).toString('base64') !== '${TINY_PNG_B64}') process.exit(2);
+    const sid = '119d3d00-0000-7000-8000-000000000001';
+    console.error('session id: ' + sid);
+    const out = process.env.CODEX_HOME + '/generated_images/' + sid;
+    fs.mkdirSync(out, {recursive:true});
+    fs.copyFileSync(file, out + '/result.png');
+  `);
+  for (const r of [
+    await request('studio-preview', preview),
+    await request('extract-outfit', { dataBase64: TINY_PNG_B64, autoSave: false }),
+  ]) {
+    assert.equal(r.ok, true, r.error);
+    assert.equal(r.previewDataUrl, 'data:image/png;base64,' + TINY_PNG_B64);
+    assert.equal(r.engineLabel, 'Codex CLI');
+  }
+  assert.equal(store.list().length, 1);
+  fs.writeFileSync(cli, "console.log('Please attach the reference image.');");
+  assert.match((await request('studio-preview', preview)).error, /提供参考图/);
+  fs.writeFileSync(cli, "console.log('HTTP 429 Too Many Requests');");
+  assert.match((await request('studio-preview', preview)).error, /限流/);
+});

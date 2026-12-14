@@ -12,7 +12,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { resolveNodeRuntimeExecutable } from './runtime-paths.js';
 
 export function resolveCodexBinary(configuredPath = '', envOverrides = {}) {
@@ -71,6 +71,20 @@ export function resolveCodexBinary(configuredPath = '', envOverrides = {}) {
     } catch {}
   }
   return '';
+}
+
+// Never expose CLI output, paths or account identifiers to the browser.
+export async function checkCodexLogin() {
+  const bin = resolveCodexBinary();
+  if (!bin) return { ok: false, error: '未找到 Codex CLI，请检查服务的 PATH。' };
+  return new Promise(resolve => {
+    execFile(bin, ['login', 'status'], { timeout: 6000, windowsHide: true, maxBuffer: 8192 }, (err, stdout, stderr) => {
+      const status = stdout + stderr;
+      if (/not logged in/i.test(status)) return resolve({ ok: false, error: '服务账号尚未登录，请在服务器执行 codex login。' });
+      if (err || !/logged in/i.test(status)) return resolve({ ok: false, error: '无法检查登录，请在服务器执行 codex login status。' });
+      resolve({ ok: true, method: /using ChatGPT/i.test(status) ? 'ChatGPT' : /API key/i.test(status) ? 'API Key' : 'Codex' });
+    });
+  });
 }
 
 function killProcessTree(child) {
@@ -165,7 +179,7 @@ export async function generateImageWithCodex({
     const limitedRefs = Array.isArray(referenceImages) ? referenceImages.slice(0, 3) : [];
     for (let i = 0; i < limitedRefs.length; i += 1) {
       const item = limitedRefs[i];
-      if (!item?.buffer || !Buffer.isBuffer(item.buffer)) continue;
+      if (!Buffer.isBuffer(item?.buffer) || !item.buffer.length) throw new Error('Codex 参考图缺失，已停止生图。');
       const ext = item.mimeType === 'image/png' ? '.png' : (item.mimeType === 'image/webp' ? '.webp' : '.jpg');
       const refPath = path.join(tmpRefDir, `ref_${i + 1}${ext}`);
       fs.writeFileSync(refPath, item.buffer);
@@ -226,8 +240,9 @@ export async function generateImageWithCodex({
     child.stdin.on('error', () => {});
     child.stdin.end(fullPrompt, 'utf8');
 
-    let exited = false;
-    child.on('close', () => { exited = true; });
+    let exited = false, launchFailed = false, exitCode;
+    child.once('error', () => { launchFailed = true; exited = true; });
+    child.once('close', code => { exitCode = code; exited = true; });
 
     const startedAt = Date.now();
     let sessionId = '';
@@ -246,7 +261,7 @@ export async function generateImageWithCodex({
         })
         .filter(Boolean)
         .sort((a, b) => b.mtimeMs - a.mtimeMs);
-      return pngs.length > 0 && pngs[0].size > 16_384 ? pngs[0].full : '';
+      return pngs.length > 0 && pngs[0].size >= 24 ? pngs[0].full : '';
     };
 
     while (Date.now() - startedAt < timeoutMs) {
@@ -261,7 +276,7 @@ export async function generateImageWithCodex({
           const sz1 = fs.statSync(cand).size;
           await sleep(400);
           const sz2 = fs.existsSync(cand) ? fs.statSync(cand).size : 0;
-          if (sz1 > 16_384 && sz1 === sz2) {
+          if ((exited || sz1 > 16_384) && sz1 === sz2) {
             foundPngPath = cand;
             killProcessTree(child);
             break;
@@ -273,6 +288,7 @@ export async function generateImageWithCodex({
       await sleep(600);
     }
 
+    const timedOut = !exited && Date.now() - startedAt >= timeoutMs;
     if (!foundPngPath) {
       killProcessTree(child);
       if (!sessionId) {
@@ -285,7 +301,20 @@ export async function generateImageWithCodex({
     }
 
     if (!foundPngPath || !fs.existsSync(foundPngPath)) {
-      throw new Error('Codex 未能在时限内产出图片（可能是云端额度限流或描述未触发 image_gen）');
+      if (launchFailed) throw new Error('Codex CLI 启动失败，请检查服务账号的执行权限。');
+      if (timedOut) throw new Error(`Codex 生图超过 ${Math.round(timeoutMs / 1000)} 秒，已停止等待。`);
+      if (/not logged in|unauthorized|refresh token.*failed|authentication required/i.test(combinedLog)) {
+        throw new Error('Codex 登录无效，请检查服务器上的 codex login status。');
+      }
+      if (/rate limit exceeded|too many requests|usage limit|insufficient_quota|HTTP 429/i.test(combinedLog)) {
+        throw new Error('Codex 返回限流或额度不足，请稍后再试。');
+      }
+      if (/please (?:attach|upload|provide).{0,40}image|请.{0,8}(?:上传|提供).{0,8}(?:原图|参考图)/i.test(combinedLog)) {
+        throw new Error('Codex 要求提供参考图，请检查原图是否有效。');
+      }
+      if (exitCode !== 0) throw new Error('Codex CLI 异常退出，请检查登录、网络和模型可用性。');
+      if (!sessionId) throw new Error('无法识别 Codex 会话编号，未能定位图片。请检查 CLI 版本。');
+      throw new Error('Codex 已结束但没有返回 PNG 图片，请检查当前模型是否支持 image_gen 或调整描述。');
     }
 
     const buf = fs.readFileSync(foundPngPath);

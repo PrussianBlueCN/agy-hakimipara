@@ -27,15 +27,14 @@ import {
 import {
   buildOutfitExtractionPrompt,
   detectRefImageMime, MAX_REF_IMAGE_BYTES,
-  generateImageViaComfyUi,
-  generateImageViaOpenAiCompat,
   normalizeRefTags,
   probeLocalComfyUi,
   probeOpenAiCompatModels,
   sanitizeRefText,
   validateLocalComfyUiUrl,
 } from '../ref-image-lib.js';
-import { generateImageWithCodex } from '../codex-imagegen.js';
+import { checkCodexLogin } from '../codex-imagegen.js';
+import { generateStudioImage } from '../studio-image.js';
 
 import { sendImageFile, sendChunkableImageJson, JSON_IMAGE_INLINE_MAX_BYTES } from './image-response.js';
 export { sendChunkableImageJson, JSON_IMAGE_INLINE_MAX_BYTES, JSON_IMAGE_CHUNK_BYTES } from './image-response.js';
@@ -130,6 +129,7 @@ function normalizeTagInput(tags) {
  * @param {object} ctx
  */
 export function createExtensionsAndStickersRoutes(ctx) {
+  let studioBusy = false;
   const {
     extensionManager,
     getStickerEntries,
@@ -1157,10 +1157,46 @@ export function createExtensionsAndStickersRoutes(ctx) {
         });
         return true;
       }
-      if (req.method === 'POST' && url.pathname === '/api/ref-images/extract-outfit') {
+      if (req.method === 'POST' && url.pathname === '/api/ref-images/codex-status') {
+        sendJson(await checkCodexLogin());
+        return true;
+      }
+      const preview = url.pathname === '/api/ref-images/studio-preview';
+      if (req.method === 'POST' && (preview || url.pathname === '/api/ref-images/extract-outfit')) {
+        if (studioBusy) {
+          sendJson({ ok: false, error: '工作室正在生成图片，请等待本次任务结束。' }, 409, { safeError: true });
+          return true;
+        }
+        studioBusy = true;
         let tempOutFile = '';
         try {
-          const body = await readJsonBodyWithLimit(req, 15 * 1024 * 1024, 60_000);
+          const body = await readJsonBodyWithLimit(req, preview ? 32 * 1024 : 15 * 1024 * 1024, 60_000);
+          const studioCfg = refImageStore.getStudioConfig({ maskSecret: false });
+          if ((preview || body?.provider) && body?.provider !== studioCfg.provider) {
+            throw new Error('生图接口已改变，请刷新工作室并确认当前接口。');
+          }
+          const outDir = path.join(ROOT ? path.join(ROOT, 'cat-workspace') : os.tmpdir(), preview ? 'studio-preview' : 'outfit-extract');
+          if (preview) {
+            const prompt = String(body.prompt || '').trim();
+            if (!prompt || prompt.length > 3000) throw new Error('请输入 1 至 3000 字的试画描述。');
+            const ids = body.referenceIds ?? [];
+            if (!Array.isArray(ids) || ids.length > 3 || new Set(ids).size !== ids.length) throw new Error('最多选择 3 张不同参考图。');
+            if (studioCfg.provider === 'comfyui' && ids.length > 1) throw new Error('ComfyUI 试画只支持 1 张参考图。');
+            const referenceImages = ids.map(id => {
+              const { buffer, mimeType, entry } = refImageStore.readFileBuffer(id);
+              if (entry.enabled === false) throw new Error('参考图已停用，请重新选择。');
+              return { buffer, mimeType, label: entry.name, note: entry.note };
+            });
+            const shape = ['1:1 square', '16:9 landscape', '9:16 portrait'].includes(body.shape) ? body.shape : '1:1 square';
+            const result = await generateStudioImage(studioCfg, { prompt, shape, referenceImages, outputDir: outDir });
+            tempOutFile = result.outputPath;
+            const bytes = await fs.promises.readFile(tempOutFile);
+            const mime = detectRefImageMime(bytes);
+            if (!mime) throw new Error('试画未返回有效图片。');
+            sendJson({ ok: true, previewDataUrl: `data:${mime};base64,${bytes.toString('base64')}`,
+              engineLabel: result.engineLabel, elapsedMs: result.elapsedMs, referenceCount: ids.length });
+            return true;
+          }
           let sourceBuf = null;
           let sourceEntry = null;
           const sourceRefId = sanitizeRefText(body?.sourceRefId, 64);
@@ -1188,78 +1224,24 @@ export function createExtensionsAndStickersRoutes(ctx) {
           const includeAccessories = body?.includeAccessories !== false;
           const extraHint = String(body?.extraHint || '').trim();
           const promptUsed = buildOutfitExtractionPrompt({ style, includeAccessories, extraHint });
-          const studioCfg = refImageStore.getStudioConfig({ maskSecret: false });
-          const outDir = ROOT
-            ? path.join(ROOT, 'cat-workspace', 'outfit-extract')
-            : path.join(os.tmpdir(), 'hakimi-outfit-extract');
-          fs.mkdirSync(outDir, { recursive: true });
-
-          const useComfyUi = studioCfg?.provider === 'comfyui' && Boolean(studioCfg.comfyuiBaseUrl);
-          const useOpenAi = studioCfg?.provider === 'openai-compat' && Boolean(studioCfg.apiBaseUrl && studioCfg.apiKey);
-          let engineLabel = 'Codex';
-          let genRes;
-          if (typeof extractImageImpl === 'function') {
-            engineLabel = 'Custom';
-            genRes = await extractImageImpl({
-              prompt: promptUsed,
-              referenceImages: [sourceBuf],
-              outputDir: outDir,
-              shape: '3:4 portrait',
-              style,
-              includeAccessories,
-              studioConfig: studioCfg,
-            });
-          } else if (useComfyUi) {
-            engineLabel = '本地 ComfyUI';
-            genRes = await generateImageViaComfyUi({
-              baseUrl: studioCfg.comfyuiBaseUrl,
-              checkpoint: studioCfg.comfyuiCheckpoint || '',
-              negativePrompt: studioCfg.comfyuiNegativePrompt,
-              steps: studioCfg.comfyuiSteps,
-              cfg: studioCfg.comfyuiCfg,
-              workflowJson: studioCfg.comfyuiWorkflowJson || '',
-              prompt: promptUsed,
-              referenceImages: [sourceBuf],
-              shape: '3:4 portrait',
-              outputDir: outDir,
-              timeoutMs: 180_000,
-            });
-          } else if (useOpenAi) {
-            engineLabel = 'OpenAI 兼容接口';
-            genRes = await generateImageViaOpenAiCompat({
-              baseUrl: studioCfg.apiBaseUrl,
-              authToken: studioCfg.apiKey,
-              model: studioCfg.model || 'gpt-image-1',
-              prompt: promptUsed,
-              referenceImages: [sourceBuf],
-              shape: '3:4 portrait',
-              outputDir: outDir,
-              timeoutMs: 90_000,
-            });
-          } else {
-            try {
-              genRes = await generateImageWithCodex({
-                prompt: promptUsed,
-                referenceImages: [sourceBuf],
-                shape: '3:4 portrait',
-                outputDir: outDir,
-                timeoutMs: 135_000,
-              });
-            } catch (codexErr) {
-              const msg = String(codexErr?.message ?? codexErr);
-              if (/未检测到 OpenAI Codex CLI|codex/i.test(msg)) {
-                throw new Error(`${msg}；控制台直接扒衣需使用本机 Codex CLI、OpenAI 兼容接口或本地 ComfyUI（可在上方工作室设置里切换）`);
-              }
-              throw codexErr;
-            }
-          }
-
+          const mimeType = detectRefImageMime(sourceBuf);
+          if (!mimeType) throw new Error('穿搭原图格式无效，请选择 PNG、JPG 或 WebP。');
+          const options = {
+            prompt: promptUsed, referenceImages: [{ buffer: sourceBuf, mimeType }],
+            outputDir: outDir, shape: '3:4 portrait',
+          };
+          const custom = typeof extractImageImpl === 'function';
+          const genRes = custom
+            ? await extractImageImpl({ ...options, style, includeAccessories, studioConfig: studioCfg })
+            : await generateStudioImage(studioCfg, options);
+          const engineLabel = custom ? 'Custom' : genRes.engineLabel;
           tempOutFile = String(genRes?.outputPath || '').trim();
           if (!tempOutFile || !fs.existsSync(tempOutFile)) {
             throw new Error('服饰提取未返回有效图片文件');
           }
           const outBuf = await fs.promises.readFile(tempOutFile);
-          const outMime = detectRefImageMime(outBuf) || 'image/png';
+          const outMime = detectRefImageMime(outBuf);
+          if (!outMime) throw new Error('服饰提取未返回有效图片。');
           const previewDataUrl = `data:${outMime};base64,${outBuf.toString('base64')}`;
 
           const rawBaseName = sanitizeRefText(String(body?.fileName || '').replace(/\.[^.]+$/, ''), 36);
@@ -1314,6 +1296,7 @@ export function createExtensionsAndStickersRoutes(ctx) {
         } catch (err) {
           sendJson({ ok: false, error: err?.message ?? String(err) }, 400, { safeError: true });
         } finally {
+          studioBusy = false;
           if (tempOutFile) {
             try { fs.unlinkSync(tempOutFile); } catch {}
           }

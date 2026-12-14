@@ -417,7 +417,7 @@ export async function generateImageViaOpenAiCompat({
   const endpointRoot = resolveOpenAiCompatEndpoint(baseUrl);
   const size = shape.includes('16:9')
     ? '1536x1024'
-    : (shape.includes('9:16') ? '1024x1536' : '1024x1024');
+    : (shape.includes('9:16') || shape.includes('portrait') ? '1024x1536' : '1024x1024');
 
   const refs = Array.isArray(referenceImages) ? referenceImages.filter((r) => Buffer.isBuffer(r?.buffer)).slice(0, 3) : [];
   const startedAt = Date.now();
@@ -782,8 +782,9 @@ export async function generateImageViaComfyUi({
       const upJson = await upRes.json().catch(() => ({}));
       const fname = String(upJson?.name || '').trim();
       const sub = String(upJson?.subfolder || '').trim().replace(/^\/+|\/+$/g, '');
-      refImageName = sub ? `${sub}/${fname}` : fname;
+      if (fname) refImageName = sub ? `${sub}/${fname}` : fname;
     }
+    if (!refImageName) throw new Error('ComfyUI 参考图上传失败，已停止生图。');
   }
 
   const workflow = buildComfyUiWorkflow({

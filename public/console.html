@@ -1535,93 +1535,26 @@
           <button type="button" class="small" id="refImageRefreshBtn">刷新参考图</button>
         </div>
       </div>
-      <div class="meta u-mt-4">主角自设图 · 四分类参考库（人物 / 服饰 / 场景 / 道具）· 按标签自动参考；可将其中 1 张人物图设为「⭐ 猫猫本人主设图」，群聊看图会自动省流对照认出自己。</div>
+      <div class="meta u-mt-4">人物、服饰、场景和道具可以组合使用。为图片设置标签后，聊天生图会按描述匹配参考图。</div>
       <div id="refImagesPanel" class="setting-list" style="margin-top:12px;padding:12px 14px;border-radius:12px;background:var(--surface-sunken);border:1px solid var(--border-subtle)">
-        <div id="refImageCatTabs" class="row" style="gap:6px;flex-wrap:wrap" role="tablist" aria-label="参考图分类筛选">
-          <button type="button" class="small primary" data-ref-cat="all">全部</button>
-          <button type="button" class="small" data-ref-cat="character">🧑 人物</button>
-          <button type="button" class="small" data-ref-cat="outfit">👗 服饰</button>
-          <button type="button" class="small" data-ref-cat="scene">🏞️ 场景</button>
-          <button type="button" class="small" data-ref-cat="prop">🎒 道具</button>
+        <div class="studio-row">
+          <strong id="studioActiveProvider">正在读取接口…</strong>
+          <span id="studioRouteHint" class="meta" role="status"></span>
+          <button type="button" class="small" id="studioCodexCheck" hidden>检查登录</button>
+          <span class="meta" id="studioCodexStatus" role="status"></span>
         </div>
-        <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px">
-          <input type="file" id="refImageFileInput" accept="image/png,image/jpeg,image/webp" hidden>
-          <button type="button" class="small" id="refImagePickBtn">选择图片</button>
-          <span class="meta" id="refImagePickedName" style="min-width:100px;max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">未选文件</span>
-          <select id="refImageCategory" style="width:110px" aria-label="参考图分类">
-            <option value="character">🧑 人物</option>
-            <option value="outfit">👗 服饰</option>
-            <option value="scene">🏞️ 场景</option>
-            <option value="prop">🎒 道具</option>
-          </select>
-          <input type="text" id="refImageName" placeholder="名称，如 猫猫日常立绘" style="width:150px" aria-label="参考图名称">
-          <input type="text" id="refImageTags" placeholder="触发标签（逗号/空格分隔），如 哈基米, 自拍" style="flex:1;min-width:190px" aria-label="触发标签">
-          <input type="text" id="refImageNote" placeholder="可选参考说明（如 保持蓝发双马尾与红围巾）" style="flex:1;min-width:200px" aria-label="参考说明">
-          <label class="inline-check-label" style="display:inline-flex;align-items:center;gap:5px;margin:0;width:auto;cursor:pointer">
-            <input type="checkbox" id="refImageIsSelf" style="width:auto">
-            <span>⭐ 设为猫猫本人</span>
-          </label>
-          <button type="button" class="small primary" id="refImageAddBtn">上传并添加</button>
-        </div>
-        <div class="meta u-mt-6" id="refImageMsg" role="status"></div>
-        <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px">
-          <input type="text" id="refImageTestInput" placeholder="输入测试生图描述，试测会命中哪几张参考图…" style="flex:1;min-width:220px" aria-label="试测标签匹配">
-          <button type="button" class="small" id="refImageTestBtn">试测命中</button>
-          <span class="meta" id="refImageTestResult"></span>
-        </div>
-        <details id="refOutfitExtractDetails" style="margin-top:10px;padding:8px 10px;border-radius:10px;background:var(--surface);border:1px solid var(--border-subtle)">
-          <summary style="cursor:pointer;font-weight:600;font-size:12.5px">👗 一键扒衣 / 提取服饰（从人物图剥离纯白底服装并入库，后续生图可直接调用换装）</summary>
-          <div class="meta u-mt-4">选一张带人物的穿搭图（或直接点下方人物卡片的「👗 扒衣」），AI 会去掉人物与背景，提取干净的纯白底服装参考图存进「👗 服饰」分类；之后聊天或日程提及服装名/标签即可直接穿在猫猫身上。</div>
-          <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px">
-            <input type="file" id="refOutfitFileInput" accept="image/png,image/jpeg,image/webp" hidden>
-            <button type="button" class="small" id="refOutfitPickBtn">选择穿搭原图</button>
-            <span class="meta" id="refOutfitSourceLabel" style="min-width:110px;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">未选择源图</span>
-            <button type="button" class="small" id="refOutfitClearSourceBtn" hidden>清空</button>
-            <select id="refOutfitStyle" style="width:155px" aria-label="提取呈现形式">
-              <option value="flatlay" selected>平铺拆解图 (Flat Lay)</option>
-              <option value="sheet">动漫服装设定图</option>
-              <option value="mannequin">无头人台立体展示</option>
-            </select>
-            <input type="text" id="refOutfitName" placeholder="入库名称，如 蓝白水手服" style="width:155px" aria-label="服饰入库名称">
-            <input type="text" id="refOutfitTags" placeholder="触发标签（逗号分隔），如 水手服, 校服" style="flex:1;min-width:180px" aria-label="服饰触发标签">
-          </div>
-          <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px">
-            <input type="text" id="refOutfitExtraHint" placeholder="可选补充要求（如：只保留连衣裙和蝴蝶结，去掉外套）" style="flex:1;min-width:220px" aria-label="服饰提取补充说明">
-            <label class="inline-check-label" style="display:inline-flex;align-items:center;gap:5px;margin:0;width:auto;cursor:pointer">
-              <input type="checkbox" id="refOutfitIncludeAcc" checked style="width:auto">
-              <span>含鞋袜/头饰配饰</span>
-            </label>
-            <label class="inline-check-label" style="display:inline-flex;align-items:center;gap:5px;margin:0;width:auto;cursor:pointer">
-              <input type="checkbox" id="refOutfitAutoSave" checked style="width:auto">
-              <span>提取后自动存进「👗 服饰」库</span>
-            </label>
-            <button type="button" class="small primary" id="refOutfitExtractBtn">✨ 开始提取服饰</button>
-          </div>
-          <div class="meta u-mt-6" id="refOutfitMsg" role="status"></div>
-          <div id="refOutfitResultWrap" style="margin-top:8px;padding:8px;border-radius:8px;background:var(--surface-sunken);border:1px solid var(--border-subtle)" hidden>
-            <div class="row" style="gap:10px;align-items:center;flex-wrap:wrap">
-              <img id="refOutfitPreviewImg" alt="提取后的纯白底服饰预览" style="max-width:140px;max-height:140px;border-radius:8px;background:#fff;object-fit:contain;border:1px solid var(--border-subtle)">
-              <div style="flex:1;min-width:180px;display:flex;flex-direction:column;gap:6px">
-                <div class="meta" id="refOutfitResultInfo"></div>
-                <div class="row" style="gap:6px;flex-wrap:wrap">
-                  <button type="button" class="small primary" id="refOutfitSaveBtn" hidden>💾 保存到「👗 服饰」库</button>
-                </div>
-              </div>
-            </div>
-          </div>
-        </details>
-        <details id="agyStudioSettingsDetails" open style="margin-top:10px;padding:8px 10px;border-radius:10px;background:var(--surface);border:1px solid var(--border-subtle)">
-          <summary style="cursor:pointer;font-weight:600;font-size:12.5px">⚙️ AGY 生图工作室设置（自设图秒认 · 生图接口 · 发图策略）</summary>
+        <details id="agyStudioSettingsDetails" style="margin-top:10px;padding:8px 10px;border-radius:10px;background:var(--surface);border:1px solid var(--border-subtle)">
+          <summary style="cursor:pointer;font-weight:600;font-size:12.5px">生图接口与聊天策略</summary>
           <div class="row" style="gap:10px;flex-wrap:wrap;align-items:center;margin-top:10px">
             <label class="inline-check-label" style="display:inline-flex;align-items:center;gap:6px;margin:0;width:auto;cursor:pointer">
               <input type="checkbox" id="studioAutoSelfRef" checked style="width:auto">
-              <span>看图自动附带 256px 猫猫主设图秒认自己（同会话只传 1 次，超宽/长截图自动跳过省 Token）</span>
+              <span>聊天看图时附带猫猫主设缩略图，用于识别自己</span>
             </label>
           </div>
           <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px">
             <label class="meta u-m-0" for="studioProvider">生图接口：</label>
             <select id="studioProvider" style="width:min(255px,100%)">
-              <option value="agy-native" selected>AGY 原生生图（内置 image-generator，零 Key）</option>
+              <option value="agy-native" selected>AGY 原生生图（仅聊天）</option>
               <option value="codex">本机 Codex CLI（内置 image_gen，支持直传参考图）</option>
               <option value="openai-compat">OpenAI 兼容接口 (/v1/images)</option>
               <option value="comfyui">本地 ComfyUI（127.0.0.x · 零 API 费 · 支持自定义工作流）</option>
@@ -1680,6 +1613,100 @@
             </details>
           </div>
         </details>
+        <div class="studio-draft" id="studioDraft">
+          <div class="studio-row"><strong>试画</strong><span class="meta">仅在这里预览，不发 QQ，不自动入库。生成会消耗当前接口的额度。</span></div>
+          <textarea id="refImageTestInput" rows="2" maxlength="3000" placeholder="描述想画的画面，例如：猫猫穿着蓝色雨衣，站在街角的花店前" aria-label="试画描述"></textarea>
+          <div class="studio-row">
+            <button type="button" class="small" id="refImageTestBtn">按标签匹配参考图</button>
+            <button type="button" class="small" id="studioUseSelf" hidden>加入猫猫主设</button>
+            <span class="meta" id="refImageTestResult" role="status">匹配不消耗生图额度，也可以从下方图库手选。</span>
+          </div>
+          <div class="studio-row" id="studioReferences"></div>
+          <div class="studio-row">
+            <select id="studioShape" aria-label="试画比例" style="width:auto">
+              <option value="1:1 square">方形 1:1</option><option value="9:16 portrait">竖版 9:16</option><option value="16:9 landscape">横版 16:9</option>
+            </select>
+            <button type="button" class="small primary" id="studioPreviewBtn" disabled>生成预览</button>
+            <span id="studioPreviewMsg" class="meta" role="status"></span>
+          </div>
+          <div id="studioPreviewResult" hidden>
+            <img id="studioPreviewImage" alt="本次试画结果">
+            <div class="studio-row"><a id="studioPreviewDownload" download="preview.png">下载原图</a><button type="button" id="studioPreviewClear" class="small">清除预览</button></div>
+          </div>
+        </div>
+        <details id="refOutfitExtractDetails" style="margin-top:10px;padding:8px 10px;border-radius:10px;background:var(--surface);border:1px solid var(--border-subtle)">
+          <summary style="cursor:pointer;font-weight:600;font-size:12.5px">提取服饰</summary>
+          <div class="meta u-mt-4">选择穿搭原图，或从图库点击「提取服饰」。生成一张只有服装和配饰的白底图，可作为换装参考。每次提取消耗当前接口的生图额度。</div>
+          <img id="refOutfitSourceImg" class="studio-source" alt="原图预览" hidden>
+          <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px">
+            <input type="file" id="refOutfitFileInput" accept="image/png,image/jpeg,image/webp" hidden>
+            <button type="button" class="small" id="refOutfitPickBtn">选择穿搭原图</button>
+            <span class="meta" id="refOutfitSourceLabel" style="min-width:110px;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">未选择源图</span>
+            <button type="button" class="small" id="refOutfitClearSourceBtn" hidden>清空</button>
+            <select id="refOutfitStyle" style="width:155px" aria-label="提取呈现形式">
+              <option value="flatlay" selected>平铺拆解图 (Flat Lay)</option>
+              <option value="sheet">动漫服装设定图</option>
+              <option value="mannequin">无头人台立体展示</option>
+            </select>
+            <input type="text" id="refOutfitName" placeholder="入库名称，如 蓝白水手服" style="width:155px" aria-label="服饰入库名称">
+            <input type="text" id="refOutfitTags" placeholder="触发标签（逗号分隔），如 水手服, 校服" style="flex:1;min-width:180px" aria-label="服饰触发标签">
+          </div>
+          <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px">
+            <input type="text" id="refOutfitExtraHint" placeholder="可选补充要求（如：只保留连衣裙和蝴蝶结，去掉外套）" style="flex:1;min-width:220px" aria-label="服饰提取补充说明">
+            <label class="inline-check-label" style="display:inline-flex;align-items:center;gap:5px;margin:0;width:auto;cursor:pointer">
+              <input type="checkbox" id="refOutfitIncludeAcc" checked style="width:auto">
+              <span>含鞋袜/头饰配饰</span>
+            </label>
+            <label class="inline-check-label" style="display:inline-flex;align-items:center;gap:5px;margin:0;width:auto;cursor:pointer">
+              <input type="checkbox" id="refOutfitAutoSave" style="width:auto">
+              <span>提取后自动存进「服饰」库</span>
+            </label>
+            <button type="button" class="small primary" id="refOutfitExtractBtn" disabled>提取并预览</button>
+          </div>
+          <div class="meta u-mt-6" id="refOutfitMsg" role="status"></div>
+          <div id="refOutfitResultWrap" style="margin-top:8px;padding:8px;border-radius:8px;background:var(--surface-sunken);border:1px solid var(--border-subtle)" hidden>
+            <div class="row" style="gap:10px;align-items:center;flex-wrap:wrap">
+              <img id="refOutfitPreviewImg" alt="提取后的纯白底服饰预览" style="max-width:140px;max-height:140px;border-radius:8px;background:#fff;object-fit:contain;border:1px solid var(--border-subtle)">
+              <div style="flex:1;min-width:180px;display:flex;flex-direction:column;gap:6px">
+                <div class="meta" id="refOutfitResultInfo"></div>
+                <div class="row" style="gap:6px;flex-wrap:wrap">
+                  <a id="studioOutfitDownload" download="outfit.png" hidden>下载服饰图</a>
+                  <button type="button" class="small primary" id="refOutfitSaveBtn" hidden>💾 保存到「服饰」库</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </details>
+        <details class="studio-draft">
+          <summary>添加参考图</summary>
+        <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px">
+          <input type="file" id="refImageFileInput" accept="image/png,image/jpeg,image/webp" hidden>
+          <button type="button" class="small" id="refImagePickBtn">选择图片</button>
+          <span class="meta" id="refImagePickedName" style="min-width:100px;max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">未选文件</span>
+          <select id="refImageCategory" style="width:110px" aria-label="参考图分类">
+            <option value="character">🧑 人物</option>
+            <option value="outfit">👗 服饰</option>
+            <option value="scene">🏞️ 场景</option>
+            <option value="prop">🎒 道具</option>
+          </select>
+          <input type="text" id="refImageName" placeholder="名称，如 猫猫日常立绘" style="width:150px" aria-label="参考图名称">
+          <input type="text" id="refImageTags" placeholder="触发标签（逗号/空格分隔），如 哈基米, 自拍" style="flex:1;min-width:190px" aria-label="触发标签">
+          <input type="text" id="refImageNote" placeholder="可选参考说明（如 保持蓝发双马尾与红围巾）" style="flex:1;min-width:200px" aria-label="参考说明">
+          <label class="inline-check-label" style="display:inline-flex;align-items:center;gap:5px;margin:0;width:auto;cursor:pointer">
+            <input type="checkbox" id="refImageIsSelf" style="width:auto">
+            <span>⭐ 设为猫猫本人</span>
+          </label>
+          <button type="button" class="small primary" id="refImageAddBtn">上传并添加</button>
+        </div>
+        <div class="meta u-mt-6" id="refImageMsg" role="status"></div>
+        </details>
+        <div id="refImageCatTabs" class="row" style="gap:6px;flex-wrap:wrap" role="tablist" aria-label="参考图分类筛选">
+          <button type="button" class="small primary" data-ref-cat="all">全部</button>
+          <button type="button" class="small" data-ref-cat="character">🧑 人物</button>
+          <button type="button" class="small" data-ref-cat="outfit">👗 服饰</button>
+          <button type="button" class="small" data-ref-cat="scene">🏞️ 场景</button>
+          <button type="button" class="small" data-ref-cat="prop">🎒 道具</button>
+        </div>
         <div id="refImageGrid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(min(205px,100%),1fr));gap:10px;margin-top:10px">
           <div class="meta" style="grid-column:1/-1;padding:10px 0">加载参考图库中…</div>
         </div>
