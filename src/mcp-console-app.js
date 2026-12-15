@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+import { readConsoleHtmlCached } from './console-template-assembler.js';
+import { compactCssPreservingStrings, compactJsPreservingTemplates } from './mcp-console-compactor.js';
+import { assembleConsoleTemplate } from './console-template-assembler.js';
 /**
  * Antigravity QQ 猫猫官方 MCP App 控制台服务 (src/mcp-console-app.js)
  *
@@ -173,6 +176,8 @@ export function createConsoleDriftWatchdog({
 }
 
 function getPluginVersion() {
+  const fp = readConsoleDiskFingerprint(CODE_ROOT);
+  if (fp?.version) return fp.version;
   try {
     const pkg = JSON.parse(fs.readFileSync(path.join(CODE_ROOT, 'package.json'), 'utf8'));
     const ver = String(pkg?.version || '').trim();
@@ -300,8 +305,7 @@ export function buildMcpConsoleHtml() {
   if (cachedMcpHtmlBody && cachedMcpHtmlKey === cacheKey) {
     return cachedMcpHtmlBody;
   }
-  const htmlPath = path.join(CODE_ROOT, 'public', 'console.html');
-  const rawHtml = fs.readFileSync(htmlPath, 'utf8');
+  const rawHtml = readConsoleHtmlCached(CODE_ROOT);
   const extAppsIife = getExtAppsInlineIife();
 
   const adapterScript = `
@@ -372,10 +376,10 @@ export function buildMcpConsoleHtml() {
   if (!AppClass) return;
 
   function syncTheme(_ctx) {
-    // 默认保持控制台深色模式，不被浅色宿主自动覆盖；用户可通过顶栏按钮随时手动切换深浅色
+    // 默认保持控制台浅色模式，不被深色宿主自动覆盖；用户可通过顶栏按钮随时手动切换深浅色
     if (!window.__catUserPickedTheme && !document.documentElement.dataset.theme) {
-      document.documentElement.dataset.theme = 'dark';
-      document.documentElement.style.colorScheme = 'dark';
+      document.documentElement.dataset.theme = 'light';
+      document.documentElement.style.colorScheme = 'light';
     }
   }
 
@@ -531,25 +535,58 @@ export function buildMcpConsoleHtml() {
     return p === 'api/status';
   }
 
+  function isLowPriorityMediaTask(task) {
+    var m = String((task && task.args && task.args.method) || 'GET').toUpperCase();
+    if (m !== 'GET') return false;
+    var p = String((task && task.args && task.args.path) || '');
+    while (p.charAt(0) === '/') p = p.slice(1);
+    return p.indexOf('api/memory-v2/avatar') === 0 || p.indexOf('api/stickers/image') === 0;
+  }
+
   function pumpQueue() {
     while (queue.length > 0 && (inFlight + statusInFlight) < MAX_TOTAL_INFLIGHT) {
       var dispatched = false;
-      for (var i = 0; i < queue.length; i += 1) {
-        var cand = queue[i];
-        if (isStatusProbeTask(cand)) {
-          if (statusInFlight < MAX_STATUS_CONCURRENT) {
+      var i;
+      var cand;
+      // 1) 优先派发 api/status 探活快车道
+      if (statusInFlight < MAX_STATUS_CONCURRENT) {
+        for (i = 0; i < queue.length; i += 1) {
+          cand = queue[i];
+          if (isStatusProbeTask(cand)) {
             queue.splice(i, 1);
             statusInFlight += 1;
             runTask(cand, true);
             dispatched = true;
             break;
           }
-        } else if (inFlight < MAX_CONCURRENT) {
-          queue.splice(i, 1);
-          inFlight += 1;
-          runTask(cand, false);
-          dispatched = true;
-          break;
+        }
+        if (dispatched) continue;
+      }
+      // 2) 优先派发前台交互数据请求（如 starmap / overview / 配置保存），绝不被批量头像或贴纸缩略图队头阻塞
+      if (inFlight < MAX_CONCURRENT) {
+        for (i = 0; i < queue.length; i += 1) {
+          cand = queue[i];
+          if (!isStatusProbeTask(cand) && !isLowPriorityMediaTask(cand)) {
+            queue.splice(i, 1);
+            inFlight += 1;
+            runTask(cand, false);
+            dispatched = true;
+            break;
+          }
+        }
+        if (dispatched) continue;
+      }
+      // 3) 后台缩略图/头像请求仅在前台完全空闲（inFlight === 0）时单槽涓流拉取，始终预留 1 个交互槽位秒响应点击
+      if (inFlight === 0) {
+        for (i = 0; i < queue.length; i += 1) {
+          cand = queue[i];
+          if (isLowPriorityMediaTask(cand)) {
+            queue.splice(i, 1);
+            inFlight += 1;
+            runTask(cand, false);
+            dispatched = true;
+            break;
+          }
         }
       }
       if (!dispatched) break;
@@ -827,11 +864,11 @@ export function buildMcpConsoleHtml() {
 })();
 </script>`;
 
-  let outHtml = rawHtml.replace('<head>', () => `<head>\n${adapterScript}`);
+  let outHtml = rawHtml.replace(/<style>([\s\S]*?)<\/style>/gi, (_m, body) => '<style>\n' + compactCssPreservingStrings(body) + '\n</style>').replace('<head>', () => '<head>\n' + adapterScript);
   // 单文件内联打包兼容：将拆分后的 <link rel="stylesheet" href="/styles/*.css"> 与 <script src="/views/*.js"> 全部内联进单文件 HTML，保证 MCP App 零外链自包含。
   outHtml = outHtml.replace(/<link\s+rel="stylesheet"\s+href="\/styles\/([a-z0-9-]+\.css)(?:\?[^"]*)?"\s*\/?>/gi, (_m, fileName) => {
     try {
-      const cssSrc = fs.readFileSync(path.join(CODE_ROOT, 'public', 'styles', fileName), 'utf8').replace(/<\/style/gi, '<\\/style');
+      const cssSrc = compactCssPreservingStrings(fs.readFileSync(path.join(CODE_ROOT, 'public', 'styles', fileName), 'utf8')).replace(/<\/style/gi, '<\\/style');
       return `<style>\n${cssSrc}\n</style>`;
     } catch {
       return '';
@@ -845,7 +882,7 @@ export function buildMcpConsoleHtml() {
     while ((m = tagRe.exec(block)) !== null) {
       const fileName = m[1];
       try {
-        const viewSrc = fs.readFileSync(path.join(CODE_ROOT, 'public', 'views', fileName), 'utf8').replace(/<\/script/gi, '<\\/script');
+        const viewSrc = compactJsPreservingTemplates(fs.readFileSync(path.join(CODE_ROOT, 'public', 'views', fileName), 'utf8')).replace(/<\/script/gi, '<\\/script');
         chunks.push(`// === view: ${fileName} ===\n${viewSrc}`);
       } catch {}
     }
@@ -861,6 +898,11 @@ export function buildMcpConsoleHtml() {
     const avatarBuf = fs.readFileSync(path.join(CODE_ROOT, 'assets', 'author-avatar.jpg'));
     const dataUri = `data:image/jpeg;base64,${avatarBuf.toString('base64')}`;
     outHtml = outHtml.replace(/\/author-avatar\.jpg(?:\?[^"'\s)]*)?/g, dataUri);
+  } catch {}
+  try {
+    const qrLightBuf = fs.readFileSync(path.join(CODE_ROOT, 'assets', 'feedback-qq-group-qr-light.jpg'));
+    const qrLightUri = `data:image/jpeg;base64,${qrLightBuf.toString('base64')}`;
+    outHtml = outHtml.replace(/\/feedback-qq-qr-light\.jpg(?:\?[^"'\s)]*)?/g, qrLightUri);
   } catch {}
   try {
     const qrBuf = fs.readFileSync(path.join(CODE_ROOT, 'assets', 'feedback-qq-group-qr.jpg'));
@@ -1101,28 +1143,43 @@ async function openExternalBrowserConsole({ clientHandlesOpen = false } = {}) {
   return { ok: true, port, url, openedByServer: false };
 }
 
+let uiHashStatSig = '';
+let uiHashCachedVal = '';
+
 export function getConsoleUiHash() {
   try {
-    const h = crypto.createHash('sha256');
-    const htmlPath = path.join(CODE_ROOT, 'public', 'console.html');
-    h.update(fs.readFileSync(htmlPath));
+    const trackedFiles = [path.join(CODE_ROOT, 'public', 'console.html')];
     const mcpAppPath = path.join(CODE_ROOT, 'src', 'mcp-console-app.js');
-    if (fs.existsSync(mcpAppPath)) {
-      h.update(fs.readFileSync(mcpAppPath));
-    }
+    if (fs.existsSync(mcpAppPath)) trackedFiles.push(mcpAppPath);
     const stylesDir = path.join(CODE_ROOT, 'public', 'styles');
     if (fs.existsSync(stylesDir)) {
       for (const name of fs.readdirSync(stylesDir).filter((f) => f.endsWith('.css')).sort()) {
-        h.update(fs.readFileSync(path.join(stylesDir, name)));
+        trackedFiles.push(path.join(stylesDir, name));
       }
     }
     const viewsDir = path.join(CODE_ROOT, 'public', 'views');
     if (fs.existsSync(viewsDir)) {
       for (const name of fs.readdirSync(viewsDir).filter((f) => f.endsWith('.js')).sort()) {
-        h.update(fs.readFileSync(path.join(viewsDir, name)));
+        trackedFiles.push(path.join(viewsDir, name));
       }
     }
-    return h.digest('hex').slice(0, 8);
+    const sigParts = [];
+    for (const fp of trackedFiles) {
+      const st = fs.statSync(fp);
+      sigParts.push(`${fp}:${st.mtimeMs}:${st.size}`);
+    }
+    const nextSig = sigParts.join('|');
+    if (uiHashCachedVal && nextSig === uiHashStatSig) {
+      return uiHashCachedVal;
+    }
+    const h = crypto.createHash('sha256');
+    for (const fp of trackedFiles) {
+      h.update(fs.readFileSync(fp));
+    }
+    const digest = h.digest('hex').slice(0, 8);
+    uiHashStatSig = nextSig;
+    uiHashCachedVal = digest;
+    return digest;
   } catch {
     return 'v1';
   }

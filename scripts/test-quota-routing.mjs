@@ -214,4 +214,45 @@ for (const [today, tomorrow] of [
   ['2026-03-08T08:00Z', '2026-03-09T07:00Z'],
   ['2026-11-01T07:00Z', '2026-11-02T08:00Z'],
 ]) assert.equal(nextPacificMidnight(Date.parse(today)), Date.parse(tomorrow));
+{
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'quota-session-upgrade-'));
+  try {
+    const stateFile = path.join(dir, 'sessions.json');
+    fs.writeFileSync(stateFile, JSON.stringify({ sessions: {
+      old: { lastBackend: 'gemini-api', conversationId: 'prior-cli-conv', lastPromptTokens: 200 },
+      http: { lastBackend: 'gemini-api', conversationId: 'ext-temporary' },
+    }}));
+    const client = new AgyApiClient({ stateFile });
+    assert.equal(client._sessions.get('old').lastBackend, 'gemini-cli');
+    assert.equal(client._sessions.get('old').conversationId, 'prior-cli-conv');
+    assert.equal(client._sessions.get('http').lastBackend, 'gemini-api');
+    assert.equal(client._sessions.get('http').conversationId, null);
+  } finally { fs.rmSync(dir, { recursive: true }); }
+}
+
+// The v4 direct Gemini backend and the Gemini-via-CLI route need distinct conversations.
+{
+  const h = harness([ok, ok]);
+  await h.run();
+  const session = h.client._ensureSessionRecord('session');
+  assert.equal(session.lastBackend, 'gemini-cli');
+  h.client.setBackendMode('gemini-api');
+  let direct = 0;
+  h.client._runTurnViaExternalApi = async (s, job, provider) => {
+    assert.equal(provider, 'gemini-api');
+    assert.equal(s.conversationId, null);
+    s.conversationId = 'ext-test';
+    direct++;
+  };
+  await h.run();
+  assert.equal(direct, 1);
+  assert.equal(h.routing.status().api, 1);
+  assert.equal(h.routing.status().account, 0);
+  assert.equal(h.client.getLiveStatus().quotaRouting.next, 'external');
+  h.client.setBackendMode('agy-cli');
+  await h.run();
+  assert.equal(h.calls.length, 2);
+  assert.ok(!h.calls[1].args.includes('--conversation'));
+}
+
 console.log('PASS quota routing, fallback, isolation, guards, caps, recovery, key storage and DST');

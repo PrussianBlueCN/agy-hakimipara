@@ -1,8 +1,8 @@
-# 🐾 AGY哈基米控制台 · HAKIMI☆PARA (`agy-hakimipara`) ![Version](https://img.shields.io/badge/version-v3.4.27-blue)
+# 🐾 AGY哈基米控制台 · HAKIMI☆PARA (`agy-hakimipara`) ![Version](https://img.shields.io/badge/version-v4.0.2-blue)
 
 <p align="left">
   <img src="assets/author-avatar.jpg" width="76" height="76" alt="Bilibili 陆嘉静" style="border-radius:16px;vertical-align:middle;margin-right:12px" />
-  <b>作者：Bilibili 陆嘉静 · 当前版本：v3.4.27</b>
+  <b>作者：Bilibili 陆嘉静 · 当前版本：v4.0.2</b>
 </p>
 
 > **在 Google Antigravity 客户端里开一座哈基米乐园（HAKIMI☆PARA）**  
@@ -120,10 +120,10 @@ npm start
 ### 主对话优先使用 Gemini API
 
 1. 准备 Node.js 22.13 或更新版本，安装依赖后用 `npm start` 启动。API 通道需要支持 `modelProvider` 的本机 `agy` CLI。订阅通道仍使用已登录的 Antigravity 客户端或 CLI，请保持其默认账号认证设置。
-2. 打开控制台的「模型与思考强度 → AI 推理引擎与额度」，在本机输入 Gemini API Key，选择「API 优先，订阅兜底」，点击「保存引擎与额度设置」。API 模型留空时跟随当前会话的 Gemini 模型，非 Gemini 会话使用项目默认 Gemini 模型。若 CLI 提示模型不可用，请单独填写该 Key 支持的 Gemini 模型 ID。
+2. 打开控制台的「模型与思考强度 → 高级 · AI 推理引擎与额度」，在本机输入 Gemini API Key，选择「API 优先，订阅兜底」，点击「保存引擎与额度设置」。API 模型留空时跟随当前会话的 Gemini 模型，非 Gemini 会话使用项目默认 Gemini 模型。若 CLI 提示模型不可用，请单独填写该 Key 支持的 Gemini 模型 ID。
 3. 点击「刷新用量」可查看下一回合预计使用的通道、今日尝试回合数和 API 冷却截止时间。可以改成仅 API、仅订阅或订阅优先。仅 API 模式不会回退到账号。
 
-API 优先是默认策略。未提供密钥时沿用账号。密钥单独存放在数据目录的 `state/gemini-api.key`，本机文件优先于启动进程的 `GEMINI_API_KEY`。清除本地密钥后仍可能使用环境变量。不要共享该文件或包含它的备份。策略、模型和上限保存在 `config.json` 的 `agy.quotaRouting` 中。
+选择自动、客户端或 agy CLI 引擎时，默认策略为 API 优先，未提供密钥时沿用账号。4.0.2 新增的 OpenAI 兼容和 Google Gemini 官方直连模式使用各自的接口设置，跳过这里的额度策略。仅 API 和仅订阅模式会禁用 AGY 的额外 429 备用接口。密钥单独存放在数据目录的 `state/gemini-api.key`，本机文件优先于启动进程的 `GEMINI_API_KEY`。清除本地密钥后仍可能使用环境变量。不要共享该文件或包含它的备份。策略、模型和上限保存在 `config.json` 的 `agy.quotaRouting` 中。
 
 - 每日上限按 API 通道尝试的回合计数，默认 0 表示不限。一个回合内可能多次请求模型，此上限无法保证免费或限制实际账单。语音、图片、独立语义辅助等单独调用仍按各自配置运行。
 - API 触发日配额或本机回合上限时，暂停到美国太平洋时间次日零点。分钟限流和未注明周期的 429 默认暂停 60 秒，若有较长的重试提示则延后。冷却结束后按策略在下次请求时恢复。更换密钥或 API 模型会清除 API 冷却，保留当日计数。
@@ -168,6 +168,7 @@ API 优先是默认策略。未提供密钥时沿用账号。密钥单独存放�
 - `/silent` / `/active`：开启静默模式 / 恢复活跃
 - `/reset`：重置当前群会话上下文
 - `/status`：查看当前会话、模型与白名单状态
+- `/model` / `/model list` / `/model <编号或关键词> [0-5]` / `/model effort [0-5]`：查看当前模型与可用列表、按编号或关键词热切换模型，以及用 `0-5` 或英文调整思考强度
 
 ---
 

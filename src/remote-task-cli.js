@@ -20,7 +20,7 @@ export function taskEffort(value, model) {
 }
 
 export async function remoteCatalog(api) {
-  const { models, source, probed } = await api.fetchAvailableModels();
+  const { models, source, probed } = await api.fetchAvailableModels({ subscriptionOnly: true });
   const ids = models.map(m => m.id).filter(id => normalizeTaskModel(id) && !legacy.has(id));
   return { ids, source, probed: Boolean(probed), policy: 'account-only',
     orchestratorModels: ids.filter(isOrchestrator),
@@ -163,7 +163,8 @@ export async function executeRoutedTask(api, task, opts, action, desktop) {
     if (state.aborted) return { aborted: true };
     // Shared account usage and concurrency, independent of the chat policy.
     if (api.getCircuitStatus().open) throw new Error('订阅通道冷却中，请稍后再派活');
-    const backend = await api._selectTurnBackend();
+    // External HTTP chat backends never execute a subscription task.
+    const backend = (await api._selectTurnBackend()) === 'client-ls' ? 'client-ls' : 'agy-cli';
     if (state.aborted) return { aborted: true };
     if (task.fileMode && backend === 'client-ls') throw new Error('成品附件仅支持 AGY CLI');
     if (api.getCircuitStatus().open) throw new Error('订阅通道冷却中，请稍后再派活');

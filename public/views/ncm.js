@@ -113,6 +113,8 @@
     }
 
     const accEl = document.getElementById('ncmAccountStatus');
+    const accSec = document.getElementById('section-ncm-account');
+    const qrStage = document.getElementById('ncmQrStage');
     const logoutBtn = document.getElementById('ncmLogoutBtn');
     const leaveBtn = document.getElementById('ncmRoomLeaveBtn');
     const inviteEl = document.getElementById('ncmRoomInviteRow');
@@ -121,6 +123,8 @@
         ? `已登录小号：${snap.account?.nickname || '网易云用户'}（UID ${snap.account?.userId || ''} · ${snap.account?.vipType ? 'VIP' : '非 VIP'}）`
         : '尚未登录网易云小号（请使用独立小号扫码，避免主号风控）。';
     }
+    if (accSec) accSec.classList.toggle('is-connected-compact', Boolean(snap.loggedIn));
+    if (qrStage && snap.loggedIn && !ncmActiveUnikey) qrStage.hidden = true;
     if (logoutBtn) logoutBtn.hidden = !snap.loggedIn;
     if (leaveBtn) leaveBtn.hidden = !inRoom;
     if (inviteEl) {
@@ -130,6 +134,9 @@
       } else {
         inviteEl.hidden = true;
       }
+    }
+    if (typeof currentConsolePage === 'string' && currentConsolePage === 'ncm' && typeof window.syncActivePageSubTabs === 'function') {
+      window.syncActivePageSubTabs('ncm');
     }
 
     const cardsGrid = document.getElementById('ncmCardsGrid');
@@ -166,6 +173,7 @@
     setVal('ncmCfgClientPath', cfg.clientPath || '');
     setVal('ncmCfgSoloCdMin', cfg.soloOpenCooldownMin ?? 30);
     setVal('ncmCfgDebounceSec', cfg.trackChangeDebounceSec ?? 15);
+    setVal('ncmCfgListenClipSec', cfg.listenClipSec ?? 0);
   }
 
   async function refreshNcmAdmin({ fillForm = false } = {}) {
@@ -184,7 +192,7 @@
 
   // 本地平滑进度条推进（仅在 ncm 页可见时）
   ncmTickTimer = setInterval(() => {
-    if (typeof currentConsolePage !== 'undefined' && currentConsolePage === 'ncm' && ncmLastSnap?.room?.playing) {
+    if (!document.hidden && typeof currentConsolePage !== 'undefined' && currentConsolePage === 'ncm' && ncmLastSnap?.room?.playing) {
       renderNcmStage(ncmLastSnap);
     }
   }, 1000);
@@ -308,6 +316,9 @@
         autoReactOnLink: document.getElementById('ncmCfgAutoLink')?.checked === true,
         soloOpenCooldownMin: Number(document.getElementById('ncmCfgSoloCdMin')?.value) || 30,
         trackChangeDebounceSec: Number(document.getElementById('ncmCfgDebounceSec')?.value) || 15,
+        listenClipSec: String(document.getElementById('ncmCfgListenClipSec')?.value ?? '').trim() === ''
+          ? 0
+          : Number(document.getElementById('ncmCfgListenClipSec')?.value),
       };
       const r = await api('/api/ncm/config', 'POST', payload);
       if (!r?.ok) throw new Error(r?.error || '保存失败');

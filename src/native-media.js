@@ -10,7 +10,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import crypto from 'node:crypto';
+import crypto, { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { resolveFfmpeg } from './voice-core.js';
 
@@ -23,9 +23,9 @@ export const NATIVE_VIDEO_DEFAULTS = Object.freeze({
 });
 
 export const NATIVE_AUDIO_DEFAULTS = Object.freeze({
-  maxSeconds: 180,
-  maxBytes: 4 * 1024 * 1024,
-  timeoutMs: 25_000,
+  maxSeconds: 600,
+  maxBytes: 16 * 1024 * 1024,
+  timeoutMs: 45_000,
 });
 
 export function detectVideoFormat(buf) {
@@ -77,7 +77,7 @@ export function detectAudioFormat(buf) {
   return '';
 }
 
-const CACHE_FILE_RE = /^(?:vid|aud)_[0-9a-f]{12,40}\.(?:mp4|webm|mov|mp3|wav|m4a|ogg|aac)$/i;
+const CACHE_FILE_RE = /^(?:vid|aud)_[0-9a-f]{12,40}(?:_s\d+_t\d+)?\.(?:mp4|webm|mov|mp3|wav|m4a|ogg|aac)$/i;
 
 /**
  * 清理受控音视频缓存目录中的过期或超总容量上限的文件。
@@ -155,10 +155,18 @@ function runFfmpegAsync(ffmpegPath, args, timeoutMs) {
     let timer = null;
     let proc;
     try {
-      proc = spawn(ffmpegPath, args, {
-        stdio: 'ignore',
-        windowsHide: true,
-      });
+      const ffStr = String(ffmpegPath || '');
+      const useWinCmdShell = process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(ffStr);
+      const isJsScript = /\.(?:m?js|cjs)$/i.test(ffStr);
+      proc = useWinCmdShell
+        ? spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/c', ffmpegPath, ...args], {
+          stdio: 'ignore',
+          windowsHide: true,
+        })
+        : spawn(isJsScript ? process.execPath : ffmpegPath, isJsScript ? [ffmpegPath, ...args] : args, {
+          stdio: 'ignore',
+          windowsHide: true,
+        });
     } catch {
       resolve({ status: -1 });
       return;
@@ -215,7 +223,7 @@ export async function prepareNativeVideoFile({
   fs.mkdirSync(cacheDir, { recursive: true });
   pruneMediaCache(cacheDir);
 
-  const hash = crypto.createHash('sha1').update(buffer).digest('hex').slice(0, 16);
+  const hash = createHash('sha1').update(buffer).digest('hex').slice(0, 16);
   const directCacheExt = detectedExt === '.webm' || detectedExt === '.mov' ? detectedExt : '.mp4';
   const cachedMp4 = path.resolve(cacheDir, `vid_${hash}.mp4`);
   const cachedDirect = path.resolve(cacheDir, `vid_${hash}${directCacheExt}`);
@@ -371,13 +379,18 @@ export async function prepareNativeAudioFile({
   const cleanStartSec = Number.isFinite(Number(startSec)) && Number(startSec) > 0
     ? Math.min(3600, Math.round(Number(startSec) * 10) / 10)
     : 0;
-  const hash = crypto.createHash('sha1').update(buffer).digest('hex').slice(0, 16);
-  const clipSuffix = (cleanStartSec > 0 || maxSeconds !== NATIVE_AUDIO_DEFAULTS.maxSeconds)
-    ? `_s${Math.round(cleanStartSec)}_t${Math.round(maxSeconds)}`
+  const parsedMaxSec = Number(maxSeconds);
+  const isUnlimitedDuration = !Number.isFinite(parsedMaxSec) || parsedMaxSec <= 0;
+  const effectiveMaxSec = isUnlimitedDuration ? 0 : Math.round(parsedMaxSec);
+  const hash = createHash('sha1').update(buffer).digest('hex').slice(0, 16);
+  const clipSuffix = (cleanStartSec > 0 || effectiveMaxSec !== NATIVE_AUDIO_DEFAULTS.maxSeconds)
+    ? `_s${Math.round(cleanStartSec)}_t${effectiveMaxSec}`
     : '';
   const cachedMp3 = path.resolve(cacheDir, `aud_${hash}${clipSuffix}.mp3`);
   const directExt = ['.mp3', '.wav', '.ogg', '.m4a', '.aac'].includes(detectedExt) ? detectedExt : '';
-  const cachedDirect = (directExt && cleanStartSec === 0) ? path.resolve(cacheDir, `aud_${hash}${directExt}`) : '';
+  const cachedDirect = (directExt && cleanStartSec === 0 && (isUnlimitedDuration || effectiveMaxSec === NATIVE_AUDIO_DEFAULTS.maxSeconds))
+    ? path.resolve(cacheDir, `aud_${hash}${directExt}`)
+    : '';
 
   if (fs.existsSync(cachedMp3)) {
     const st = fs.statSync(cachedMp3);
@@ -390,7 +403,7 @@ export async function prepareNativeAudioFile({
         fromCache: true,
         transcoded: true,
         startSecApplied: cleanStartSec,
-        maxSecondsApplied: maxSeconds,
+        maxSecondsApplied: effectiveMaxSec,
       };
     }
   }
@@ -412,7 +425,7 @@ export async function prepareNativeAudioFile({
       const buildFfmpegArgs = (seekSec) => [
         '-y', '-v', 'error',
         ...(seekSec > 0 ? ['-ss', String(seekSec)] : []),
-        '-t', String(maxSeconds),
+        ...(effectiveMaxSec > 0 ? ['-t', String(effectiveMaxSec)] : []),
         '-i', inFile,
         '-vn',
         '-ac', '1',
@@ -441,7 +454,7 @@ export async function prepareNativeAudioFile({
             fromCache: false,
             transcoded: true,
             startSecApplied: appliedStart,
-            maxSecondsApplied: maxSeconds,
+            maxSecondsApplied: effectiveMaxSec,
           };
         }
       }

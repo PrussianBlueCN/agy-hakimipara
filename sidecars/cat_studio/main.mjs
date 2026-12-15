@@ -18,6 +18,7 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { CODE_ROOT, ensureRuntimeInitialized, resolveDataDir, resolveNodeRuntimeExecutable } from '../../src/runtime-paths.js';
+import { readConsoleHtmlCached } from '../../src/console-template-assembler.js';
 
 function readBridgePort() {
   try {
@@ -200,8 +201,10 @@ export function createSidecarRequestHandler({
       return;
     }
 
-    if (req.method === 'GET' && (pathname === '/author-avatar.jpg' || pathname === '/feedback-qq-qr.jpg')) {
-      const names = pathname === '/feedback-qq-qr.jpg' ? ['feedback-qq-group-qr.jpg', 'feedback-qq-qr.jpg'] : ['author-avatar.jpg'];
+    if (req.method === 'GET' && (pathname === '/author-avatar.jpg' || pathname === '/feedback-qq-qr.jpg' || pathname === '/feedback-qq-qr-light.jpg')) {
+      const names = pathname === '/feedback-qq-qr-light.jpg'
+        ? ['feedback-qq-group-qr-light.jpg', 'feedback-qq-qr-light.jpg']
+        : (pathname === '/feedback-qq-qr.jpg' ? ['feedback-qq-group-qr.jpg', 'feedback-qq-qr.jpg'] : ['author-avatar.jpg']);
       const candidates = names.flatMap((n) => [path.join(codeRoot, 'assets', n), path.join(codeRoot, 'public', n)]);
       const hitPath = candidates.find((p) => fs.existsSync(p));
       if (!hitPath) {
@@ -270,7 +273,7 @@ export function createSidecarRequestHandler({
     // 3. 首页静态 HTML 壳：绝不向 HTML 注入明文 consoleToken 或 sidecarToken
     if (req.method === 'GET' && (pathname === '/' || pathname === '/index.html')) {
       try {
-        let html = fs.readFileSync(path.join(codeRoot, 'public', 'console.html'), 'utf8');
+        let html = readConsoleHtmlCached(codeRoot);
         const bootPayload = JSON.stringify({
           embedded: true,
           bridgePort,

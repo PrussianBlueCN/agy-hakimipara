@@ -205,6 +205,8 @@ test('Batch4-1: 免 CLI 备用空会话预建池（Standby Cascade Pool）在第
       '接管的备用空会话首包必须携带预解析好的 cascadeConfig',
     );
     assert.equal(turnEndTimings?.usedStandbyCascade, true);
+    // The v4 session writer can still be renaming a snapshot at turn/end.
+    await client.flushStateAsync();
   } finally {
     await fs.promises.rm(tmpHome, { recursive: true, force: true });
   }

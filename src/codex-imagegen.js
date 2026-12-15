@@ -150,7 +150,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
  * @param {string} [options.shape] 画幅，如 '1:1 square' / '16:9 landscape' / '9:16 vertical'
  * @param {boolean} [options.transparent] 是否透明底
  * @param {string} options.outputDir 安全输出目录（例如 cat-workspace）
- * @param {number} [options.timeoutMs] 超时毫秒数（默认 135000ms，早于客户端 MCP 180s 硬上限）
+ * @param {number} [options.timeoutMs] 超时毫秒数（默认 160000ms，仍低于客户端 MCP 180s 硬上限）
  */
 export async function generateImageWithCodex({
   prompt,
@@ -158,7 +158,7 @@ export async function generateImageWithCodex({
   shape = '1:1 square',
   transparent = false,
   outputDir,
-  timeoutMs = 135_000,
+  timeoutMs = 160_000,
   codexBin = '',
 }) {
   const bin = resolveCodexBinary(codexBin);
@@ -197,7 +197,8 @@ export async function generateImageWithCodex({
       transparent: Boolean(transparent),
     });
 
-    const args = ['exec', '--skip-git-repo-check', '-s', 'read-only'];
+    // 显式覆写低思考强度（不影响用户全局 ~/.codex/config.toml），避免继承 high 导致生图前空耗 40s 长思考
+    const args = ['exec', '--skip-git-repo-check', '-s', 'read-only', '-c', 'model_reasoning_effort="low"'];
     for (const r of refFiles) {
       args.push('-i', r.filePath);
     }
@@ -302,7 +303,14 @@ export async function generateImageWithCodex({
 
     if (!foundPngPath || !fs.existsSync(foundPngPath)) {
       if (launchFailed) throw new Error('Codex CLI 启动失败，请检查服务账号的执行权限。');
-      if (timedOut) throw new Error(`Codex 生图超过 ${Math.round(timeoutMs / 1000)} 秒，已停止等待。`);
+      const triggeredImageGen = /image_gen|imagegen/i.test(combinedLog);
+      const sec = Math.round(timeoutMs / 1000);
+      if (timedOut && triggeredImageGen) {
+        throw new Error(`Codex 已触发 image_gen，但云端出图超过 ${sec}s 仍未落盘（可稍后重试或减少参考图数量）`);
+      }
+      if (timedOut) {
+        throw new Error(`Codex 在 ${sec}s 内未能触发 image_gen 出图（可能是冷启动/思考耗时过长或云端限流）`);
+      }
       if (/not logged in|unauthorized|refresh token.*failed|authentication required/i.test(combinedLog)) {
         throw new Error('Codex 登录无效，请检查服务器上的 codex login status。');
       }

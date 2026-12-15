@@ -8,6 +8,7 @@ import { PassThrough } from 'node:stream';
 import { AgyApiClient } from '../src/agy-client.js';
 import { QuotaRouting } from '../src/quota-routing.js';
 import { createRemoteTaskRunner } from '../src/remote-task-runner.js';
+import { remoteCatalog } from '../src/remote-task-cli.js';
 import { createRemoteTaskRoutes } from '../src/routes/remote-task.js';
 
 const key = 'offline-remote-test-secret';
@@ -249,4 +250,29 @@ test('panel validates real models and supported effort variants, keeps main sett
   const j=h.dispatch();await j.promise;
   assert.ok(h.calls[0].args.includes(high));
   assert.equal(h.api.defaultModel,old);
+});
+
+
+test('direct HTTP chat does not substitute its key, backend or model catalog for subscription tasks', async t => {
+  for (const mode of ['gemini-api', 'openai-compat']) {
+    const h = harness(t, [done]);
+    h.api.setBackendMode(mode);
+    delete h.api.fetchAvailableModels;
+    h.api._modelsCache = [{ id: 'external-model-only' }];
+    h.api._modelsFetchedAt = Date.now();
+    h.api._execFile = (_bin, args, opts, cb) => {
+      assert.deepEqual(args, ['models']);
+      assert.equal(opts.env.GEMINI_API_KEY, undefined);
+      cb(null, model + '\tGemini 4 Hydrogen (Low)\n');
+    };
+    assert.deepEqual((await remoteCatalog(h.api)).ids, [model]);
+    assert.equal((await h.api.fetchAvailableModels()).models[0].id, 'external-model-only');
+    const job = h.dispatch();
+    await job.promise;
+    assert.equal(job.status, 'completed');
+    assert.equal(job.backend, 'agy-cli');
+    assert.equal(job.channel, 'account');
+    assert.equal(h.calls[0].env.GEMINI_API_KEY, undefined);
+    assert.equal(h.routing.status().api, 0);
+  }
 });

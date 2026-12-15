@@ -19,6 +19,12 @@ import {
   createStandbyClientLsCascade,
   executeClientLsTurn,
 } from './client-ls-runner.js';
+import {
+  executeAgyCliPrintTurn,
+  resolveAgyBinary,
+  resolveEffectiveBotAgyHome,
+  validateSafeAgyBinaryPath,
+} from './agy-client.js';
 
 const STANDBY_MAX_AGE_MS = 25 * 60_000;
 const TASK_TOKEN_AFTER_DONE_GRACE_MS = 2 * 60_000;
@@ -251,6 +257,8 @@ export function createRemoteTaskRunner({
   api = null,
   executeClientLsTurnFn = executeClientLsTurn,
   createStandbyCascadeFn = createStandbyClientLsCascade,
+  executeAgyCliTurnFn = executeAgyCliPrintTurn,
+  resolveAgyBinaryFn = resolveAgyBinary,
   redactSensitiveText = (s) => String(s ?? ''),
   appendActivity = () => {},
   log = () => {},
@@ -329,10 +337,31 @@ export function createRemoteTaskRunner({
     return Boolean(await sendToQQ(key, clean, { ai: false }));
   }
 
+  function resolveRemoteBackendMode() {
+    const raw = String(getCfg()?.agy?.backendMode || 'auto').trim().toLowerCase();
+    if (raw === 'agy-cli' || raw === 'client-ls') return raw;
+    return 'auto';
+  }
+
+  function hasUsableAgyCli() {
+    if (executeAgyCliTurnFn !== executeAgyCliPrintTurn) return true;
+    try {
+      const agyCfg = getCfg()?.agy || {};
+      const candidate = resolveAgyBinaryFn(agyCfg.binaryPath || '', { dataDir: ROOT });
+      if (!candidate) return false;
+      const check = validateSafeAgyBinaryPath(candidate, { checkExists: true });
+      return Boolean(check.ok && check.value);
+    } catch {
+      return false;
+    }
+  }
+
   function prewarmStandby(requestedModel = '') {
     if (!isEnabled()) return Promise.resolve(null);
     if (api && (api.getCircuitStatus().open
         || api.getLiveStatus().backend !== 'client-ls')) return Promise.resolve(null);
+    // agy-cli 模式下无桌面端 Language Server，跳过预热以免无谓报错
+    if (resolveRemoteBackendMode() === 'agy-cli') return Promise.resolve(null);
     const model = resolveConfiguredModel(requestedModel);
     const existing = standbyPool.get(model);
     if (existing && (Date.now() - existing.createdAt) < STANDBY_MAX_AGE_MS) {
@@ -1113,7 +1142,56 @@ export function createRemoteTaskRunner({
         if (command.action === 'send_cross_chat') task.taintReasons.add('cli_external_send');
         return handleMcpAction(task.taskToken, command);
       };
-      const res = api ? await executeRoutedTask(api, task, opts, cliAction, desktop) : await desktop();
+      let res;
+      if (api) {
+        res = await executeRoutedTask(api, task, opts, cliAction, desktop);
+      } else {
+        const backendMode = resolveRemoteBackendMode();
+        const promptText = buildRemoteTaskSystemPrompt(task);
+        const timeoutMs = opts.timeoutMs;
+        const handleTextDelta = opts.onTextDelta;
+        const runViaAgyCli = async (sourceTag) => {
+          task.standbySource = sourceTag;
+          const agyCfg = getCfg()?.agy || {};
+          const botAgyHomeInfo = resolveEffectiveBotAgyHome(agyCfg, { dataDir: ROOT });
+          const botAgyHome = botAgyHomeInfo?.enabled ? (botAgyHomeInfo.effectiveHome || '') : '';
+          const cliModel = (!/[-\/]/.test(String(model || '')) && agyCfg.model)
+            ? String(agyCfg.model).trim()
+            : model;
+          return executeAgyCliTurnFn({
+            binaryPath: agyCfg.binaryPath || '',
+            dataDir: ROOT,
+            workspaceDir,
+            botAgyHome,
+            model: cliModel,
+            effort: String(agyCfg.effort || 'medium').trim() || 'medium',
+            promptText,
+            timeoutMs,
+            turnState: task.turnState,
+            onConversationId: (cid) => {
+              task.conversationId = cid;
+            },
+            onTextDelta: handleTextDelta,
+          });
+        };
+
+        if (backendMode === 'agy-cli') {
+          res = await runViaAgyCli('agy_cli');
+        } else {
+          try {
+            res = await desktop();
+          } catch (lsErr) {
+            const msg = String(lsErr?.message ?? lsErr);
+            const isMissingDesktopLs = /未检测到运行中的.*Antigravity|client-ls.*unavailable|No running Antigravity/i.test(msg);
+            if (backendMode === 'auto' && isMissingDesktopLs && !task.turnState.aborted && hasUsableAgyCli()) {
+              log(`[remote-task] 未检测到桌面端 Antigravity LS，任务 ${task.taskId} 自动回退至 agy-cli 执行`);
+              res = await runViaAgyCli('agy_cli_fallback');
+            } else {
+              throw lsErr;
+            }
+          }
+        }
+      }
 
       if (task.turnState.aborted || res?.aborted) {
         task.status = 'cancelled';
