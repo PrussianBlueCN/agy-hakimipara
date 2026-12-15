@@ -226,7 +226,7 @@ function buildEndToEndPromptPipeline({ key = 'qq:group:952700', hooks = null, pr
     ownerProactiveScheduler: { getOwnerProactiveSchedule: () => ({}) },
     seenMessageIds: new Set(),
     selfRefShownSessions: new Set(),
-    activeTurnReadOnlyLeases: new Map(),
+    activeTurnReadOnlyLeases: hooks?.leases ?? new Map(),
     hostLookupUsedKeys: new Set(),
     pendingFactCheckByKey: new Map(),
     pendingNcmEventByKey: new Map(),
@@ -1498,6 +1498,35 @@ test('多窗口发现按优先级确认 Hub，复用并发探测，慢窗口不�
   } finally {
     release();
     await fs.promises.rm(homeDir, { recursive: true, force: true });
+  }
+});
+
+test('直接要看本人形象时调用专用发送工具，区分新画、引用、闲聊与禁用场景', async () => {
+  const run = async (body, { reason = 'atMention', enabled = true, plain = body } = {}) => {
+    const leases = new Map();
+    const env = buildEndToEndPromptPipeline({ hooks: { leases } });
+    env.cfg.socialV2.tools.sendSelfImage = enabled;
+    env.pushIncoming(6, '群友', body, { plain });
+    await env.queueRuntime.deliverPromptNow(env.key, '', { wakeReason: reason, wakeAt: Date.now() });
+    return { prompt: env.dispatchedPrompts[0], guided: env.guidedWakes[0], policy: leases.get(env.key) };
+  };
+  for (const body of ['@猫 看看你的设定图', '发一下你自己的设定图', '看看你长什么样', '你长啥样？', '给我看看你的立绘', '把你的设定图发出来看看']) {
+    const { prompt, guided, policy } = await run(body);
+    assert.match(prompt, /qq_send_self_image\(key, token\)/);
+    assert.doesNotMatch(prompt, /【AI 画图与改图|零工具单轮直出|【文字回复】/);
+    assert.equal(guided, false);
+    assert.ok(policy.allowedCategories.includes('imageGen'));
+  }
+  for (const body of ['看看你的代码', '看看你在干嘛', '别发你的设定图', '你觉得她长什么样', '用文字描述你长什么样', '你的设定图真好看', '我已经看过你的照片']) {
+    assert.doesNotMatch((await run(body)).prompt, /qq_send_self_image/);
+  }
+  assert.doesNotMatch((await run('看看你的设定图', { enabled: false })).prompt, /qq_send_self_image/);
+  assert.doesNotMatch((await run('看看你的设定图', { reason: 'probability' })).prompt, /qq_send_self_image/);
+  assert.doesNotMatch((await run('[引用 群友：看看你的设定图]你好', { plain: '你好' })).prompt, /qq_send_self_image/);
+  for (const body of ['画一张你在雪天里蹦跶的图', '根据你的设定图画一张新头像给我看看']) {
+    const { prompt } = await run(body);
+    assert.match(prompt, /【AI 画图与改图/);
+    assert.doesNotMatch(prompt, /qq_send_self_image/);
   }
 });
 

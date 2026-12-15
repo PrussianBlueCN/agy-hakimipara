@@ -483,6 +483,7 @@ export function createWakePromptAndScheduler(deps) {
     dietMeta = null,
     maxPromptChars = Infinity,
     directSeq = null,
+    selfImageRequested = false,
     snapshotRecent = [],
     episodeLine = '',
   } = {}) {
@@ -737,17 +738,18 @@ export function createWakePromptAndScheduler(deps) {
           lazyEnabled: cfg.socialV2?.fastPath?.lazyToolGuides !== false && studioCfg.proactiveStrategy !== 'contextual',
         })
       : { needsBili: true, needsImageGen: true, needsMusic: true, needsReminder: true, needsVoice: true, compactLazyHint: '' };
+    const showSelf = selfImageRequested && v2ToolEnabled('sendSelfImage');
     const isAgyNativeStudio = studioCfg.provider === 'agy-native';
     const hasOpenAiStudio = studioCfg.provider === 'openai-compat' && Boolean(studioCfg.apiBaseUrl && studioCfg.apiKey);
     const hasComfyUiStudio = studioCfg.provider === 'comfyui' && Boolean(studioCfg.comfyuiBaseUrl);
     // 纯文字、原生及已配置 API 的回合都无需同步遍历本机 PATH。
-    const hasCodexOrApi = intentSniff.needsImageGen && v2ToolEnabled('codexGenerateImage')
+    const hasCodexOrApi = !showSelf && intentSniff.needsImageGen && v2ToolEnabled('codexGenerateImage')
       && (hasOpenAiStudio || hasComfyUiStudio
         || (studioCfg.provider === 'codex' && Boolean(resolveCodexBinary())));
     const proactiveImageHint = studioCfg.proactiveStrategy === 'contextual'
       ? '；当聊到穿搭、自拍或适合配图的场景时，可主动调画图或自拍工具分享一张图（保持克制，不刷屏）'
       : '';
-    const imageGenLine = !intentSniff.needsImageGen
+    const imageGenLine = showSelf || !intentSniff.needsImageGen
       ? ''
       : ((isAgyNativeStudio && v2ToolEnabled('sendGeneratedImage'))
         ? `【AI 画图与改图（AGY 原生生图）】当有人让你画图、发自拍或参考图片二创时：若当前环境提供同步 \`generate_image\` 工具请优先同步生图（命中下方本地参考图时**必须**在 \`ImagePaths: [...]\` 参数中传入对应本地路径；画自己时外貌严格以「⭐本人」参考图为准，勿照抄冲突的角色卡外貌文字）；若使用 \`invoke_subagent(TypeName="image-generator")\` 异步生图，可先调 \`qq_send_message\` 回一句简短等待（如“稍等我画一下～”），**收到生图路径后必须立即调用 \`qq_send_generated_image(key, imagePath, token, replyToMessageId?)\` 把图实际发到 QQ，绝对不能只口头回复“画好了”而不发图！**${proactiveImageHint}。\n\n`
@@ -845,7 +847,7 @@ export function createWakePromptAndScheduler(deps) {
       fastPathEnabled: fastTagEnabled,
       preSleepWaitEnabled: preSleepEnabled,
       scopedReadOnlyMcp: cfg.socialV2?.fastPath?.scopedReadOnlyMcp ?? 'auto',
-      intentSniff: { ...intentSniff, needsStickerOp: Boolean(intentSniff.needsStickerOp || unreadImgIds.length > 0) },
+      intentSniff: { ...intentSniff, needsImageGen: showSelf || intentSniff.needsImageGen, needsStickerOp: Boolean(intentSniff.needsStickerOp || unreadImgIds.length > 0) },
     });
     const waitToolCallable = Boolean(
       v2ToolEnabled('waitMessages')
@@ -879,7 +881,7 @@ export function createWakePromptAndScheduler(deps) {
     const waitForbidClause = allowReplyWaitNow
       ? '除上方首回复 `purpose="reply"` 短静默防抢话外，严禁在收尾阶段调用 `qq_wait_for_messages` 长等待蹲守'
       : '**严禁调用 `qq_wait_for_messages` 蹲守**';
-    const preSleepLine = directText
+    const preSleepLine = showSelf && !preSleepEnabled ? '' : directText
       ? '【文字回复】普通对话直接输出一组标签，由宿主代发并标读。需要检索可用 <lookup type="memory|history|wiki|slang" query="关键词"/>。已用工具发送或标读后仅输出「。」。\n\n'
       : preSleepEnabled
       ? `【沉睡前强制等待】这是决定潜水收尾时的步骤，不是首回复的前置条件。除非对方明确说“不聊了/晚安/下了/拜拜”等结束语，否则每次设置潜水/下一次唤醒前，必须先调用 qq_wait_for_messages(timeoutMs=${preSleepMs}) 完成一次沉睡前观察；回复前 purpose="reply" 的短静默不能代替这次完整观察。若 ${preSleepDurationLabel}内没人说话，返回 preSleepWaitSatisfied=true，可以设置下一次唤醒并沉睡；若期间有人发新消息，先查看返回的 newMessages——判断不需要你参与就可以直接沉睡，若你选择参与回复，则下次想睡时需要重新等待观察窗口。\n\n`
@@ -948,7 +950,7 @@ export function createWakePromptAndScheduler(deps) {
     const ownerProactiveGuideLine = checkOwnerChat(key)
       ? (useDiet ? '' : buildOwnerProactiveToolGuide(getOwnerProactiveSchedule(), ensureOwnerProactiveState(st)))
       : '';
-    const isReadOnlyFastTurn = Boolean(fastTagEnabled && turnRoPolicy.enforceTextReadOnly && !preSleepEnabled);
+    const isReadOnlyFastTurn = Boolean(!showSelf && fastTagEnabled && turnRoPolicy.enforceTextReadOnly && !preSleepEnabled);
     const effectiveTokenLine = isReadOnlyFastTurn
       ? (isCliProcessIdentityBound()
         ? `【目标会话】${key}（本轮为免写工具极速直出回合，请直接单轮输出 <cat-reply> / <cat-silent/> / <lookup/>）\n\n`
@@ -957,7 +959,7 @@ export function createWakePromptAndScheduler(deps) {
     const effectiveAffectionGuideLine = (isReadOnlyFastTurn && affectionGuideLine)
       ? '【好感度姿态(-20~100)】按画像关系分展现亲疏态度；若本轮对方明显暖心投缘(+1~+5)或无礼冒犯(-2~-8)，直接在 `<cat-reply affection="+2" target="对方昵称或QQ号" reason="简短原因">` 属性中附带（平淡日常无需填）。\n\n'
       : affectionGuideLine;
-    const effPreSleepLine = directText || !useDiet
+    const effPreSleepLine = showSelf || directText || !useDiet
       ? preSleepLine
       : (preSleepEnabled
         ? preSleepLine
@@ -1176,6 +1178,10 @@ export function createWakePromptAndScheduler(deps) {
         ? `该曲目已命中 Song ID(${rm.songId}) 永久听感卡片缓存（曲风：${card.style || '未知'}；氛围：${card.mood || '未知'}；摘要：${card.summary || card.highlights || '已缓存'}），无需再拉取音频（0 音频消耗），可直接用 ncm_room_status / ncm_get_lyrics 看当前秒数歌词并决定是否和主人聊两句。`
         : `该曲目 Song ID(${rm.songId || '未知'}) 尚未缓存听感卡片，可调用 ncm_analyze_track(songId="${rm.songId || ''}") 拉取收听音频并用 read_file 原生收听，随后用 save_card 永久保存卡片。`;
       resultPrompt = `${effBase}【唤醒 · 网易云一起听切歌同步】${key}\n当前房间正在播放：《${rm.name || '未知曲目'}》 - ${rm.artist || '未知歌手'}（Song ID: ${rm.songId || '未知'}）。\n${cacheGuide}\n你有真正想分享的听感再自然发消息；若只想安静陪听不打断，直接仅输出单个句号「。」结束本轮。`;
+    } else if (showSelf) {
+      const finish = preSleepEnabled ? '按沉睡前等待规则收尾。'
+        : (v2ToolEnabled('markRead') ? '成功后用 qq_mark_read 标记快照 readThroughSeq，不重复发图或发文字。' : '成功后不重复发图或发文字。');
+      resultPrompt = `${effBase}【展示本人形象】${key}\n对方要看你已有的设定图或长相。确认请求指向你时，调用一次 qq_send_self_image(key, token) 发送工作室本人形象图。无需重新绘制，不能只用文字代替。发送失败不得声称已发送。${finish}`;
     } else if (directText) {
       resultPrompt = `${effBase}【${useDiet ? '续聊唤醒' : '唤醒'}】${key}（${reason}）${triggeredLine}\n按角色决定是否参与。发言用 <cat-reply seq="${directSeq}">回复</cat-reply>（多条用 ||，仅回复旧消息加 reply="messageId"${stickerGate.allowed ? '，配表情可加 sticker="表情ID"' : ''}），不回应则用 <cat-silent seq="${directSeq}"/>。需要实际操作时按授权调用工具。`;
     } else if (useDiet && !preSleepEnabled && fastTagEnabled) {

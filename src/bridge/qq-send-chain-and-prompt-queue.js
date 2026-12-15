@@ -22,6 +22,7 @@ import {
   isPrivateSessionKey,
 } from '../platform-key.js';
 import { classifyWakeVision } from '../async-vision-backfill.js';
+import { requestsSelfImage } from '../v2-hybrid-speedup.js';
 import { SENSITIVE_RE } from '../sensitive.js';
 import { looksLikeUnfinished } from '../v2-wait.js';
 import { sanitizeUntrustedText } from '../qq-model-view.js';
@@ -918,6 +919,9 @@ export function createSendChainAndPromptQueue(deps) {
       const preCachedImages = Array.isArray(rawPreCachedImages) ? rawPreCachedImages : [];
       // 仅对本轮完整且已说完的文字快照提供具体水位。特殊唤醒、媒体与缺页仍按原协议处理。
       const lastMessage = wakeSnapshot?.messages?.at(-1);
+      const selfImageRequested = cfg.socialV2?.tools?.sendSelfImage !== false
+        && wakeSnapshot?.partial === false && lastMessage?.seq === wakeState.lastUnreadSeq
+        && requestsSelfImage(lastMessage, opts.wakeReason);
       const externalNativeVisionReady = Boolean(
         checkExtBackend()
         && preCachedImages.length > 0
@@ -934,7 +938,7 @@ export function createSendChainAndPromptQueue(deps) {
         (isAgyBackend || checkExtBackend()) && cfg.socialV2?.fastPath?.enabled !== false
         && !(cfg.socialV2?.wake?.preSleepWaitEnabled === true && !isPrivateSessionKey(key))
         && /^(?:atMention|nameMention|private|speaker|question|keyword|probability|anyMessage|direct)(?:[:@]|$)/.test(opts.wakeReason)
-        && lastMessage && wakeSnapshot.partial === false && hasNoBlockingMedia
+        && lastMessage && wakeSnapshot.partial === false && hasNoBlockingMedia && !selfImageRequested
         && Number.isSafeInteger(wakeSnapshot.readThroughSeq) && wakeSnapshot.readThroughSeq > 0
         && wakeSnapshot.readThroughSeq === lastMessage.seq && wakeState.lastUnreadSeq === lastMessage.seq
         && !looksLikeUnfinished(String(lastMessage.tail || lastMessage.plain || lastMessage.text || ''))
@@ -988,6 +992,7 @@ export function createSendChainAndPromptQueue(deps) {
         precomputedFacts,
         dietActive: dietEligible,
         directSeq: guidedWake ? wakeSnapshot.readThroughSeq : null,
+        selfImageRequested,
         dietCursor,
         dietMeta,
       });

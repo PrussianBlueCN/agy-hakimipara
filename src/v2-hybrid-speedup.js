@@ -1082,6 +1082,25 @@ const REACTION_RECALL_INTENT_RE = /撤回|删掉刚才|贴个?表情|点个?赞/
 const FORWARD_INTENT_RE = /合并转发|打包转发|长文整理/i;
 const QZONE_INTENT_RE = /QQ空间|发(?:个|条|篇)?(?:空间|说说|动态)|看(?:看|一下)?(?:空间|说说)|空间说说|点赞说说|评论说说|删(?:除|掉)?说说|\bqzone\b/i;
 
+// 只对当前直接请求展示已有形象。历史、引用内容和工作室标签不能触发发图。
+export function requestsSelfImage(message, wakeReason) {
+  if (!message || message.isSelf || !/^(?:atMention|nameMention|private|direct|quote)(?:$|[:@])/.test(wakeReason)) return false;
+  const body = String(message.plain ?? message.text ?? '').trim();
+  if (!body || body.startsWith('[引用')) return false;
+  const text = body.replace(/^@\S+\s+/u, '').replace(/\s+/gu, '').replace(/[啊呀嘛吧吗呢~～。！!？?]+$/u, '');
+  if (/不(?:要|想|用|许)|(?<!特)别|禁止|拒绝|无需|画|生成|生图|二创|改图|换装|重绘|合照|设计|穿上|说说|描述|形容|文字|他|她|看过|见过|已经/.test(text)) return false;
+  if (/你(?:到底|究竟)?长得?(?:什么样子?|啥样子?|怎么样)$/.test(text) && !/知道|记得/.test(text)) return true;
+  if (/^(?:让我|给我|我想|想)?(?:看看|看一下|看下)你$/.test(text)) return true;
+  const subject = /(?:你(?:自己|本人)?|自己|本人|猫猫)的?(?:设定图|主设图|人设图|参考图|立绘|形象图|定妆照|照片|自拍照?|样子|长相|外貌)/;
+  const match = subject.exec(text);
+  if (!match) return false;
+  const before = text.slice(0, match.index);
+  const after = text.slice(match.index + match[0].length);
+  const requested = /(?:看看|看一?下|想看|瞧瞧|瞅瞅|发|晒|展示|来)(?:给我)?(?:一?[张下份个])?$/.test(before);
+  return (requested && /^(?:给我)?(?:看看|看一?下)?$/.test(after))
+    || /^(?:给我)?(?:发|晒|展示)(?:一?下|出来|给我)?(?:看看|看一?下)?$/.test(after);
+}
+
 function hasDynamicRoleDrawIntent(corpus, selfNames = []) {
   if (!corpus || !Array.isArray(selfNames) || selfNames.length === 0) return false;
   const lower = String(corpus).toLowerCase();
