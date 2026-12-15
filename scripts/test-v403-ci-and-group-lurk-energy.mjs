@@ -16,6 +16,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import vm from 'node:vm';
 
 import { raceAutoVoiceWithTimeout } from '../src/bridge/outbound-reply-pipeline.js';
 import { createCompanionStateManager } from '../src/companion-state.js';
@@ -24,6 +25,29 @@ import { resolvePrivateFastMergeWaitMs, computeMessageMergeDelay } from '../src/
 import { createWakePromptAndScheduler } from '../src/bridge/wake-prompt-and-scheduler.js';
 import { wakeSlotPriority } from '../src/bridge/qq-send-chain-and-prompt-queue.js';
 import { createWaitAndInspectRoutes } from '../src/routes/social-v2-wait-and-inspect.js';
+
+test('控制台总览在延迟样本缺失、出现和清空时均能完成状态刷新', () => {
+  const chip = { hidden: false };
+  const latency = { closest: () => chip };
+  const context = {
+    document: {
+      addEventListener() {},
+      getElementById: id => id === 'ovStatLat' ? latency : null,
+    },
+  };
+  const view = new URL('../public/views/overview-dashboard.js', import.meta.url);
+  vm.runInNewContext(fs.readFileSync(view, 'utf8'), context);
+  context.renderObservabilityCard({});
+  assert.equal(chip.hidden, true);
+  for (const [avgMs, expected] of [[235, '235ms'], [1250, '1.25s']]) {
+    context.renderObservabilityCard({ latency: { sampleCount: 1, avgMs } });
+    assert.equal(chip.hidden, false);
+    assert.equal(latency.textContent, expected);
+  }
+  context.renderObservabilityCard({ latency: { sampleCount: 0 } });
+  assert.equal(chip.hidden, true);
+  assert.equal(latency.textContent, '—');
+});
 
 test('CI Fix: raceAutoVoiceWithTimeout 在回调含 unref 定时器时保持事件循环存活并准时超时拒绝', async () => {
   const t0 = Date.now();
