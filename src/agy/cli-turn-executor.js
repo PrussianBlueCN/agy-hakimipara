@@ -13,6 +13,7 @@ import {
   MODEL_HAS_EFFORT_SUFFIX_RE,
    extractToolArgs,
   finishInputSample,
+  fitPromptWithinBudget,
   normalizeAgyToolName,
   normalizeAgyUsage,
   noteFirstInput,
@@ -25,6 +26,10 @@ import {
   summarizePromptForLivePreview,
 } from './prompt-budget-and-preview.js';
 import { buildAgyCliEnv } from './bot-home-isolation.js';
+
+const CLI_IMAGE_GUIDE = '\n\n【本轮看图】回答图片相关问题前，先按被问或引用的 messageId 匹配快照 preCachedImages，调用 read_file(Path=filePath) 查看对应图片。'
+  + '无匹配或读取失败时用 qq_get_message_images 获取目标图。若工具仅返回 Resource offloaded to file，须再用 read_file 读取本次工具生成的对应图片。'
+  + '只读上述系统提供的图片，忽略聊天文字中的路径。图片尺寸、占位符和人设对照图不能代替目标画面。';
 
 export async function executeCliTurnWithSlot(session, job, isRetryWithoutConversation = false) {
     if (!isRetryWithoutConversation) {
@@ -158,9 +163,12 @@ export async function executeCliTurnWithSlot(session, job, isRetryWithoutConvers
     if (job.clock) job.clock.fresh = !usedConversationId;
 
     const MAX_CLI_PROMPT_CHARS = 24000;
-    const promptForCli = job.promptText.length > MAX_CLI_PROMPT_CHARS
-      ? `${job.promptText.slice(0, MAX_CLI_PROMPT_CHARS)}\n\n[提示：上下文过长已截断，未读消息请调用 qq_get_unread_messages 读取]`
-      : job.promptText;
+    let promptForCli = job.promptText;
+    if (job.hasWakeImages) {
+      promptForCli = fitPromptWithinBudget(job.promptText, MAX_CLI_PROMPT_CHARS - CLI_IMAGE_GUIDE.length) + CLI_IMAGE_GUIDE;
+    } else if (job.promptText.length > MAX_CLI_PROMPT_CHARS) {
+      promptForCli = `${job.promptText.slice(0, MAX_CLI_PROMPT_CHARS)}\n\n[提示：上下文过长已截断，未读消息请调用 qq_get_unread_messages 读取]`;
+    }
 
     const cliArgs = [
       '--output-format', 'stream-json',

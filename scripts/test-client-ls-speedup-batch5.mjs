@@ -124,6 +124,7 @@ function buildEndToEndPromptPipeline({ key = 'qq:group:952700', hooks = null, pr
     sessions: {
       prompt: async (payload) => {
         const txt = payload?.content?.[0]?.text || '';
+        hooks?.onDispatch?.(payload);
         timings.push(payload.wakeTiming);
         dispatchedPrompts.push(txt);
         guidedWakes.push(payload.guidedWake === true);
@@ -1500,6 +1501,25 @@ test('多窗口发现按优先级确认 Hub，复用并发探测，慢窗口不�
   }
 });
 
+test('auto 点名引用图片时优先预缓存，缓存未命中仍传递看图标记，公共快照不指定读取方式', async () => {
+  for (const preCacheDelayMs of [0, 5]) {
+    let sent;
+    const env = buildEndToEndPromptPipeline({ preCacheDelayMs, hooks: { onDispatch: p => { sent = p; } } });
+    env.cfg.agy.backendMode = 'auto';
+    env.cfg.socialV2.fastPath.asyncVisionBackfill = true;
+    env.pushIncoming(6, '群友', '@猫 你认为这个建筑是什么', {
+      text: '[引用 群友：[图片]]@猫 你认为这个建筑是什么',
+      hasMedia: true, media: [{ kind: 'image', subType: '0', file: 'building.jpg' }],
+    });
+    await env.queueRuntime.deliverPromptNow(env.key, '', { wakeReason: 'atMention', wakeAt: Date.now() });
+    assert.equal(env.budgets.images.length, 1);
+    assert.equal(sent.hasWakeImages, true);
+    const text = sent.content[0].text;
+    assert.doesNotMatch(text, /禁调 read_file 读本地缓存路径/);
+    assert.equal(extractSnapshotFromPrompt(text).preCachedImages?.[0]?.messageId, preCacheDelayMs ? '106' : undefined);
+  }
+});
+
 test('图片占位符不冒充看图指令，直接点名单图保留视觉上下文', async () => {
   const classify = (plain, isGroup, wakeReason) => classifyWakeVision({
     isGroup, wakeReason, unreadMessages: [{ plain, hasMedia: true }],
@@ -1514,6 +1534,12 @@ test('图片占位符不冒充看图指令，直接点名单图保留视觉上�
   assert.deepEqual(classify('[图片]', false, 'private'), { explicit: true, defer: false });
   assert.deepEqual(classify('好呀[表情123]', false, 'private'), { explicit: false, defer: false });
   assert.deepEqual(classify('这张图写的什么[图片]', true, 'atMention'), { explicit: true, defer: false });
+  const photo = { plain: '这是什么建筑', hasMedia: true, media: [{ kind: 'image', subType: '0' }] };
+  const deferred = (wakeReason, ...unreadMessages) => classifyWakeVision({ isGroup: true, wakeReason, unreadMessages }).defer;
+  assert.equal(deferred('atMention@seq5', photo), false);
+  assert.equal(deferred('probability', photo), true);
+  assert.equal(deferred('atMention', photo, { plain: '@猫 你好' }), true);
+  assert.equal(deferred('atMention', { ...photo, media: [{ kind: 'image', subType: '1' }] }), true);
 });
 
 test('完整快照续聊只复用相同话题与印象，三次跳过后刷新，更新与轮换立即重发', async () => {

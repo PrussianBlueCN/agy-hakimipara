@@ -27,7 +27,11 @@ export function classifyWakeVision({ isGroup = false, wakeReason = '', unreadMes
   // A bare image or an @ followed only by an image still needs visual context.
   const soleImage = last?.hasMedia && /^(?:@\S+\s*)?\[图片\d*\]$/u.test(plain(last))
     && (!last.media?.length || last.media.some(m => m?.kind === 'image'));
-  const explicit = Boolean(explicitText || soleImage);
+  // 点名时，附图或引用图片的「这是什么建筑」等问题不一定含有“图”字。
+  // 仅检查当前消息实际携带的普通图片，避免表情包或更早的群聊图片触发等待。
+  const addressedPhoto = direct && last?.media?.some(item =>
+    item?.kind === 'image' && (!item.subType || item.subType === '0') && !/表情/.test(item.summary || ''));
+  const explicit = Boolean(explicitText || soleImage || addressedPhoto);
   return { explicit, defer: isGroup && !(direct && explicit) };
 }
 

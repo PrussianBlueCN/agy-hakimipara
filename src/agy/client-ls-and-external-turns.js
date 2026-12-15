@@ -60,7 +60,10 @@ export async function executeClientLsTurnMethod(session, job) {
     const hadExistingConv = Boolean(session.conversationId);
     startInputSample(job, session, turnModel, startedAt);
     const promptPreview = summarizePromptForLivePreview(job.promptText, job.promptPreview);
-    const promptForLs = fitPromptWithinBudget(job.promptText, MAX_CLIENT_LS_PROMPT_CHARS);
+    const imageGuide = job.hasWakeImages
+      ? '\n\n【本轮看图】请直接调 qq_get_message_images(key, messageId, token) 查看目标图像块，禁调 read_file 读本地缓存路径（以免触发客户端授权弹窗）。'
+      : '';
+    const promptForLs = fitPromptWithinBudget(job.promptText, MAX_CLIENT_LS_PROMPT_CHARS - imageGuide.length) + imageGuide;
 
     if (session.activeTurn?.aborted) {
       session.activeTurn.finished = true;

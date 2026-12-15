@@ -2211,6 +2211,7 @@ export class AgyApiClient {
         priority: isBg ? 'background' : (SLOT_HEAD_START_MS.has(payload.priority) ? payload.priority : 'interactive'),
         enqueuedAt: Date.now(),
         wakeTiming: payload.wakeTiming,
+        hasWakeImages: payload.hasWakeImages === true,
         guidedWake: payload.guidedWake === true,
       });
       session.updatedAt = Date.now();

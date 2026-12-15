@@ -45,6 +45,27 @@ function harness(results, config = {}, envKey = key) {
 }
 
 {
+  // 自动模式下，API 额度不足切回订阅仍使用 CLI，不能把桌面端限制带入任一轮。
+  const { calls, client } = harness([daily, ok, ok]);
+  const session = client._ensureSessionRecord('vision');
+  const snapshot = '\n\n【本次消息快照】\n{"preCachedImages":[{"messageId":"106","filePath":"img_example.jpg"}]}';
+  await client.sessions.prompt({ sessionId: 'vision', hasWakeImages: true, text: '背景'.repeat(13000) + snapshot });
+  await session.activeTurn.donePromise;
+  assert.equal(calls.length, 2);
+  for (const call of calls) {
+    const prompt = call.args.find(a => a.startsWith('--print=')).slice('--print='.length);
+    assert.ok(prompt.length <= 24000);
+    assert.ok(prompt.includes(snapshot));
+    assert.match(prompt, /read_file\(Path=filePath\)/);
+    assert.match(prompt, /Resource offloaded to file/);
+    assert.doesNotMatch(prompt, /禁调 read_file/);
+  }
+  await client.sessions.prompt({ sessionId: 'vision', text: '普通文本' });
+  await session.activeTurn.donePromise;
+  assert.ok(calls[2].args.includes('--print=普通文本'));
+}
+
+{
   const { calls, client, run, routing, events } = harness([daily, ok, ok], { model: 'gemini-test' });
   await run();
   assert.equal(calls.length, 2);
