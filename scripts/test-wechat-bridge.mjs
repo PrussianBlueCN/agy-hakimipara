@@ -161,6 +161,11 @@ async function run() {
     const mapData = JSON.parse(fs.readFileSync(mapFile, 'utf8'));
     assert.ok(mapData.entries?.['g:wx_group_demo']?.id === firstMsg.group_id);
 
+    // The WebSocket receipt and mock stdout arrive over separate pipes.
+    const stdoutDeadline = Date.now() + 2000;
+    while (Date.now() < stdoutDeadline && !stdoutLines.join('').includes('wx_img_')) {
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
     const joinedOut = stdoutLines.join('');
     assert.ok(joinedOut.includes('收到喵～这是微信测试回复'), 'mock stdout should record group text reply');
     assert.ok(joinedOut.includes('看图'), 'mock stdout should record private text reply');
