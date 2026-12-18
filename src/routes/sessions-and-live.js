@@ -1,14 +1,13 @@
 /**
  * 会话映射、上下文护栏、模型/思考强度管理与实时围观 HTTP 路由模块 (src/routes/sessions-and-live.js)
  */
-import fs from 'node:fs';
+import { canonicalChoice, splitChoice } from '../agy/chat-model-routing.js';
 import path from 'node:path';
 import { detectSystemProxy, proxyAwareFetch } from '../system-proxy.js';
 import {
   AGY_EFFORT_OPTIONS,
   DEFAULT_AGY_MODEL,
   normalizeContextGuardConfig,
-  pickBestAvailableAgyModel,
 } from '../agy-client.js';
 import {
   isExternalChatBackendMode,
@@ -764,16 +763,14 @@ export function createSessionsAndLiveRoutes(ctx) {
         }
 
         const provider = 'antigravity';
-        let model = String(cfg.agy?.model || AGY_DEFAULT_MODEL);
-        let reasoningEffort = String(cfg.agy?.effort || AGY_DEFAULT_EFFORT);
+        const model = String(cfg.agy?.model || AGY_DEFAULT_MODEL);
+        const reasoningEffort = String(cfg.agy?.effort || AGY_DEFAULT_EFFORT);
         let models = [];
         let catalogSource = 'fallback';
-        let catalogProbed = false;
         try {
-          const fetched = await api.fetchAvailableModels({ force: forceRefresh });
+          const fetched = await (api.fetchChatModels || api.fetchAvailableModels).call(api, { force: forceRefresh });
           if (Array.isArray(fetched?.models)) models = fetched.models;
           if (typeof fetched?.source === 'string' && fetched.source) catalogSource = fetched.source;
-          catalogProbed = fetched?.probed === true || catalogSource === 'agy-cli';
         } catch (error) {
           const reason = String(error?.message ?? error);
           if (!modelCatalogErrorLogged.has(reason)) {
@@ -782,29 +779,6 @@ export function createSessionsAndLiveRoutes(ctx) {
           }
         }
         models = models.filter((m) => !/^gpt(?:-|_|$)|\bgpt-oss\b/i.test(String(m?.id || m || '').trim()));
-        const isRetiredLegacyModel = /^gemini-3\.8-flash/i.test(model) || /^gemini-4-argon-(?:low|medium|high)$/i.test(model) || /^gpt(?:-|_|$)|\bgpt-oss\b/i.test(model);
-        if (models.length > 0 && (catalogProbed || isRetiredLegacyModel)) {
-          const adaptedModel = pickBestAvailableAgyModel(model, models);
-          if (adaptedModel && adaptedModel !== model) {
-            const oldModel = model;
-            model = adaptedModel;
-            const effTail = adaptedModel.match(/-(low|medium|high|xhigh|max)$/i);
-            if (effTail) reasoningEffort = effTail[1].toLowerCase();
-            cfg.agy = { ...(cfg.agy ?? {}), model, effort: reasoningEffort };
-            cfg.dsh = { ...(cfg.dsh ?? {}), model, reasoningEffort };
-            api.setDefaultModel?.({ model, effort: reasoningEffort });
-            try {
-              const configFile = path.join(ROOT, 'config.json');
-              if (fs.existsSync(configFile)) {
-                const file = readConfigObject(configFile);
-                file.agy = { ...(file.agy ?? {}), model, effort: reasoningEffort };
-                file.dsh = { ...(file.dsh ?? {}), model, reasoningEffort };
-                atomicWriteJson(configFile, file);
-              }
-            } catch {}
-            log(`模型自适应：原配置模型 "${oldModel}" 不在当前账号可用列表中，已自动切换为 "${model}"`);
-          }
-        }
         const options = [...new Set([...ctx.agyEffortOptions(), REASONING_EFFORT_NONE])];
         const sessionTargets = await collectConnectedChatTargets(model, reasoningEffort);
         sendJson({
@@ -961,6 +935,11 @@ export function createSessionsAndLiveRoutes(ctx) {
           }
         }
       }
+      if (isAgyBackend && api.fetchChatModels) {
+        if (!hasEffort) nextEffort = splitChoice(nextModel, nextEffort).effort;
+        const { models } = await api.fetchChatModels();
+        nextModel = canonicalChoice(models, nextModel, nextEffort);
+      }
       const configFile = path.join(ROOT, 'config.json');
       const file = readConfigObject(configFile);
       const nextProvider = isAgyBackend ? 'antigravity' : String(cfg.dsh?.provider || file.dsh?.provider || 'deepseek-official');
@@ -1005,19 +984,24 @@ export function createSessionsAndLiveRoutes(ctx) {
           return true;
         }
       }
+      const modelPatch = {};
+      if (isAgyBackend && api.fetchChatModels && !isExternalChatBackendMode(api.backendMode)) {
+        const { models } = await api.fetchChatModels();
+        modelPatch.model = canonicalChoice(models, cfg.agy?.model || AGY_DEFAULT_MODEL, effort);
+      }
       const configFile = path.join(ROOT, 'config.json');
       const file = readConfigObject(configFile);
-      file.dsh = { ...(file.dsh ?? {}), reasoningEffort: effort };
+      file.dsh = { ...(file.dsh ?? {}), ...modelPatch, reasoningEffort: effort };
       if (isAgyBackend) {
-        file.agy = { ...(file.agy ?? {}), effort };
+        file.agy = { ...(file.agy ?? {}), ...modelPatch, effort };
       }
       atomicWriteJson(configFile, file);
-      cfg.dsh = { ...(cfg.dsh ?? {}), reasoningEffort: effort };
+      cfg.dsh = { ...(cfg.dsh ?? {}), ...modelPatch, reasoningEffort: effort };
       const skipSessionIds = collectOverriddenSessionIds();
       if (isAgyBackend) {
-        cfg.agy = { ...(cfg.agy ?? {}), effort };
+        cfg.agy = { ...(cfg.agy ?? {}), ...modelPatch, effort };
         if (typeof api.setDefaultModel === 'function') {
-          api.setDefaultModel({ effort, skipSessionIds });
+          api.setDefaultModel({ ...modelPatch, effort, skipSessionIds });
         }
       }
       ctx.modelSelectionEpoch += 1;
@@ -1055,6 +1039,8 @@ export function createSessionsAndLiveRoutes(ctx) {
         ? activeModeForSession
         : (isAgyBackend ? 'antigravity' : String(cfg.dsh?.provider || 'deepseek-official'));
 
+      const chatCatalog = !inherit && isAgyBackend && !extActiveForSession && api.fetchChatModels
+        ? await api.fetchChatModels() : null;
       const configFile = path.join(ROOT, 'config.json');
       const file = readConfigObject(configFile);
       if (!file.agy || typeof file.agy !== 'object' || Array.isArray(file.agy)) file.agy = {};
@@ -1101,7 +1087,7 @@ export function createSessionsAndLiveRoutes(ctx) {
         return true;
       }
 
-      const nextModel = String(body.model ?? '').trim();
+      let nextModel = String(body.model ?? '').trim();
       if (!nextModel || nextModel.length > 160 || /\p{Cc}/u.test(nextModel)) {
         sendJson({ ok: false, error: 'model 不能为空、过长或包含控制字符' }, 400);
         return true;
@@ -1121,6 +1107,7 @@ export function createSessionsAndLiveRoutes(ctx) {
         }
       }
 
+      if (chatCatalog) nextModel = canonicalChoice(chatCatalog.models, nextModel, nextEffort);
       const nextEntry = { model: nextModel, effort: nextEffort };
       if (bareKey && bareKey !== canonicalKey) {
         delete file.agy.sessionModelOverrides[bareKey];

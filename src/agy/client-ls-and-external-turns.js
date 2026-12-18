@@ -1,3 +1,4 @@
+import { isModelSelectionError, rejectionKey } from './chat-model-routing.js';
 /**
  * Client-LS 内置引擎与外部 OpenAI/Gemini API 回合执行器 (src/agy/client-ls-and-external-turns.js)
  *
@@ -33,8 +34,8 @@ export async function executeClientLsTurnMethod(session, job) {
     const sessionId = session.sessionId;
     const turnNumber = job.switched ? session.turnSeq : (session.turnSeq = (session.turnSeq || 0) + 1);
     const turnId = job.routeTurnId ??= `t-${sessionId}-${turnNumber}-${Date.now().toString(36)}`;
-    const turnModel = session.model || this.defaultModel;
-    const turnEffort = session.effort ?? this.defaultEffort;
+    const turnModel = job.accountChoice?.model || session.model || this.defaultModel;
+    const turnEffort = job.accountChoice?.effort ?? session.effort ?? this.defaultEffort;
     // client-ls 会话在服务端强绑定创建时的模型；若目标模型与已绑模型不一致，自动归档旧会话并新建会话，
     // 防止 Claude 等模型额度耗尽后切到 Gemini 仍续聊旧 Claude conversationId。
     if (session.conversationId && session.conversationModel && session.conversationModel !== turnModel) {
@@ -394,10 +395,13 @@ export async function executeClientLsTurnMethod(session, job) {
       const errMsg = error?.message || String(error);
       const safeToRetry = !turnState.aborted && !error?.timedOut && !error?.thinkingGuardTripped
         && !emittedToolCalls.size && !emittedToolResults.size && !streamedTextSteps.size && !emittedAnyAssistantText;
-      if (safeToRetry && classifyUpstreamError(errMsg).isRateLimit) {
+      const { isRateLimit, isFatalAuth } = classifyUpstreamError(errMsg);
+      const rejected = !isFatalAuth && !isRateLimit && isModelSelectionError(errMsg);
+      if (rejected) this._chatRejected.add(rejectionKey('account', turnModel, turnEffort));
+      if (safeToRetry && (isRateLimit || rejected)) {
         const fallback = this._fallbackChannel(job, 'account');
         if (fallback) {
-          this._tripCircuitIfMatched(errMsg);
+          if (isRateLimit) this._tripCircuitIfMatched(errMsg);
           return this._switchChannel(session, job, fallback);
         }
       }

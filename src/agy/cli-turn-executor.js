@@ -4,6 +4,7 @@
  * 从 src/agy-client.js 拆出的独立执行器（绑定 AgyApiClient 实例上下文调用）。
  */
 import { spawn as nodeSpawn } from 'node:child_process';
+import { GEMINI_SETTINGS, isModelSelectionError, rejectionKey, splitChoice } from './chat-model-routing.js';
 import { TURN_CLOCK } from '../turn-performance.js';
 import { isExternalChatBackendMode } from '../external-chat-backend.js';
 import {
@@ -17,7 +18,6 @@ import {
   normalizeAgyToolName,
   normalizeAgyUsage,
   noteFirstInput,
-  pickBestAvailableAgyModel,
   recentCacheRatio,
   resolveAgyBinary,
   validateSafeAgyBinaryPath,
@@ -43,17 +43,28 @@ export async function executeCliTurnWithSlot(session, job, isRetryWithoutConvers
       if (isRetryWithoutConversation) job.clock.retryCount++;
     }
     // Check again after slot acquisition, so queued sessions observe the latest quota.
+    const direct = isExternalChatBackendMode(this.backendMode);
+    if (!direct && !job.route && (this.routing.status().hasKey || this._chatRefreshAt || this._chatRejected.size)) {
+      await this.refreshChatCatalogs();
+    }
+    if (session.activeTurn?.aborted) {
+      session.activeTurn.finished = true;
+      return;
+    }
     const cb = this.getCircuitStatus();
     const status = this.routing.status(cb.open);
     // A directly configured HTTP provider has its own credentials and quota.
-    const direct = isExternalChatBackendMode(this.backendMode);
+    job.choice ??= { model: session.model || this.defaultModel, effort: session.effort ?? this.defaultEffort };
+    const plan = this.chatPlan(job.choice.model, job.choice.effort, status);
     const external = !job.route && (direct || (!status.next && this._canBypassCircuitViaExternal(cb)));
-    if (!job.route && !status.next && !external) {
+    if (!job.route && !plan.next && !external) {
       const waitSec = Math.max(1, Math.ceil(cb.remainingMs / 1000));
       const turnNum = (session.turnSeq = (session.turnSeq || 0) + 1);
       const cbTurnId = `t-cb-${turnNum}`;
       session.lastTurnId = cbTurnId;
-      const msg = cb.open && status.policy !== 'api-only'
+      const msg = plan.modelBlocked
+        ? '当前可用额度不支持 ' + job.choice.model + '（' + job.choice.effort + '），请调整模型、推理强度或额度策略'
+        : cb.open && status.policy !== 'api-only'
         ? `Antigravity 熔断保护冷却中（剩余 ${waitSec}s）：${cb.reason}`
         : status.hasKey ? `Gemini API 暂停，原因 ${status.reason}，恢复时间 ${new Date(status.until).toISOString()}`
           : '请先配置 Gemini API Key';
@@ -64,7 +75,7 @@ export async function executeCliTurnWithSlot(session, job, isRetryWithoutConvers
         turnId: cbTurnId,
         model: session.model || this.defaultModel,
         effort: session.effort ?? this.defaultEffort,
-        status: 'CIRCUIT_OPEN',
+        status: plan.modelBlocked ? 'MODEL_UNAVAILABLE' : 'CIRCUIT_OPEN',
         durationSeconds: 0,
         error: msg,
       });
@@ -76,7 +87,10 @@ export async function executeCliTurnWithSlot(session, job, isRetryWithoutConvers
       return;
     }
 
-    if (!external) job.route ??= this.routing.begin(status.next);
+    if (!external && !job.route) {
+      if (plan.next !== status.next) this.log('[quota] ' + job.choice.model + ' 当前档位不支持 ' + status.next + '，改走 ' + plan.next);
+      job.route = this.routing.begin(plan.next);
+    }
     const route = job.route;
     const useApi = route?.channel === 'api';
     const chosenBackend = useApi ? 'gemini-api' : await this._selectTurnBackend();
@@ -89,8 +103,8 @@ export async function executeCliTurnWithSlot(session, job, isRetryWithoutConvers
       session.activeTurn.finished = true;
       return;
     }
-    const apiModel = this.routing.config.model || (/^gemini-/i.test(session.model || this.defaultModel)
-      ? session.model || this.defaultModel : DEFAULT_AGY_MODEL);
+    const turnModel = plan.targets[route?.channel] || job.choice.model;
+    const turnEffort = splitChoice(useApi && status.model || job.choice.model, job.choice.effort).effort;
     // Legacy sessions without a backend and promoted LS standbys belong to the account.
     // CLI and direct HTTP Gemini conversations have incompatible identifiers.
     const sessionBackend = useApi ? 'gemini-cli' : chosenBackend;
@@ -98,7 +112,7 @@ export async function executeCliTurnWithSlot(session, job, isRetryWithoutConvers
     const changingRoute = previousBackend
       ? previousBackend !== sessionBackend
       : useApi && Boolean(session.conversationId);
-    if (changingRoute || (useApi && session.conversationModel && session.conversationModel !== apiModel)) {
+    if (changingRoute || (useApi && session.conversationModel && session.conversationModel !== turnModel)) {
       this.log(`[agy-client] 会话 ${session.sessionId} 推理引擎从 ${session.lastBackend} 切换至 ${chosenBackend}，已重置会话绑定`);
       if (String(session.conversationId).startsWith('ext-')) {
         this._externalConvStore.delete(session.conversationId);
@@ -127,34 +141,13 @@ export async function executeCliTurnWithSlot(session, job, isRetryWithoutConvers
       return this._runTurnViaExternalApi(session, job, chosenBackend, { isQuotaFallback });
     }
     if (chosenBackend === 'client-ls') {
+      job.accountChoice = { model: turnModel, effort: turnEffort };
       return this._runTurnViaClientLs(session, job);
     }
 
     const sessionId = session.sessionId;
     const turnNumber = isRetryWithoutConversation ? session.turnSeq : (session.turnSeq = (session.turnSeq || 0) + 1);
     const turnId = job.routeTurnId ??= `t-${sessionId}-${turnNumber}-${Date.now().toString(36)}`;
-    let turnModel = useApi ? apiModel : session.model || this.defaultModel;
-    if (
-      !useApi && !this._modelsCache
-      && !this._hasCustomSpawn
-      && !this._hasCustomExecFile
-      && (/^gemini-3\.8-flash/i.test(turnModel) || /^gemini-4-argon-(?:low|medium|high)$/i.test(turnModel))
-    ) {
-      try { await this.fetchAvailableModels({ force: false }); } catch {}
-    }
-    if (session.activeTurn?.aborted) {
-      session.activeTurn.finished = true;
-      return;
-    }
-    if (!useApi && Array.isArray(this._modelsCache) && this._modelsCache.length > 0 && this._modelsProbed) {
-      const compatModel = pickBestAvailableAgyModel(turnModel, this._modelsCache);
-      if (compatModel && compatModel !== turnModel) {
-        this.log(`[agy-client] 模型 "${turnModel}" 不在当前账号可用列表中，自动适配为 "${compatModel}"`);
-        turnModel = compatModel;
-        session.model = compatModel;
-      }
-    }
-    const turnEffort = session.effort ?? this.defaultEffort;
     const startedAt = Date.now();
     const hadExistingConv = Boolean(session.conversationId);
     startInputSample(job, session, turnModel, startedAt);
@@ -174,7 +167,7 @@ export async function executeCliTurnWithSlot(session, job, isRetryWithoutConvers
       '--output-format', 'stream-json',
       '--model', turnModel,
     ];
-    if (useApi) cliArgs.push('--settings', '{"modelProvider":"gemini"}');
+    if (useApi) cliArgs.push('--settings', GEMINI_SETTINGS);
     // 模型 ID 已携带强度后缀（如 -low/-medium/-high/-xhigh/-max）时不重复传 --effort，避免 agy.exe 冲突报错
     if (!MODEL_HAS_EFFORT_SUFFIX_RE.test(turnModel) && turnEffort && AGY_ACCEPTED_EFFORT_OPTIONS.includes(turnEffort)) {
       cliArgs.push('--effort', turnEffort);
@@ -728,37 +721,20 @@ export async function executeCliTurnWithSlot(session, job, isRetryWithoutConvers
       const { isRateLimit, isFatalAuth } = classifyUpstreamError(cause);
       const auth = isFatalAuth || /api[_ ]?key[_ ]?invalid|API key (?:is )?(?:not valid|expired)|\b401\b/i.test(cause);
       if (useApi && (isRateLimit || auth)) route.fail(cause, Date.now(), auth);
-      if (isRateLimit && !auth && safeToRetry) {
+      const rejected = !auth && !isRateLimit && isModelSelectionError(resultErrorText);
+      if (rejected) {
+        this._chatRejected.add(rejectionKey(route.channel, turnModel, turnEffort));
+        this.log('[quota] ' + route.channel + ' 拒绝模型 ' + turnModel + '，刷新模型清单前跳过该档位');
+      }
+      if ((isRateLimit || rejected) && !auth && safeToRetry && !emittedToolCalls.size) {
         const fallback = this._fallbackChannel(job, route.channel);
         if (fallback) {
-          if (!useApi) this._tripCircuitIfMatched(cause);
+          if (!useApi && isRateLimit) this._tripCircuitIfMatched(cause);
           return this._switchChannel(session, job, fallback);
         }
       }
     }
 
-    // If CLI rejected an unavailable/retired model (e.g., gemini-3.8-flash-* or tier-restricted model), probe real models & retry once.
-    if (
-      !useApi && safeToRetry && !isRetryWithoutConversation
-      && emittedToolCalls.size === 0
-      && !emittedAnyAssistantText
-      && (exitCode !== 0 || (resultStatus && resultStatus !== 'SUCCESS'))
-      && /unknown model|invalid.*model|model.*not (?:found|available|supported)/i.test(resultErrorText)
-    ) {
-      try {
-        const fetched = await this.fetchAvailableModels({ force: true });
-        const nextModel = pickBestAvailableAgyModel(turnModel, fetched?.models || []);
-        if (nextModel && nextModel !== turnModel) {
-          this.log(`[agy-client] CLI 报告模型 "${turnModel}" 不可用，已自动切换为当前账号可用模型 "${nextModel}" 重试`);
-          this.defaultModel = nextModel;
-          session.model = nextModel;
-          session.conversationId = null;
-          this._closeWarmProcess(sessionId);
-          this._saveState();
-          return this._runTurnWithSlot(session, job, true);
-        }
-      } catch {}
-    }
     if (
       safeToRetry && !isRetryWithoutConversation
       && usedConversationId

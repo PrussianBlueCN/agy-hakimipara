@@ -127,6 +127,15 @@ export class QuotaRouting {
     };
   }
 
+  // Discovery uses the same isolated child environment without reserving a billable turn.
+  modelProbeEnv(base) {
+    const env = { ...base, GEMINI_API_KEY: this.#key || this.#envKey };
+    delete env.GOOGLE_GEMINI_BASE_URL;
+    return env;
+  }
+
+  get generation() { return this.#generation; }
+
   // Reserve a turn synchronously after queueing. A single tool-using turn can issue many HTTP requests.
   begin(channel, now = Date.now()) {
     this.#roll(now);

@@ -2237,7 +2237,7 @@ function updateOverview(status, modeLabel) {
     const useClientLs = agyMode === 'client-ls';
     const extCfg = agy.externalApi || {};
     const apiNext = agy.quotaRouting?.next === 'api';
-    const activeModelDisplay = apiNext ? (agy.quotaRouting.model || agy.defaultModel) : isOpenAi
+    const activeModelDisplay = apiNext ? (agy.quotaRouting.resolvedModel || agy.quotaRouting.model || agy.defaultModel) : isOpenAi
       ? (extCfg.openaiModel || agy.defaultModel || currentLiveModel || 'OpenAI API')
       : (isGeminiApi
         ? (extCfg.geminiModel || agy.defaultModel || currentLiveModel || 'Gemini API')

@@ -1,3 +1,4 @@
+import { GEMINI_SETTINGS, chatRoute, mergeChatCatalogs } from './agy/chat-model-routing.js';
 import { QuotaRouting } from './quota-routing.js';
 import { executeCliTurnWithSlot, executeAgyCliPrintTurn } from './agy/cli-turn-executor.js';
 export { executeAgyCliPrintTurn };
@@ -804,18 +805,66 @@ export class AgyApiClient {
 
   // ── Model Discovery & Switching ─────────────────────────────────────────────
 
-  async _probeCliModels() {
+  _chatCatalogs = {};
+  _chatRejected = new Set();
+
+  chatPlan(model, effort, status = this.routing.status(this.getCircuitStatus().open)) {
+    return chatRoute(status, this._chatCatalogs, model, effort, this._chatRejected);
+  }
+
+  async refreshChatCatalogs(force = false) {
+    if (isExternalChatBackendMode(this.backendMode)) return;
+    // Injected turn runners must not launch a real CLI for discovery.
+    if (this._hasCustomSpawn && !this._hasCustomExecFile) return;
+    const key = JSON.stringify([this.routing.generation, this.backendMode, this.binaryPath, this.botAgyHome, this._clientLsStatus?.connected]);
+    if (this._chatCatalogKey === key) {
+      if (this._chatLoading) return this._chatLoading;
+      if (!force && Date.now() < this._chatRefreshAt) return;
+    }
+    const changed = this._chatCatalogKey !== key || !this._chatCatalogs.account;
+    this._chatCatalogKey = key;
+    const hasKey = this.routing.status().hasKey;
+    const loading = Promise.all([
+      this.fetchAvailableModels({ force: force || changed }).catch(() => null),
+      hasKey ? this._probeCliModels(true).catch(() => null) : null,
+    ]).then(([account, api]) => {
+      if (this._chatLoading !== loading) return;
+      this._chatCatalogs = {
+        account: account?.probed && account.models.length ? account.models : null,
+        api: api?.length ? api : null,
+      };
+      this._chatRejected.clear();
+      const incomplete = !this._chatCatalogs.account || (hasKey && !this._chatCatalogs.api);
+      if (incomplete) this.log('[quota] 部分模型清单未能读取，将按原模型尝试并在 30 秒后重新探测');
+      this._chatRefreshAt = Date.now() + (incomplete ? 30000 : this._modelsCacheTtlMs);
+    }).finally(() => {
+      if (this._chatLoading === loading) this._chatLoading = null;
+    });
+    this._chatLoading = loading;
+    return loading;
+  }
+
+  async fetchChatModels({ force = false } = {}) {
+    await this.refreshChatCatalogs(force);
+    const status = this.routing.status(this.getCircuitStatus().open);
+    const models = mergeChatCatalogs(this._chatCatalogs, status, this._chatRejected);
+    if (!models.length) return this.fetchAvailableModels();
+    return { models, source: this._modelsSource || 'agy-cli', probed: true };
+  }
+
+  async _probeCliModels(useApi = false) {
+    const env = buildAgyCliEnv({ botAgyHome: this.botAgyHome, dataDir: this.dataDir });
     const stdout = await new Promise((resolve, reject) => {
       this._execFile(
         this.binaryPath,
-        ['models'],
+        useApi ? ['--settings', GEMINI_SETTINGS, 'models'] : ['models'],
         {
           cwd: this.workspaceDir,
           timeout: 15000,
           maxBuffer: 2 * 1024 * 1024,
           windowsHide: true,
           encoding: 'utf8',
-          env: buildAgyCliEnv({ botAgyHome: this.botAgyHome, dataDir: this.dataDir }),
+          env: useApi ? this.routing.modelProbeEnv(env) : env,
         },
         (err, out) => {
           if (err) return reject(err);
@@ -926,6 +975,7 @@ export class AgyApiClient {
       } catch (error) {
         this.log(`[agy-client] 拉取 agy models 失败，使用内置清单: ${error?.message ?? error}`);
         this._modelsSource = 'fallback';
+        this._modelsProbed = false;
         if (!this._modelsCache || force) {
           this._modelsCache = FALLBACK_AGY_MODELS.map((m) => ({ ...m }));
           this._modelsFetchedAt = Date.now();
@@ -1159,6 +1209,13 @@ export class AgyApiClient {
     const extMasked = maskExternalApiConfig(this.externalApi);
     const quotaRouting = this.routing.status(cbStatus.open);
     if (isExternalChatBackendMode(this.backendMode)) quotaRouting.next = 'external';
+    else {
+      const plan = this.chatPlan(this.defaultModel, this.defaultEffort, quotaRouting);
+      quotaRouting.next = plan.next;
+      quotaRouting.modelBlocked = plan.modelBlocked;
+      quotaRouting.resolvedModel = plan.targets[plan.next] || '';
+      quotaRouting.channels = plan.channels;
+    }
     const quotaFallbackBackend = (quotaRouting.next !== 'api' && !isExternalChatBackendMode(this.backendMode) && cbStatus.open && cbStatus.kind === 'rate_limit')
       ? this.getFallbackExternalBackend()
       : '';
@@ -1659,7 +1716,8 @@ export class AgyApiClient {
   }
 
   prewarmSessionForUpcomingTurn(sessionId, { nowMs = Date.now(), reason = 'debounce_prewarm' } = {}) {
-    if (!isExternalChatBackendMode(this.backendMode) && this.routing.status(this.getCircuitStatus().open).next === 'api') {
+    const target = this._sessions.get(String(sessionId || ''));
+    if (!isExternalChatBackendMode(this.backendMode) && this.chatPlan(target?.model || this.defaultModel, target?.effort ?? this.defaultEffort).next !== 'account') {
       return { prewarmed: false, prepared: false, reason: 'quota_routing' };
     }
     const activeFallbackExt = (!isExternalChatBackendMode(this.backendMode) && this.getCircuitStatus(nowMs).open)
@@ -1699,7 +1757,8 @@ export class AgyApiClient {
    * 使 rotateSessionConversation 或首轮 _runTurnViaClientLs 可直接原子晋升接管，消除冷启动毛刺。
    */
   prepareStandbySession(sessionId, { reason = 'prewash', allowFreshSession = false } = {}) {
-    if (!isExternalChatBackendMode(this.backendMode) && this.routing.status(this.getCircuitStatus().open).next === 'api') {
+    const target = this._sessions.get(String(sessionId || ''));
+    if (!isExternalChatBackendMode(this.backendMode) && this.chatPlan(target?.model || this.defaultModel, target?.effort ?? this.defaultEffort).next !== 'account') {
       return { prewarmed: false, prepared: false, reason: 'quota_routing' };
     }
     if (isExternalChatBackendMode(this.backendMode)) {
@@ -2479,9 +2538,11 @@ export class AgyApiClient {
   _fallbackChannel(job, channel) {
     if (job.switched || isExternalChatBackendMode(this.backendMode)) return '';
     const status = this.routing.status(this.getCircuitStatus().open);
-    if (channel === 'api' && status.accountReady) return 'account';
-    if (channel === 'account' && status.apiReady) return 'api';
-    return '';
+    const choice = job.choice || { model: this.defaultModel, effort: this.defaultEffort };
+    return this.chatPlan(choice.model, choice.effort, {
+      ...status, apiReady: channel !== 'api' && status.apiReady,
+      accountReady: channel !== 'account' && status.accountReady,
+    }).next;
   }
 
   _switchChannel(session, job, next) {

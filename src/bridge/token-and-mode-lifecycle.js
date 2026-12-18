@@ -598,6 +598,10 @@ export function createTokenAndModeLifecycle({
     let agyLive = null;
     if (isAgyBackend) {
       try { await api.refreshClientLsStatus?.({ force: false }); } catch {}
+      // Wait for the initial provider catalogs before announcing the global model's route.
+      if (!getDshReady()) {
+        try { await api.refreshChatCatalogs?.(); } catch {}
+      }
       agyLive = api.getLiveStatus?.() ?? null;
       ok = isAgyEngineReady(agyLive);
     } else {
@@ -623,14 +627,15 @@ export function createTokenAndModeLifecycle({
         setDshReady(true);
         lastMode = currentMode;
         if (isAgyBackend) {
-          const engDesc = agyLive?.quotaRouting?.next === 'api' ? 'Gemini API (AGY CLI)' : agyLive?.backend === 'openai-compat'
+          const engDesc = agyLive?.quotaRouting?.modelBlocked ? '当前额度策略下所选模型不可用'
+            : agyLive?.quotaRouting?.next === 'api' ? 'Gemini API (AGY CLI)' : agyLive?.backend === 'openai-compat'
             ? `OpenAI 兼容 API (${agyLive.externalApi?.openaiBaseUrl || '自定义端点'})`
             : (agyLive?.backend === 'gemini-api'
                 ? 'Google Gemini 官方 API'
                 : (agyLive?.backend === 'client-ls'
                     ? `客户端内置引擎 (${agyLive.clientLsAddress || '本地连接'})`
-                    : 'AGY CLI'));
-          const effMod = agyLive?.defaultModel || cfg.agy.model;
+                    : 'AGY CLI（订阅）'));
+          const effMod = agyLive?.quotaRouting?.resolvedModel || agyLive?.defaultModel || cfg.agy.model;
           log(`推理后端已就绪（引擎: ${engDesc}，模型: ${effMod}，思考强度: ${cfg.agy.effort}，模式: ${currentMode}）`);
         } else {
           log(`DSH 已就绪（模式: ${currentMode}）`);

@@ -5,6 +5,7 @@ import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { createConsoleAdminRoutes } from '../src/routes/console-admin.js';
+import { createSessionsAndLiveRoutes } from '../src/routes/sessions-and-live.js';
 import { AgyApiClient } from '../src/agy-client.js';
 import { QuotaRouting, nextPacificMidnight } from '../src/quota-routing.js';
 
@@ -12,11 +13,11 @@ const key = 'offline-fake-gemini-key';
 const daily = { error: { message: 'RESOURCE_EXHAUSTED', code: 429, details: ['RequestsPerDayPerProject'] } };
 const ok = { response: 'ok' };
 
-function harness(results, config = {}, envKey = key) {
+function harness(results, config = {}, envKey = key, options = {}) {
   const calls = [], events = [];
   const routing = new QuotaRouting({ config, envKey });
   const client = new AgyApiClient({
-    quotaRouting: routing, maxConcurrentTurns: 1, resolveKey: () => 'group:1',
+    ...options, quotaRouting: routing, maxConcurrentTurns: 1, resolveKey: () => 'group:1',
     routeContext: k => ' history for ' + k,
     spawnImpl(bin, args, { env }) {
       calls.push({ args, env });
@@ -276,4 +277,117 @@ for (const [today, tomorrow] of [
   assert.ok(!h.calls[1].args.includes('--conversation'));
 }
 
-console.log('PASS quota routing, fallback, isolation, guards, caps, recovery, key storage and DST');
+// Separate provider catalogs. No real CLI, credentials or outgoing messages.
+function dual(results, policy = 'api-first', model = 'gemini-helium-low') {
+  const probes = [];
+  const h = harness(results, { policy }, key, {
+    defaultModel: model, defaultEffort: 'low',
+    execFileImpl(bin, args, opts, cb) {
+      const api = args.includes('--settings');
+      assert.equal(args.at(-1), 'models');
+      assert.equal(opts.env.GEMINI_API_KEY, api ? key : undefined);
+      assert.ok(!args.join(' ').includes(key));
+      if (api) assert.ok(args.includes('{"modelProvider":"gemini"}'));
+      probes.push(api ? 'api' : 'account');
+      const models = api
+        ? ['gemini-4-neon-low', 'gemini-4-argon-low', 'gemini-test']
+        : ['gemini-4-neon-low', 'gemini-4-neon-xhigh', 'gemini-helium-low', 'gemini-test-high'];
+      cb(null, models.map(id => id + '\t' + id).join('\n'));
+    },
+  });
+  return { ...h, probes };
+}
+function arg(call, flag) {
+  const i = call.args.indexOf(flag);
+  return i < 0 ? undefined : call.args[i + 1];
+}
+{
+  const h = dual([ok, ok]);
+  const [catalog] = await Promise.all([h.client.fetchChatModels(), h.client.fetchChatModels()]);
+  assert.equal(h.probes.length, 2);
+  assert.equal(h.routing.status().api + h.routing.status().account, 0);
+  assert.deepEqual(catalog.models.find(m => m.id === 'gemini-4-neon-low').channels, ['api', 'account']);
+  assert.equal(catalog.models.find(m => m.id === 'gemini-4-neon-xhigh').next, 'account');
+  assert.equal(catalog.models.find(m => m.id === 'gemini-4-argon-low').next, 'api');
+  const remote = await h.client.fetchAvailableModels({ subscriptionOnly: true });
+  assert.ok(!remote.models.some(m => m.id.includes('argon')));
+  assert.equal(h.client.getLiveStatus().quotaRouting.next, 'account');
+  await h.run();
+  assert.equal(arg(h.calls[0], '--model'), 'gemini-helium-low');
+  assert.equal(h.calls[0].env.GEMINI_API_KEY, undefined);
+  assert.equal(h.routing.status().api, 0);
+  h.client._ensureSessionRecord('other').model = 'gemini-4-neon-low';
+  await h.run('other');
+  assert.equal(h.calls[1].env.GEMINI_API_KEY, key);
+  assert.equal(h.probes.length, 2);
+  assert.equal(h.client.defaultModel, 'gemini-helium-low');
+}
+{
+  const h = dual([daily, ok], 'api-first', 'gemini-test-high');
+  await h.run();
+  assert.equal(arg(h.calls[0], '--model'), 'gemini-test');
+  assert.equal(arg(h.calls[0], '--effort'), 'high');
+  assert.equal(arg(h.calls[1], '--model'), 'gemini-test-high');
+  assert.equal(arg(h.calls[1], '--effort'), undefined);
+}
+for (const [policy, model] of [['api-only', 'gemini-helium-low'], ['account-only', 'gemini-4-argon-low'], ['api-first', 'gemini-unknown-low']]) {
+  const h = dual([], policy, model);
+  await h.run();
+  assert.equal(h.calls.length, 0);
+  assert.equal(h.routing.status().api + h.routing.status().account, 0);
+  assert.equal(h.events.at(-1).data.reason.kind, 'error');
+  assert.equal(h.client.getLiveStatus().quotaRouting.modelBlocked, true);
+}
+{
+  const h = dual([daily], 'api-first', 'gemini-4-argon-low');
+  await h.run();
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.events.at(-1).data.reason.kind, 'error');
+}
+for (const policy of ['api-first', 'account-first']) {
+  const h = dual([{ error: 'invalid model selection: unknown model' }, ok, ok], policy, 'gemini-4-neon-low');
+  await h.run();
+  await h.run();
+  assert.equal(h.calls.length, 3);
+  assert.equal(h.calls[1].env.GEMINI_API_KEY, policy === 'api-first' ? undefined : key);
+  assert.equal(h.calls[2].env.GEMINI_API_KEY, h.calls[1].env.GEMINI_API_KEY);
+  assert.equal(h.routing.status().until, 0);
+  assert.equal(h.client.getCircuitStatus().open, false);
+  assert.equal(h.events.filter(e => e.type === 'turn/start').length, 2);
+  await h.client.fetchChatModels({ force: true });
+  assert.equal(h.client.getLiveStatus().quotaRouting.next, policy.split('-')[0]);
+}
+{
+  const h = dual([{ error: 'invalid model selection', step: { step_type: 'tool', state: 'ACTIVE', tool_name: 'qq_send_message' } }], 'api-first', 'gemini-4-neon-low');
+  await h.run();
+  assert.equal(h.calls.length, 1);
+}
+{
+  const h = dual([]);
+  const cfg = { backend: 'agy-cli', agy: { model: 'gemini-4-argon-low', effort: 'low' } };
+  let writes = 0, file = structuredClone(cfg);
+  const handler = createSessionsAndLiveRoutes({
+    cfg, api: h.client, state: {}, ROOT: os.tmpdir(), isAgyBackend: true, log() {},
+    agyEffortOptions: () => ['low', 'high', 'xhigh'], normalizeReasoningEffort: value => value,
+    readConfigObject: () => structuredClone(file), atomicWriteJson: (_, value) => { writes++; file = value; },
+  });
+  async function request(body, path = 'model') {
+    let reply;
+    await handler({ method: body ? 'POST' : 'GET', headers: {} }, null, new URL('http://localhost/api/engine/' + path),
+      { readBody: async () => body, sendJson: value => { reply = value; } });
+    return reply;
+  }
+  const snapshot = await request();
+  assert.equal(snapshot.model, 'gemini-4-argon-low');
+  assert.equal(writes, 0);
+  await request({ model: 'gemini-4-neon', reasoningEffort: 'xhigh' });
+  assert.equal(file.agy.model, 'gemini-4-neon-xhigh');
+  assert.equal(h.client.getLiveStatus().quotaRouting.next, 'account');
+  await request({ reasoningEffort: 'low' }, 'effort');
+  assert.equal(file.agy.model, 'gemini-4-neon-low');
+  assert.equal(h.client.getLiveStatus().quotaRouting.next, 'api');
+  await request({ key: 'qq:group:101', model: 'gemini-helium', reasoningEffort: 'low' }, 'session-model');
+  assert.equal(file.agy.sessionModelOverrides['qq:group:101'].model, 'gemini-helium-low');
+  assert.equal(file.agy.model, 'gemini-4-neon-low');
+}
+console.log('PASS quota routing, model discovery, provider variants, overrides, fallback, isolation, guards, caps, recovery and key storage');

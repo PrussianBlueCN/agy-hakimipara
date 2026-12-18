@@ -418,15 +418,17 @@ function renderQuotaStatus(agy, loadFields = false) {
     const policy = document.getElementById('quotaPolicy');
     policy.disabled = false;
     policy.value = q.policy;
-    document.getElementById('quotaModel').value = q.model;
+    document.getElementById('quotaLegacy').hidden = !q.model;
+    document.getElementById('quotaLegacyId').textContent = q.model || '';
+    document.getElementById('quotaKeepLegacy').checked = Boolean(q.model);
     document.getElementById('quotaDaily').value = q.dailyLimit;
   }
   const reason = { daily: '日配额耗尽', limit: '已达回合上限', rate: '暂时限流', auth: '鉴权失败，请检查密钥' };
   const key = q.keySource === 'file' ? '已保存密钥' : q.keySource === 'env' ? '使用环境变量' : '未配置密钥';
   const next = { api: 'Gemini API', account: '订阅', external: '外部 API 直连' }[q.next] || '暂停';
-  const warning = q.next === 'api' && !agy.binaryExists ? ' · 未找到 agy CLI' : '';
+  const warning = q.modelBlocked ? ' · 当前可用渠道不支持所选模型或强度' : q.next === 'api' && !agy.binaryExists ? ' · 未找到 agy CLI' : '';
   const cooldown = q.until ? ' · ' + reason[q.reason] + '，预计 ' + new Date(q.until).toLocaleString() + ' 重试' : '';
-  el.textContent = key + ' · 下一回合 ' + next + ' · 今日 API ' + q.api + ' 回合 / 订阅 ' + q.account + ' 回合' + cooldown + warning;
+  el.textContent = key + ' · 全局模型预计使用 ' + next + ' · 今日 API ' + q.api + ' 回合 / 订阅 ' + q.account + ' 回合' + cooldown + warning;
   el.className = 'meta' + (warning || q.reason === 'auth' || !q.next ? ' err' : '');
 }
 
@@ -1225,7 +1227,7 @@ document.getElementById('obSaveAgyBinBtn').addEventListener('click', async funct
     const externalApi = collectExternalApiFormPayload();
     const r = await api('/api/agy/config', 'POST', {
       quotaRouting: {
-        policy: policy.value, model: document.getElementById('quotaModel').value.trim(),
+        policy: policy.value, model: document.getElementById('quotaKeepLegacy').checked ? document.getElementById('quotaLegacyId').textContent : '',
         dailyLimit: Number(document.getElementById('quotaDaily').value),
       },
       geminiApiKey: key.value.trim(),

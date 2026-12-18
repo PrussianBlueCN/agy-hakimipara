@@ -184,11 +184,13 @@ function buildModelFamilies(models, currentFullModel) {
         vendorText: sp.vendorText,
         vendorLabel: sp.vendorLabel,
         desc: MS_FAMILY_DESCRIPTIONS[sp.baseId.toLowerCase()] || String(item.group || '通用对话与推理模型'),
+        routes: new Map(),
         variants: {},
         standaloneId: '',
       };
       map.set(sp.baseId, fam);
     }
+    if (Array.isArray(item.channels)) fam.routes.set(sp.id, item);
     if (sp.suffixEffort) {
       fam.variants[sp.suffixEffort] = sp.id;
     } else {
@@ -196,11 +198,10 @@ function buildModelFamilies(models, currentFullModel) {
     }
   }
   const curSp = splitModelAndEffort(currentFullModel, currentFullModel);
-  // 仅当后端尚未返回任何可用模型清单（离线空表）时才用当前配置模型兜底；
-  // 外部 API 直连模式下若当前填写的自定义模型不在 /models 列表中，也保留该卡片便于切换。
+  // 保留当前配置，避免刷新清单时误选另一款模型。
   const allowFallbackCard = externalActive
     ? Boolean(curSp.baseId && !map.has(curSp.baseId))
-    : Boolean(list.length === 0 && curSp.baseId && !/^gpt(?:-|_|$)|gpt-oss/i.test(curSp.baseId) && !map.has(curSp.baseId));
+    : Boolean(curSp.baseId && !/^gpt(?:-|_|$)|gpt-oss/i.test(curSp.baseId) && !map.has(curSp.baseId));
   if (allowFallbackCard) {
     const extraFam = {
       baseId: curSp.baseId,
@@ -209,7 +210,7 @@ function buildModelFamilies(models, currentFullModel) {
       vendorIcon: curSp.vendorIcon,
       vendorText: curSp.vendorText,
       vendorLabel: curSp.vendorLabel,
-      desc: '当前配置模型',
+      desc: !externalActive && list.length ? '当前清单未列出' : '当前配置模型',
       variants: curSp.suffixEffort ? { [curSp.suffixEffort]: curSp.id } : {},
       standaloneId: curSp.suffixEffort ? '' : curSp.id,
     };
@@ -259,6 +260,15 @@ function resolveModelFamilyRoute(baseId, desiredEffort = 'medium') {
   return { fam, modelId: finalModelId, effort: finalEffort };
 }
 
+function modelChannelLabel(fam) {
+  if (!fam.routes?.size) return fam.desc;
+  const channels = new Set([...fam.routes.values()].flatMap(route => route.channels));
+  if (channels.size === 2) return 'API · 订阅';
+  if (channels.has('api')) return 'Gemini API';
+  if (channels.has('account')) return '订阅';
+  return '渠道待确认';
+}
+
 function syncResolvedModelInputs() {
   const resolved = resolveModelFamilyRoute(msSelectedBaseId, msSelectedEffort);
   msSelectedEffort = resolved.effort;
@@ -267,7 +277,21 @@ function syncResolvedModelInputs() {
   const hidModel = document.getElementById('dshModelSelect');
   const hidEffort = document.getElementById('dshEffortSelect');
   const prevEl = document.getElementById('msResolvedIdPreview');
-  if (hidModel) hidModel.value = finalModelId;
+  const route = resolved.fam?.routes?.get(finalModelId);
+  if (hidModel) hidModel.value = route ? resolved.fam.baseId : finalModelId;
+  const hint = document.getElementById('msChannelHint');
+  if (hint) {
+    hint.hidden = !route;
+    if (route) {
+      const labels = { api: 'Gemini API', account: '订阅' };
+      const next = labels[route.next];
+      const supported = route.channels.map(c => labels[c]).join('、');
+      const pending = route.unverified.map(c => labels[c]).join('、');
+      const availability = [supported && '本档支持 ' + supported, pending && pending + ' 未确认'].filter(Boolean);
+      hint.textContent = [...availability, next ? '预计使用 ' + next : '当前额度或策略不可用，请检查设置'].join(' · ');
+      hint.classList.toggle('err', !next);
+    }
+  }
   if (hidEffort) hidEffort.value = finalEffort;
   if (prevEl) {
     prevEl.textContent = finalModelId
@@ -352,6 +376,7 @@ function renderModelStudioUI({ reason = 'init' } = {}) {
     existingCards.forEach((btn, idx) => {
       const fam = orderedFams[idx];
       const isSel = fam.baseId === msSelectedBaseId;
+      btn.querySelector('.ms-model-desc').textContent = modelChannelLabel(fam);
       const wasSel = btn.classList.contains('is-selected');
       btn.classList.toggle('is-selected', isSel);
       btn.setAttribute('aria-checked', String(isSel));
@@ -399,7 +424,8 @@ function renderModelStudioUI({ reason = 'init' } = {}) {
 
         const mDesc = document.createElement('div');
         mDesc.className = 'ms-model-desc';
-        mDesc.textContent = fam.desc;
+        mDesc.textContent = modelChannelLabel(fam);
+        mDesc.title = fam.desc;
 
         btn.append(top, mDesc);
         btn.addEventListener('click', () => {

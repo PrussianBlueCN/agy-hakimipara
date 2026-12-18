@@ -487,6 +487,8 @@ async function main() {
     },
   });
 
+  void api.refreshChatCatalogs().catch(() => log('[quota] 模型清单预热失败，将在调用时重试'));
+
   const extensionManager = createExtensionManager({
     extensionsDir: path.join(ROOT, 'extensions'),
     stateDir: STATE_DIR,

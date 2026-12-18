@@ -454,7 +454,7 @@
           </div>
           </div>
 
-          <!-- 隐藏输入保持底层精确合成 ID 与原保存事件 100% 兼容 -->
+          <div class="meta" role="status" id="msChannelHint" hidden></div>
           <input type="hidden" id="dshModelSelect" value="">
           <input type="hidden" id="dshEffortSelect" value="">
 
@@ -483,8 +483,7 @@
             <span class="meta">0 表示不限制</span>
           </div>
           <div class="row" style="flex-wrap:wrap;gap:10px;margin-bottom:10px">
-            <label for="quotaModel">API 模型</label>
-            <input id="quotaModel" class="u-flex-1-min220" placeholder="留空跟随会话 Gemini 模型" maxlength="117">
+            <label id="quotaLegacy" hidden><input type="checkbox" id="quotaKeepLegacy"> 保留旧版 API 指定模型 <code id="quotaLegacyId"></code>（取消后跟随上方选择）</label>
             <label for="quotaKey">Gemini API Key</label>
             <input id="quotaKey" class="u-flex-1-min220" type="password" autocomplete="new-password" spellcheck="false" placeholder="留空保留原密钥">
             <label><input id="quotaClear" type="checkbox"> 清除本地密钥</label>
@@ -493,9 +492,9 @@
             <span id="quotaStatus" role="status" class="meta">正在读取额度设置…</span>
             <button type="button" class="small" id="quotaRefresh">刷新用量</button>
           </div>
-          <p class="meta">API 通道需要 agy CLI。密钥保存在本机，未配置时默认走订阅。回合数包含失败尝试，按美国太平洋时间零点重置。每回合可能产生多次计费请求。选择下方的 OpenAI 或 Google 官方 API 直连时，直接使用对应接口配置，跳过此额度策略。</p>
+          <p class="meta">聊天按所选模型和思考强度匹配渠道。优先渠道不支持该档位或额度耗尽时，按策略切换。仅使用单一渠道时不会跨渠道。远程派活只走订阅。API 通道需要 agy CLI。密钥保存在本机，未配置时默认走订阅。回合数包含失败尝试，按美国太平洋时间零点重置。每回合可能产生多次计费请求。选择下方的 OpenAI 或 Google 官方 API 直连时，直接使用对应接口配置，跳过此额度策略。</p>
               </div>
-              <div class="meta ms-route-debug-line">当前路由 ID：<code id="msResolvedIdPreview">—</code></div>
+              <div class="meta ms-route-debug-line">所选模型：<code id="msResolvedIdPreview">—</code></div>
               <div class="setting-list">
                 <div class="setting-row ms-engine-row">
                   <div class="setting-row-info">
