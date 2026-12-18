@@ -664,7 +664,14 @@ async function main() {
     ],
   });
   setInterval(() => { sessionRegistry.sweepBoundedStores(); }, 300_000).unref?.();
-  const silenceJudge = createSilenceJudge(cfg.socialV2?.silenceJudge);
+  const judgeHistoryFile = path.join(STATE_DIR, 'silence-judge-history.json');
+  const silenceJudge = createSilenceJudge(cfg.socialV2?.silenceJudge, {
+    snapshot: readJsonSafe(judgeHistoryFile, null),
+    save: stats => atomicWriteJson(judgeHistoryFile, stats),
+    redact: redactSensitiveText,
+    log,
+  });
+  process.once('exit', silenceJudge.flush);
   loadMonitor.enable(cfg.agy?.performance?.metrics !== false);
   const runtimeMetrics = createRuntimeMetrics();
   const promptAudit = createPromptAuditStore({ maxEntries: 40 });

@@ -77,12 +77,30 @@ export function createMemoryV2Routes(ctx) {
         return true;
       }
       if (req.method === 'GET') {
-        sendJson({ ok: true, stats: silenceJudge.getStats(), config: silenceJudge.getConfig() });
+        _res?.setHeader?.('Cache-Control', 'no-store');
+        const id = url.searchParams.get('decisionId');
+        if (id !== null) {
+          const text = silenceJudge.getDecisionText(id);
+          if (text === undefined) sendJson({ ok: false, error: '记录已过期，请刷新明细' }, 404);
+          else sendJson({ ok: true, text });
+          return true;
+        }
+        const history = url.searchParams.get('history') === '1' ? silenceJudge.getHistory() : undefined;
+        sendJson({ ok: true, stats: silenceJudge.getStats(), config: silenceJudge.getConfig(), history });
         return true;
       }
       if (req.method === 'POST') {
         const body = await readBody();
-        if (body?.resetStats === true) silenceJudge.resetStats();
+        if (body?.resetStats === true) {
+          if (silenceJudge.resetStats() === false) {
+            sendJson({ ok: false, error: '统计已重置，但未能清除本地文件，请检查磁盘后重试' }, 500);
+            return true;
+          }
+          if (body.mode === undefined && body.threshold === undefined) {
+            sendJson({ ok: true, config: silenceJudge.getConfig(), stats: silenceJudge.getStats() });
+            return true;
+          }
+        }
         const next = silenceJudge.updateConfig(body && typeof body === 'object' ? body : {});
         const configFile = path.join(ROOT, 'config.json');
         const file = readConfigObject(configFile);

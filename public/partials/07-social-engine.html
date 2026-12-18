@@ -540,7 +540,7 @@
                 <option value="active">开启水话拦截（省流推荐）</option>
                 <option value="off">关闭</option>
               </select>
-              <button type="button" class="small is-subtle-danger" id="sjResetStatsBtn">清空统计</button>
+              <button type="button" class="small is-subtle-danger" id="sjResetStatsBtn">清空统计与明细</button>
             </div>
           </div>
           <div class="wake-slider-bar" style="margin:6px 0 0">
@@ -553,6 +553,36 @@
             </div>
             <div class="meta" style="flex:1.4;min-width:220px">本地对普通群消息含金量打分（0~1），低于门槛跳过唤醒；私聊、@、引用与拍一拍直放不拦。</div>
           </div>
+          <details id="sjHistory">
+            <summary>过滤明细 <span class="meta">查看建议跳过的群消息与判定原因</span></summary>
+            <div class="sj-tools">
+              <select id="sjGroup" data-no-autosave="1" aria-label="按群筛选"><option value="">全部群聊</option></select>
+              <select id="sjVerdict" data-no-autosave="1" aria-label="按判定结果筛选">
+                <option value="skip">建议跳过（含已拦截）</option>
+                <option value="shadow_skip">仅试跑建议跳过</option>
+                <option value="blocked">实际拦截</option>
+                <option value="pass">判定放行</option>
+                <option value="all">全部结果</option>
+              </select>
+              <button type="button" class="small" id="sjRefresh">刷新明细</button>
+            </div>
+            <div class="meta">仅在本机保留最近 500 条预审记录，重启后保留。试跑建议不拦截消息。旧版记录只有前 36 个字符。</div>
+            <details class="sj-simulation" id="sjSim">
+              <summary>模拟阈值 <span class="meta">只按规则分数试算，不调用模型，不修改设置</span></summary>
+              <div class="sj-tools">
+                <label for="sjTrial">模拟阈值 <strong id="sjTrialValue" class="u-accent"></strong></label>
+                <input id="sjTrial" data-no-autosave="1" type="range" class="lg-slider" min="10" max="95" step="1" value="45">
+                <button type="button" class="small" id="sjRestore">恢复当前阈值</button>
+              </div>
+              <div id="sjEstimate" class="meta" aria-live="polite"></div>
+            </details>
+            <div class="sj-tools">
+              <span id="sjCount" role="status"></span>
+              <button type="button" class="small" id="sjPrev" disabled>上一页</button>
+              <button type="button" class="small" id="sjNext" disabled>下一页</button>
+            </div>
+            <div id="sjList"></div>
+          </details>
         </div>
 
         <details class="settings-group u-mt-12" data-v2-config-scope>

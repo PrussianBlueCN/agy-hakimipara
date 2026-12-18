@@ -4415,3 +4415,27 @@ input[type="number"]::-webkit-outer-spin-button {
   #refImagesPanel :is(input, select, textarea, .row, .studio-row) { min-width: 0 !important; max-width: 100%; box-sizing: border-box; }
   #refImagesPanel input[type="text"] { flex-basis: 100% !important; }
 }
+
+/* 发言模式 · 水话过滤 */
+#sjHistory {
+  margin-top: 12px;
+  border-top: 1px solid var(--card-border);
+  font-size: 13px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+#sjHistory summary { cursor: pointer; font-weight: 600; padding-top: 10px; }
+#sjHistory summary .meta { font-weight: 400; margin-left: 6px; }
+#sjHistory .sj-tools, .sj-line { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+#sjHistory .sj-tools { margin: 10px 0; }
+#sjHistory select { min-width: 0; width: auto; max-width: 100%; padding: 5px 10px; }
+#sjCount { flex: 1 1 160px; font-weight: 600; }
+.sj-simulation { margin: 10px 0; padding: 0 12px 10px; background: var(--accent-soft-bg); border-radius: 12px; }
+#sjTrial { flex: 1 1 150px; min-width: 0; }
+#sjList article { padding: 12px 0; border-top: 1px solid var(--card-border); }
+#sjList .sj-message { white-space: pre-wrap; margin: 5px 0; font-size: 14px; color: var(--text-strong); }
+#sjList .sj-badge { padding: 1px 8px; border-radius: 8px; background: var(--accent-soft-bg); color: var(--accent-soft-fg); }
+#sjList .sj-badge.blocked { background: var(--danger); color: var(--err); }
+#sjList .sj-badge.shadow_skip { background: var(--warn-bg); color: var(--warn-fg); }
+#sjList .sj-score { margin-left: auto; font-variant-numeric: tabular-nums; }
+#sjList button { margin: 0 0 6px; }

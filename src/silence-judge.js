@@ -11,6 +11,9 @@
  * 铁律：凡私聊、`@`、引用猫猫、叫名字、拍一拍等直接点名唤醒，100% 旁路直放，永不误拦。
  */
 
+import { randomUUID } from 'node:crypto';
+
+const HISTORY_LIMIT = 500;
 export const DEFAULT_SILENCE_JUDGE_CONFIG = Object.freeze({
   mode: 'shadow', // 'off' | 'shadow' | 'active'
   threshold: 0.45,
@@ -27,7 +30,9 @@ export function normalizeSilenceJudgeConfig(raw = {}) {
 const NOISE_ONLY_RE = /^(?:[哈啊哦嗯哼啧呃额呵嘿嘻呀哇草艹卧槽牛批nb6？?！!。.、,~～]+|\[(?:表情|动画表情|图片|语音|视频)[^\]]*\]|\d{1,6}|[a-zA-Z]{1,3}|[+＋]1|确实|好耶|收到|行吧|可以|懂了|乐|典|绷|急|寄|笑死|哈哈+|[123456]+)$/i;
 const ENGAGING_TOPIC_RE = /[?？吗呢啥怎么为啥为什么谁哪推荐看看试试帮觉得意思好不好]/;
 
-export function createSilenceJudge(initialConfig = DEFAULT_SILENCE_JUDGE_CONFIG) {
+export function createSilenceJudge(initialConfig = DEFAULT_SILENCE_JUDGE_CONFIG, {
+  snapshot, save, redact = String, log = () => {},
+} = {}) {
   let config = normalizeSilenceJudgeConfig(initialConfig);
   const stats = {
     totalEvaluated: 0,
@@ -39,12 +44,56 @@ export function createSilenceJudge(initialConfig = DEFAULT_SILENCE_JUDGE_CONFIG)
     llmEvaluated: 0,
     llmOverrides: 0,
     llmFallbacks: 0,
-    recentDecisions: [], // 最近 20 条判定轨迹，供控制台抽检
+    recentDecisions: [], // 按时间从旧到新，普通统计接口仍只返回 20 条摘要
   };
+  const counters = Object.keys(stats).filter(k => k !== 'recentDecisions');
+  for (const k of counters) {
+    if (Number.isSafeInteger(snapshot?.[k]) && snapshot[k] >= 0) stats[k] = snapshot[k];
+  }
+  if (Array.isArray(snapshot?.recentDecisions)) {
+    stats.recentDecisions = snapshot.recentDecisions.slice(-HISTORY_LIMIT)
+      .filter(row => typeof row?.text === 'string' && Number.isFinite(row.score)
+        && ['pass', 'shadow_skip', 'blocked'].includes(row.verdict))
+      .map(row => ({ ...row, id: row.id || randomUUID(), text: redact(row.text),
+        trigger: redact(row.trigger || ''), reason: redact(row.reason || '') }));
+  }
+
+  // 合并突发消息的写入。落盘失败不干扰群聊，退出时补写尚未保存的变动。
+  let timer;
+  let dirty = false;
+  function flush() {
+    clearTimeout(timer);
+    timer = null;
+    if (!save || !dirty) return true;
+    try {
+      save(stats);
+      dirty = false;
+      return true;
+    } catch {
+      log('水话过滤明细写入失败，请检查状态目录权限与磁盘空间');
+      return false;
+    }
+  }
+  function scheduleSave() {
+    if (!save) return;
+    dirty = true;
+    if (!timer) timer = setTimeout(flush, 2000).unref();
+  }
 
   function pushTrace(entry) {
     stats.recentDecisions.push(entry);
-    if (stats.recentDecisions.length > 20) stats.recentDecisions.shift();
+    if (stats.recentDecisions.length > HISTORY_LIMIT) stats.recentDecisions.shift();
+    scheduleSave();
+  }
+
+  function getHistory() {
+    return stats.recentDecisions.slice().reverse().map(row => ({
+      ...row, text: row.text.slice(0, 80), hasMore: row.text.length > 80,
+    }));
+  }
+
+  function getDecisionText(id) {
+    return stats.recentDecisions.find(row => row.id === id)?.text;
   }
 
   function getConfig() {
@@ -70,6 +119,7 @@ export function createSilenceJudge(initialConfig = DEFAULT_SILENCE_JUDGE_CONFIG)
     // 直接点名唤醒、私聊与判官关闭时永远直通
     if (isDirect || isPrivate || config.mode === 'off') {
       stats.directBypassed += 1;
+      scheduleSave();
       return {
         speak: true,
         blocked: false,
@@ -132,10 +182,13 @@ export function createSilenceJudge(initialConfig = DEFAULT_SILENCE_JUDGE_CONFIG)
 
     const summaryReason = reasons.join(' + ') || '常规评估';
     pushTrace({
+      id: randomUUID(),
       ts: nowMs,
       key,
-      trigger: reason,
-      text: cleanText.slice(0, 36),
+      trigger: redact(reason),
+      text: redact(cleanText),
+      mode: config.mode,
+      threshold: config.threshold,
       score: boundedScore,
       verdict: blocked ? 'blocked' : (shouldSkip ? 'shadow_skip' : 'pass'),
       reason: summaryReason,
@@ -214,7 +267,7 @@ export function createSilenceJudge(initialConfig = DEFAULT_SILENCE_JUDGE_CONFIG)
       const finalReason = `${base.reason} -> LLM:${llmRes.reason || (llmRes.speak ? '建议接话' : '建议略过')}`;
       if (trace) {
         trace.verdict = nextBlocked ? 'blocked' : (nextWouldSkip ? 'shadow_skip' : 'pass');
-        trace.reason = finalReason;
+        trace.reason = redact(finalReason);
       }
 
       return {
@@ -230,6 +283,8 @@ export function createSilenceJudge(initialConfig = DEFAULT_SILENCE_JUDGE_CONFIG)
     } catch {
       if (stats.recentDecisions === traces) stats.llmFallbacks += 1;
       return { ...base, llmFallback: true };
+    } finally {
+      if (stats.recentDecisions === traces) scheduleSave();
     }
   }
 
@@ -248,21 +303,16 @@ export function createSilenceJudge(initialConfig = DEFAULT_SILENCE_JUDGE_CONFIG)
       llmEvaluated: stats.llmEvaluated,
       llmOverrides: stats.llmOverrides,
       llmFallbacks: stats.llmFallbacks,
-      recentDecisions: [...stats.recentDecisions].reverse(),
+      recentDecisions: stats.recentDecisions.slice(-20).reverse().map(({ ts, key, trigger, text, score, verdict, reason }) =>
+        ({ ts, key, trigger, text: text.slice(0, 36), score, verdict, reason })),
     };
   }
 
   function resetStats() {
-    stats.totalEvaluated = 0;
-    stats.directBypassed = 0;
-    stats.wouldSkip = 0;
-    stats.actuallyBlocked = 0;
-    stats.passed = 0;
-    stats.estimatedSavedTokens = 0;
-    stats.llmEvaluated = 0;
-    stats.llmOverrides = 0;
-    stats.llmFallbacks = 0;
+    for (const k of counters) stats[k] = 0;
     stats.recentDecisions = [];
+    dirty = true;
+    return flush();
   }
 
   return {
@@ -271,6 +321,9 @@ export function createSilenceJudge(initialConfig = DEFAULT_SILENCE_JUDGE_CONFIG)
     evaluate,
     evaluateAsync,
     getStats,
+    getHistory,
+    getDecisionText,
+    flush,
     resetStats,
   };
 }

@@ -1,9 +1,14 @@
 // ── 猫的记忆 · 群共享记忆、冲突裁决、原始消息流、语义增强、唤醒透视、Sleep Wiki、死信队列与跨平台身份绑定（自 memory.js 拆分解耦） ──
 
+let sjLoadSequence = 0;
 async function loadSilenceJudge() {
+  const seq = ++sjLoadSequence;
   try {
-    const r = await api('/api/silence-judge');
-    if (!r || !r.ok) return;
+    const history = document.getElementById('sjHistory')?.open;
+    const r = await api('/api/silence-judge' + (history ? '?history=1' : ''));
+    if (seq !== sjLoadSequence) return;
+    if (!r?.ok) throw new Error();
+    if (history) sjDetails.update(r);
     const cfg = r.config || {};
     const st = r.stats || {};
     const sel = document.getElementById('sjModeSelect');
@@ -19,7 +24,9 @@ async function loadSilenceJudge() {
     if (sum) {
       sum.textContent = `已预审 ${st.totalEvaluated || 0} 次 · 建议跳过 ${st.wouldSkip || 0} 次 (${st.skipRatePct || 0}%) · 实际拦截 ${st.actuallyBlocked || 0} 次（约省 ${(Math.round((st.estimatedSavedTokens || 0) / 1000))}k tokens）`;
     }
-  } catch {}
+  } catch {
+    if (seq === sjLoadSequence) sjDetails?.clear('明细加载失败，请刷新重试');
+  }
 }
 
 document.getElementById('sjThresholdSlider')?.addEventListener('input', function () {
@@ -41,10 +48,136 @@ document.getElementById('sjThresholdSlider')?.addEventListener('change', async f
   if (r && r.ok) void loadSilenceJudge();
 });
 document.getElementById('sjResetStatsBtn')?.addEventListener('click', async () => {
-  await api('/api/silence-judge', 'POST', { resetStats: true });
-  showConsoleToast('已清空沉默轮判官统计');
+  if (!await uiConfirm('确定清空所有群的水话过滤统计与本地明细？清空后无法恢复。')) return;
+  try {
+    const r = await api('/api/silence-judge', 'POST', { resetStats: true });
+    showConsoleToast(r?.ok ? '已清空统计与明细' : r?.error || '清空失败，请重试');
+  } catch {
+    showConsoleToast('清空失败，请检查连接后重试');
+  }
   void loadSilenceJudge();
 });
+
+const sjDetails = (() => {
+  const el = id => document.getElementById(id);
+  const panel = el('sjHistory');
+  if (!panel) return null;
+  const group = el('sjGroup'), verdict = el('sjVerdict'), list = el('sjList');
+  const sim = el('sjSim'), trial = el('sjTrial');
+  const labels = { pass: '判定放行', shadow_skip: '试跑建议跳过', blocked: '实际拦截' };
+  const pageSize = 20;
+  let rows = [], page = 0, current = 0.45;
+
+  function groupLabel(key) {
+    return String(key).replace(/^(?:qq:)?group:/, 'QQ群 ').replace(/^wechat:group:/, '微信群 ');
+  }
+
+  function append(parent, tag, cls, text) {
+    const node = document.createElement(tag);
+    node.className = cls;
+    node.textContent = text;
+    parent.append(node);
+    return node;
+  }
+
+  function renderRow(row, threshold) {
+    const card = append(list, 'article', '', '');
+    const line = append(card, 'div', 'sj-line', '');
+    append(line, 'strong', 'sj-badge ' + row.verdict, labels[row.verdict]);
+    const time = new Date(row.ts).toLocaleString('zh-CN', { hour12: false });
+    append(line, 'span', 'meta', time + ' · ' + groupLabel(row.key));
+    const original = Number.isFinite(row.threshold) ? ' / 当时阈值 ' + row.threshold.toFixed(2) : ' · 旧版摘要';
+    append(line, 'strong', 'sj-score', '评分 ' + row.score.toFixed(2) + original);
+    if (sim.open) {
+      append(line, 'span', 'sj-badge', row.score < threshold ? '模拟跳过' : '模拟放行');
+    }
+    const preview = (row.text || '（无文字内容）') + (row.hasMore ? '…' : '');
+    const message = append(card, 'div', 'sj-message', preview);
+    if (row.hasMore) {
+      const btn = append(card, 'button', 'small', '查看全文');
+      btn.type = 'button';
+      btn.setAttribute('aria-expanded', 'false');
+      btn.onclick = async () => {
+        const expand = btn.getAttribute('aria-expanded') !== 'true';
+        btn.disabled = true;
+        try {
+          if (expand && row.fullText === undefined) {
+            const r = await api('/api/silence-judge?decisionId=' + encodeURIComponent(row.id));
+            if (!r?.ok) throw new Error();
+            row.fullText = r.text;
+          }
+          message.textContent = expand ? row.fullText : preview;
+          btn.textContent = expand ? '收起全文' : '查看全文';
+          btn.setAttribute('aria-expanded', String(expand));
+        } catch {
+          showConsoleToast('无法读取全文，记录可能已过期，请刷新明细');
+        } finally {
+          btn.disabled = false;
+        }
+      };
+    }
+    const trigger = row.trigger === 'probability' ? '随机触发' : row.trigger.replace(/^keyword:/, '关键词 · ');
+    const mode = { active: '正式拦截模式', shadow: '试跑模式' }[row.mode];
+    append(card, 'div', 'meta', [mode, trigger, row.reason].filter(Boolean).join(' · '));
+  }
+
+  function render() {
+    const matches = rows.filter(row => (!group.value || row.key === group.value)
+      && (verdict.value === 'all' || (verdict.value === 'skip' ? row.verdict !== 'pass' : row.verdict === verdict.value)));
+    const count = matches.length;
+    const pages = Math.ceil(count / pageSize);
+    page = Math.max(0, Math.min(page, pages - 1));
+    el('sjPrev').disabled = page === 0;
+    el('sjNext').disabled = page + 1 >= pages;
+    el('sjCount').textContent = count ? '匹配 ' + count + ' / ' + rows.length + ' 条 · 第 ' + (page + 1) + ' / ' + pages + ' 页'
+      : rows.length ? '没有匹配记录，请切换筛选条件' : '暂无预审记录';
+    const threshold = Number(trial.value) / 100;
+    if (sim.open) {
+      if (typeof setLgSliderPct === 'function') setLgSliderPct(trial);
+      el('sjTrialValue').textContent = threshold.toFixed(2);
+      const skips = at => matches.filter(row => row.score < at).length;
+      el('sjEstimate').textContent = '按筛选后的 ' + count + ' 条试算，当前阈值 ' + current.toFixed(2)
+        + ' 会跳过 ' + skips(current) + ' 条，模拟会跳过 ' + skips(threshold) + ' 条。未计入模型二审。';
+    }
+    list.replaceChildren();
+    for (const row of matches.slice(page * pageSize, (page + 1) * pageSize)) renderRow(row, threshold);
+  }
+
+  function clear(status) {
+    rows = [];
+    list.replaceChildren();
+    group.options.length = 1;
+    el('sjCount').textContent = status;
+    el('sjEstimate').textContent = '';
+    el('sjPrev').disabled = el('sjNext').disabled = true;
+  }
+
+  function update(data) {
+    if (!Array.isArray(data.history)) return clear('当前服务未提供明细');
+    rows = data.history;
+    current = data.config.threshold;
+    trial.value = String(Math.round(current * 100));
+    const selected = group.value;
+    group.options.length = 1;
+    for (const key of new Set(rows.map(row => row.key))) group.add(new Option(groupLabel(key), key));
+    group.value = rows.some(row => row.key === selected) ? selected : '';
+    page = 0;
+    render();
+  }
+
+  panel.ontoggle = () => {
+    ++sjLoadSequence;
+    clear('正在读取明细…');
+    if (panel.open) void loadSilenceJudge();
+  };
+  group.onchange = verdict.onchange = () => { page = 0; render(); };
+  el('sjRefresh').onclick = () => void loadSilenceJudge();
+  el('sjPrev').onclick = () => { page--; render(); };
+  el('sjNext').onclick = () => { page++; render(); };
+  sim.ontoggle = trial.oninput = render;
+  el('sjRestore').onclick = () => { trial.value = String(Math.round(current * 100)); render(); };
+  return { update, clear };
+})();
 
 const MEM_CATS = ['喜好', '生活', '事件', '性格', '技术', '身份', '称呼', '关系', '共识', '群规', '梗', '其他'];
 
