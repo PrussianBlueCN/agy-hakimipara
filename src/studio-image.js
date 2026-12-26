@@ -1,8 +1,28 @@
 import { generateImageWithCodex } from './codex-imagegen.js';
 import { detectRefImageMime, generateImageViaComfyUi, generateImageViaOpenAiCompat } from './ref-image-lib.js';
+import { generateImageWithAgy } from './agy-imagegen.js';
 
-// Only the selected engine may receive the prompt and images. AGY native is
-// invoked by the chat agent and has no direct generation endpoint here.
+// Only this explicitly named route can forward references to a second service.
+// Share the existing 135 s deadline so the 150 s OneBot request can still send the result.
+export async function generateAgyFirst(input, agy = generateImageWithAgy, codex = generateImageWithCodex) {
+  const start = Date.now();
+  try {
+    return { ...await agy({ ...input, timeoutMs: 55_000 }), engineLabel: 'AGY CLI' };
+  } catch (error) {
+    if (error.code !== 'agy_unavailable') throw error;
+    const remaining = 135_000 - (Date.now() - start);
+    if (remaining < 1000) throw error;
+    try {
+      const image = await codex({ ...input, timeoutMs: remaining });
+      return { ...image, elapsedMs: Date.now() - start, engineLabel: 'Codex CLI（' + error.message + '，兜底）' };
+    } catch (fallback) {
+      if (fallback.code === 'moderation_blocked') throw fallback;
+      throw new Error(error.message + '，Codex 兜底失败：' + fallback.message, { cause: fallback });
+    }
+  }
+}
+
+// The original agy-native mode is handled directly by the chat agent.
 export async function generateStudioImage(config, { referenceImages = [], ...options }) {
   const references = referenceImages.slice(0, 3).map(item => {
     const buffer = Buffer.isBuffer(item) ? item : item?.buffer;
@@ -12,6 +32,8 @@ export async function generateStudioImage(config, { referenceImages = [], ...opt
   });
   const input = { ...options, referenceImages: references };
   switch (config?.provider) {
+    case 'agy-cli':
+      return generateAgyFirst(input);
     case 'codex':
       return { ...await generateImageWithCodex({ ...input, timeoutMs: 135_000 }), engineLabel: 'Codex CLI' };
     case 'openai-compat':

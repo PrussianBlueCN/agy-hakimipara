@@ -508,7 +508,7 @@ const CLIENT_LS_SLIM_TOOL_DESCRIPTIONS = Object.freeze({
   qq_send_self_image: '发送猫猫自己的形象照（仅在对方明确要看自拍/长相时调用）。',
   qq_send_generated_image: '将刚刚生成的本地图片绝对路径发到当前会话。',
   qq_send_web_image: '将公网 http(s) 图片链接发到当前会话（支持 fallbackUrl 与 caption）。',
-  qq_codex_generate_image: '调用本机 Codex image_gen 生图或参考群消息改图并一步发到当前会话。',
+  qq_codex_generate_image: '通过工作室生图或参考群消息改图并发到当前会话，审核拦截时禁止重试。',
   qq_send_poke: '发送 QQ 拍一拍（群聊传 targetUserId 填群友 QQ 号或群昵称，刚被拍也可省略回拍；传 throughSeq 可一步标已读收尾）。',
   qq_react_emoji: '对指定消息贴表情回应（如 76 赞、66 爱心、128077 👍）。',
   qq_recall_message: '撤回机器人自己刚发出的消息。',

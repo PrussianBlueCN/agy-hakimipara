@@ -60,7 +60,7 @@ if (cfg.socialV2?.tools?.sendGeneratedImage !== false) {
 
   server.tool(
     'qq_codex_generate_image',
-    '调用本机 OpenAI Codex 内置生图工具（image_gen，严格只读沙箱）生成高清图片或基于群聊/本地参考图库重绘改图，并在生成完成后直接发送到当前 QQ 会话（一步到位，无需再调 qq_send_generated_image）。若控制台「本地画图参考图库」中存在匹配标签，后端会自动按标签附带对应本地参考图；当群友/管理员明确要求「用 Codex / GPT 画图」或需要参考某条群消息里的图片做二创改图时优先使用本工具。',
+    '按生图工作室当前配置生成或参考图片改图，并直接发送到当前会话。默认由 AGY CLI 生图，技术故障由宿主自动切换 Codex。参考图按标签自动附带。安全审核拦截时告知用户，不要重试、换工具或再次发图。',
     {
       key: z.string().describe('会话 key，格式 qq:group:群号、qq:private:QQ号 或 wechat:group:ID（原样透传唤醒消息里的会话 key）'),
       token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
@@ -100,7 +100,7 @@ if (cfg.socialV2?.tools?.sendGeneratedImage !== false) {
         });
         return { content: [{ type: 'text', text: serializeModelData(data) }] };
       } catch (error) {
-        return { content: [{ type: 'text', text: `Codex 生图失败：${error?.message ?? error}` }], isError: true };
+        return { content: [{ type: 'text', text: `工作室生图失败：${error?.message ?? error}` }], isError: true };
       }
     }
   );

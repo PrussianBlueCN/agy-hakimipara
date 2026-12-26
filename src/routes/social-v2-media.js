@@ -488,6 +488,7 @@ export function createSocialV2MediaRoutes(ctx) {
           }
         }
         const genRes = await generateStudioImage(studioCfg, {
+          agyConfig: ctx.cfg?.agy, dataDir: ctx.ROOT,
           prompt: promptText, referenceImages: refBuffers,
           shape: String(body.shape || '1:1 square').trim(),
           transparent: Boolean(body.transparent),
@@ -501,7 +502,7 @@ export function createSocialV2MediaRoutes(ctx) {
           atUserId: body.atUserId,
         });
         const { engineLabel } = genRes;
-        ctx.log(`[codex-imagegen] 已通过 ${engineLabel} 生成并发送图片 ${key} (${Math.round(genRes.elapsedMs / 1000)}s, ${Math.round(genRes.bytes / 1024)}KB${appliedRefImages.length ? `, 自动命中参考图=${appliedRefImages.map((x) => x.name).join('/')}` : ''})`);
+        ctx.log(`[imagegen] 已通过 ${engineLabel} 生成并发送图片 ${key} (${Math.round(genRes.elapsedMs / 1000)}s, ${Math.round(genRes.bytes / 1024)}KB${appliedRefImages.length ? `, 自动命中参考图=${appliedRefImages.map((x) => x.name).join('/')}` : ''})`);
         ctx.appendActivity(`${key} [reserved2] 发送 ${engineLabel} 生成图片`);
         sendJson({
           ok: true,
@@ -515,7 +516,12 @@ export function createSocialV2MediaRoutes(ctx) {
         if (codexReserve.committed && shouldRollbackImageQuota(error, { qqSendStarted })) {
           ctx.botPermissions.releaseImageQuota?.({ groupId: String(id), sessionKey: key, reservation: codexReserve.reservation });
         }
-        ctx.log(`[codex-imagegen] 失败 ${key}:`, error?.message ?? error);
+        if (error?.code === 'moderation_blocked') {
+          ctx.log(`[imagegen] moderation_blocked ${key}: ${error.message}`);
+          sendJson({ ok: false, code: error.code, retryable: false, error: error.message }, 400, { safeError: true });
+          return true;
+        }
+        ctx.log(`[imagegen] 失败 ${key}:`, error?.message ?? error);
         sendJson({ ok: false, error: `生图发送失败：${error?.message ?? error}` }, 500, { safeError: true });
       } finally {
         if (outFile) {

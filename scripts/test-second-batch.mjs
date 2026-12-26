@@ -6858,8 +6858,8 @@ test('ref-image-lib & routes: 本地画图参考图库上传校验、标签自�
   ]);
   try {
     const store = createRefImageStore({ rootDir: tmpRoot });
-    // 默认生图接口为原生 AGY 生图
-    assert.equal(store.getStudioConfig().provider, 'agy-native');
+    // 默认使用 AGY CLI，技术故障时由 Codex 兜底
+    assert.equal(store.getStudioConfig().provider, 'agy-cli');
 
     // 1. 非法魔数应被拒绝
     assert.throws(
@@ -7629,8 +7629,8 @@ test('phase-1 agy-image-studio: 四分类参考库、主角自设图省Token门�
   ]);
   try {
     const store = createRefImageStore({ rootDir: tmpRoot });
-    // 默认生图接口为原生 AGY 生图
-    assert.equal(store.getStudioConfig().provider, 'agy-native');
+    // 默认使用 AGY CLI，技术故障时由 Codex 兜底
+    assert.equal(store.getStudioConfig().provider, 'agy-cli');
 
     // 1. 四分类参考图与主角自设图互斥切换/清空
     const c1 = store.add({
@@ -8120,15 +8120,15 @@ test('per-group sessionWakeOverrides: 分群仅@唤醒持久化、全局配置�
   }
 });
 
-test('studio default provider agy-native & live-watch decision box UI wiring', async () => {
+test('studio default provider agy-cli & live-watch decision box UI wiring', async () => {
   const { DEFAULT_STUDIO_CONFIG, normalizeStudioConfig } = await import('../src/ref-image-lib.js');
-  assert.equal(DEFAULT_STUDIO_CONFIG.provider, 'agy-native');
-  assert.equal(normalizeStudioConfig({}).provider, 'agy-native');
+  assert.equal(DEFAULT_STUDIO_CONFIG.provider, 'agy-cli');
+  assert.equal(normalizeStudioConfig({}).provider, 'agy-cli');
   assert.equal(normalizeStudioConfig({ provider: 'unknown-x' }).provider, 'agy-native');
 
-  const updaterSharedJs = fs.readFileSync(path.join(process.cwd(), 'public', 'views', 'updater-shared.js'), 'utf8');
-  assert.equal(/studioProvider['"`]\)\?\.value\s*\|\|\s*'codex'/.test(updaterSharedJs), false);
-  assert.ok(updaterSharedJs.includes("|| 'agy-native'"));
+  const studioJs = fs.readFileSync(path.join(process.cwd(), 'public', 'views', 'studio-and-shared-ops.js'), 'utf8');
+  assert.equal(/studioProvider['"`]\)\?\.value\s*\|\|\s*'codex'/.test(studioJs), false);
+  assert.ok(studioJs.includes("|| 'agy-cli'"));
 
   const liveJs = fs.readFileSync(path.join(process.cwd(), 'public', 'views', 'live.js'), 'utf8');
   const consoleHtml = assembleConsoleTemplate(path.join(process.cwd(), 'public', 'console.html'));
@@ -9650,8 +9650,8 @@ test('agy-image-studio local comfyui: 127.0.0.x 白名单校验、工作流占�
   }
 });
 
-test('agy-image-studio openai-compat models probe: 读取 /v1/models、生图模型置顶与保持默认 agy-native', async () => {
-  assert.equal(DEFAULT_STUDIO_CONFIG.provider, 'agy-native');
+test('agy-image-studio openai-compat models probe: 读取 /v1/models、生图模型置顶与保持默认 agy-cli', async () => {
+  assert.equal(DEFAULT_STUDIO_CONFIG.provider, 'agy-cli');
 
   let calledUrl = '';
   let authHdr = '';

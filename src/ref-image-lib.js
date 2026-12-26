@@ -7,6 +7,7 @@
  * 4. 支持 OpenAI 兼容 /v1/images 接口生图与多参考图编辑（与本机 Codex CLI 生图并存）。
  */
 
+import { isImageModeration, moderationError } from './image-moderation.js';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
@@ -62,7 +63,7 @@ export const REF_CATEGORY_LABELS = Object.freeze({
 });
 
 export const DEFAULT_STUDIO_CONFIG = Object.freeze({
-  provider: 'agy-native',
+  provider: 'agy-cli',
   apiBaseUrl: '',
   apiKey: '',
   model: 'gpt-image-1',
@@ -214,8 +215,8 @@ function isStandaloneTokenMatch(textLower, tokenLower) {
 export function normalizeStudioConfig(raw = {}, prev = DEFAULT_STUDIO_CONFIG) {
   const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
   const base = prev && typeof prev === 'object' ? prev : DEFAULT_STUDIO_CONFIG;
-  const rawProv = String(src.provider !== undefined ? src.provider : (base.provider || 'agy-native')).trim();
-  const provider = ['agy-native', 'codex', 'openai-compat', 'comfyui'].includes(rawProv) ? rawProv : 'agy-native';
+  const rawProv = String(src.provider !== undefined ? src.provider : (base.provider || DEFAULT_STUDIO_CONFIG.provider)).trim();
+  const provider = ['agy-cli', 'agy-native', 'codex', 'openai-compat', 'comfyui'].includes(rawProv) ? rawProv : 'agy-native';
   const apiBaseUrl = sanitizeRefText(src.apiBaseUrl !== undefined ? src.apiBaseUrl : base.apiBaseUrl, 300).replace(/\/+$/, '');
   const model = sanitizeRefText(src.model !== undefined ? src.model : (base.model || 'gpt-image-1'), 120) || 'gpt-image-1';
   const comfyuiBaseUrl = sanitizeRefText(
@@ -466,6 +467,7 @@ export async function generateImageViaOpenAiCompat({
   } catch {
     throw new Error(`生图接口返回非 JSON (HTTP ${res.status})`);
   }
+  if (json?.error && isImageModeration(JSON.stringify(json.error))) throw moderationError('OpenAI 兼容接口');
   if (!res.ok) {
     throw new Error(`生图接口报错 (HTTP ${res.status}): ${json?.error?.message || rawText.slice(0, 160)}`);
   }
@@ -936,7 +938,7 @@ export function buildRefImagePromptHint(matchedItems, { provider = 'agy-native' 
   const lines = [
     isAgyNative
       ? '【AGY 生图工作室·本地参考图（标签已自动命中）】当前对话关键词命中了以下参考图；调用 `generate_image` 时**必须**在参数 `ImagePaths` 数组中原样传入下方本地路径（若调用 AGY 原生 `image-generator` 子代理，也必须把对应本地路径与参考说明明确传给它并要求其传 `ImagePaths`，必要时可先用 `view_file`/`read_file` 查看参考图确认细节），成图后必须立即调用 `qq_send_generated_image` 把图片发出去（绝对不能只口头回复画好了）：'
-      : '【AGY 生图工作室·本地参考图（标签已自动命中）】当前对话关键词命中了以下参考图；请**优先直接调用 `qq_codex_generate_image`**（宿主会自动附带下方生图工作室参考图并按所选生图引擎一步生成发出；若改用 `generate_image` 或 AGY 原生 `image-generator` 子代理，必须显式传入 `ImagePaths` 本地路径并在成图后立即调用 `qq_send_generated_image` 发出）：',
+      : '【AGY 生图工作室·本地参考图（标签已自动命中）】当前对话关键词命中了以下参考图；请**优先直接调用 `qq_codex_generate_image`**（宿主会自动附带下方生图工作室参考图并按所选生图引擎一步生成发出；不要再自行调用其他生图工具）：',
   ];
   for (let i = 0; i < validItems.length; i += 1) {
     const item = validItems[i];

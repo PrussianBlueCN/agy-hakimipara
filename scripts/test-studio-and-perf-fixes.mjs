@@ -254,6 +254,11 @@ test('Phase 1.2 & 1.3: Wake prompt auto-pins ⭐本人 reference image (or built
       log: () => {},
     });
 
+    const defaultPrompt = scheduler.buildWakePromptV2('private:10001', 'private');
+    assert.match(defaultPrompt, /qq_codex_generate_image/);
+    assert.match(defaultPrompt, /审核拦截/);
+    assert.match(defaultPrompt, /默认猫猫本人主设/);
+    refImageStore.updateStudioConfig({ provider: 'agy-native' });
     const fallbackPrompt = scheduler.buildWakePromptV2('private:10001', 'private');
     assert.match(fallbackPrompt, /默认猫猫本人主设/);
     assert.match(fallbackPrompt, /ImagePaths:/);
@@ -857,6 +862,7 @@ test('工作室试画和提取通过 -i 传递实际原图，预览不入库，�
   const preview = { provider: 'codex', prompt: 'rain', referenceIds: [src.id] };
   assert.equal((await request('studio-preview', preview, {'x-agent-token':'test'})).code, 403);
   assert.match((await request('studio-preview', preview)).error, /接口已改变/);
+  store.updateStudioConfig({ provider: 'agy-native' });
   assert.match((await request('extract-outfit', { sourceRefId: src.id })).error, /AGY 原生/);
   store.updateStudioConfig({provider:'openai-compat'});
   assert.match((await request('extract-outfit', {sourceRefId:src.id})).error, /密钥/);
@@ -884,4 +890,84 @@ test('工作室试画和提取通过 -i 传递实际原图，预览不入库，�
   assert.match((await request('studio-preview', preview)).error, /提供参考图/);
   fs.writeFileSync(cli, "console.log('HTTP 429 Too Many Requests');");
   assert.match((await request('studio-preview', preview)).error, /限流/);
+});
+
+test('AGY 优先：技术故障只兜底一次，沿用原参考图和时间预算，其他错误不重试', async () => {
+  const { generateAgyFirst } = await import('../src/studio-image.js');
+  const input = { prompt: '湖面上的纸船', referenceImages: [Buffer.from(TINY_PNG_B64, 'base64')] };
+  let calls = 0;
+  const codex = async options => {
+    calls++;
+    assert.equal(options.prompt, input.prompt);
+    assert.equal(options.referenceImages, input.referenceImages);
+    assert.ok(options.timeoutMs > 0 && options.timeoutMs <= 135000);
+    return { ok: true };
+  };
+  const ok = await generateAgyFirst(input, async () => ({ ok: true }), codex);
+  assert.equal(ok.engineLabel, 'AGY CLI');
+  const reject = code => async () => { throw Object.assign(new Error(code), { code }); };
+  for (const code of ['moderation_blocked', 'unknown', 'ENOSPC']) {
+    await assert.rejects(generateAgyFirst(input, reject(code), codex), { code });
+  }
+  assert.equal(calls, 0);
+  const down = reject('agy_unavailable');
+  assert.match((await generateAgyFirst(input, down, codex)).engineLabel, /Codex.*兜底/);
+  assert.equal(calls, 1);
+  await assert.rejects(generateAgyFirst(input, down, reject('moderation_blocked')), { code: 'moderation_blocked' });
+});
+
+test('AGY CLI 只读取本次会话生成的图片，审核错误优先于限流与普通错误', { skip: process.platform === 'win32' }, async t => {
+  const { generateImageWithAgy } = await import('../src/agy-imagegen.js');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'studio-agy-test-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const binaryPath = path.join(home, 'agy');
+  const input = {
+    prompt: '湖面', outputDir: path.join(home, 'out'),
+    agyConfig: { binaryPath, botAgyHome: home },
+    referenceImages: [{ buffer: Buffer.from(TINY_PNG_B64, 'base64'), mimeType: 'image/png' }],
+  };
+  const mock = (response, createImage = false) => {
+    const id = '01234567-0123-4567-8901-012345678901';
+    const script = [
+      '#!/usr/bin/env node',
+      "const fs = require('node:fs');",
+      "const args = process.argv.slice(2);",
+      "const data = JSON.parse(args.find(x=>x.startsWith('--print=')).split('\\n').pop());",
+      "if (fs.readFileSync(data.refs[0].file).toString('base64') !== '" + TINY_PNG_B64 + "') process.exit(1);",
+      "if (!args.includes('--disable-slash-commands') || args.includes('--dangerously-skip-permissions')) process.exit(2);",
+      "const dir = process.env.HOME + '/.gemini/antigravity-cli/brain/" + id + "';",
+      "fs.mkdirSync(dir,{recursive:true});",
+      createImage ? "fs.copyFileSync(data.refs[0].file, dir + '/lake.png');" : '',
+      'console.log(JSON.stringify(' + JSON.stringify({event:'init',conversation_id:id}) + '));',
+      'console.log(JSON.stringify(' + JSON.stringify({event:'result',result:{conversation_id:id,status:'SUCCESS',response}}) + '));',
+    ].join('\n');
+    fs.writeFileSync(binaryPath, script, {mode:0o700});
+  };
+  mock('moderation_blocked HTTP 429');
+  await assert.rejects(generateImageWithAgy(input), { code: 'moderation_blocked', retryable: false });
+  mock('quota exceeded RESOURCE_EXHAUSTED');
+  await assert.rejects(generateImageWithAgy(input), { code: 'agy_unavailable' });
+  const outside = path.join(home,'outside.png');
+  fs.writeFileSync(outside, input.referenceImages[0].buffer);
+  mock(outside);
+  await assert.rejects(generateImageWithAgy(input), /未返回可验证/);
+  mock('done', true);
+  const result = await generateImageWithAgy(input);
+  assert.deepEqual(fs.readFileSync(result.outputPath), input.referenceImages[0].buffer);
+});
+
+test('Codex 正常退出但最终消息为中英文安全拦截时单独报错', async t => {
+  const { generateImageWithCodex } = await import('../src/codex-imagegen.js');
+  const { isImageModeration } = await import('../src/image-moderation.js');
+  assert.equal(isImageModeration('{"finishReason":"SAFETY"}'), true);
+  assert.equal(isImageModeration('HTTP 429 Too Many Requests'), false);
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'studio-codex-safety-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const cli = path.join(root, 'mock.mjs');
+  for (const text of ['图片生成请求被安全系统拦截，未能生成图片。',
+    'The image generation request was blocked by the safety system. No image was generated.']) {
+    fs.writeFileSync(cli, "import fs from 'node:fs';fs.writeFileSync(process.argv[process.argv.indexOf('--output-last-message')+1]," + JSON.stringify(text) + ");");
+    await assert.rejects(generateImageWithCodex({ codexBin: cli, prompt: '湖面', outputDir: root }),
+      { code: 'moderation_blocked', retryable: false });
+  }
 });

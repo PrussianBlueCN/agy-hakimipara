@@ -505,6 +505,7 @@ export function buildMcpConsoleHtml() {
     if (!task) return 20000;
     var reqPath = String((task.args && task.args.path) || '');
     while (reqPath.charAt(0) === '/') reqPath = reqPath.slice(1);
+    if (reqPath.indexOf('api/ref-images/studio-preview') === 0 || reqPath.indexOf('api/ref-images/extract-outfit') === 0) return 188000;
     if (reqPath.indexOf('api/system/update-apply') === 0) return 305000;
     if (reqPath.indexOf('api/system/update-check') === 0 || reqPath.indexOf('codex-generate-image') !== -1) return 125000;
     if (reqPath === 'api/status') return 8000;
@@ -915,6 +916,7 @@ export function buildMcpConsoleHtml() {
 }
 
 function getBridgeProxyTimeoutMs(cleanPath) {
+  if (cleanPath.startsWith('api/ref-images/studio-preview') || cleanPath.startsWith('api/ref-images/extract-outfit')) return 185_000;
   if (cleanPath.startsWith('api/system/update-apply')) return 300_000;
   if (cleanPath.startsWith('api/system/update-check') || cleanPath.includes('codex-generate-image')) return 120_000;
   return 30_000;

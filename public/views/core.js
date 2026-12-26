@@ -203,6 +203,7 @@ function renderAppleEmptyState({ icon = 'tray', title = '暂无记录', hint = '
 window.renderAppleEmptyState = renderAppleEmptyState;
 
 function getMcpFrontendTimeoutMs(relPath) {
+  if (relPath.startsWith('api/ref-images/studio-preview') || relPath.startsWith('api/ref-images/extract-outfit')) return 190_000;
   if (relPath.startsWith('api/system/update-apply')) return 305_000;
   if (relPath.startsWith('api/system/update-check') || relPath.includes('codex-generate-image')) return 125_000;
   if (relPath === 'api/status') return 6_500;

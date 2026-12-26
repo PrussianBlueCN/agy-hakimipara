@@ -885,7 +885,7 @@ let studioDirty = false;
 let studioRunning = false;
 const studioPicked = new Map();
 const studioEl = id => document.getElementById(id);
-const studioProviders = { codex: 'Codex CLI', 'agy-native': 'AGY 原生', 'openai-compat': 'OpenAI 兼容接口', comfyui: 'ComfyUI' };
+const studioProviders = { 'agy-cli': 'AGY CLI 优先，Codex 兜底', codex: 'Codex CLI', 'agy-native': 'AGY 原生', 'openai-compat': 'OpenAI 兼容接口', comfyui: 'ComfyUI' };
 
 function updateStudioState() {
   const provider = studioSaved?.provider;
@@ -900,13 +900,14 @@ function updateStudioState() {
   else if (provider === 'openai-compat' && (!studioSaved.hasApiKey || !studioSaved.apiBaseUrl)) reason = '请设置接口地址和密钥。';
   const comfyTextOnly = provider === 'comfyui' && !/\{\{REF_IMAGE\}\}|"LoadImage"/.test(studioSaved.comfyuiWorkflowJson || '');
   const tips = {
+    'agy-cli': '描述和参考图先交给 AGY。超时、限流等技术故障时转交 OpenAI 一次，安全审核拦截时停止。',
     codex: '使用服务器的 Codex 登录账号，参考图会提交给 OpenAI。',
     'openai-compat': '参考图会提交到已配置的兼容接口。',
     comfyui: comfyTextOnly ? '当前工作流仅支持文生图，参考图需配置 LoadImage。' : '本地工作流最多使用 1 张参考图。',
   };
   studioEl('studioRouteHint').textContent = reason || tips[provider] || '';
-  studioEl('studioCodexCheck').hidden = provider !== 'codex';
-  studioEl('studioCodexStatus').hidden = provider !== 'codex';
+  studioEl('studioCodexCheck').hidden = !['codex', 'agy-cli'].includes(provider);
+  studioEl('studioCodexStatus').hidden = !['codex', 'agy-cli'].includes(provider);
   studioEl('studioPreviewBtn').disabled = !!reason || studioRunning || (comfyTextOnly && studioPicked.size > 0)
     || (provider === 'comfyui' && studioPicked.size > 1);
   studioEl('refOutfitExtractBtn').disabled = !!reason || studioRunning || comfyTextOnly;
@@ -1017,7 +1018,7 @@ studioEl('agyStudioSettingsDetails')?.addEventListener('input', () => {
 });
 
 function syncStudioProviderUi() {
-  const prov = document.getElementById('studioProvider')?.value || 'agy-native';
+  const prov = document.getElementById('studioProvider')?.value || 'agy-cli';
   const row = document.getElementById('studioOpenAiFields');
   if (row) row.hidden = prov !== 'openai-compat';
   const comfyBox = document.getElementById('studioComfyUiFields');
@@ -1035,7 +1036,7 @@ async function loadAgyStudioConfig() {
     studioSaved = c;
     autoSelfEl.checked = c.autoSelfRefInImages !== false;
     const provEl = document.getElementById('studioProvider');
-    if (provEl) provEl.value = c.provider || 'agy-native';
+    if (provEl) provEl.value = c.provider || 'agy-cli';
     syncStudioProviderUi();
     const stratEl = document.getElementById('studioProactiveStrategy');
     if (stratEl) stratEl.value = c.proactiveStrategy || 'on_request';
@@ -1209,7 +1210,7 @@ document.getElementById('studioSaveCfgBtn')?.addEventListener('click', async fun
   try {
     const body = {
       autoSelfRefInImages: document.getElementById('studioAutoSelfRef')?.checked !== false,
-      provider: document.getElementById('studioProvider')?.value || 'agy-native',
+      provider: document.getElementById('studioProvider')?.value || 'agy-cli',
       proactiveStrategy: document.getElementById('studioProactiveStrategy')?.value || 'on_request',
       apiBaseUrl: document.getElementById('studioApiBaseUrl')?.value?.trim() || '',
       model: document.getElementById('studioModel')?.value?.trim() || 'gpt-image-1',

@@ -8,6 +8,7 @@
  * 4. 不包含任何个人路径硬编码，跨 Windows / macOS / Linux 自动探测本机已安装的 Codex CLI。
  */
 
+import { isImageModeration, moderationError } from './image-moderation.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -202,7 +203,8 @@ export async function generateImageWithCodex({
     for (const r of refFiles) {
       args.push('-i', r.filePath);
     }
-    args.push('-');
+    const lastMessage = path.join(tmpRefDir, 'last-message.txt');
+    args.push('--output-last-message', lastMessage, '-');
 
     let spawnCmd = bin;
     let spawnArgs = args;
@@ -232,10 +234,13 @@ export async function generateImageWithCodex({
     const child = spawn(spawnCmd, spawnArgs, spawnOpts);
 
     let combinedLog = '';
+    let cliTail = '';
     child.stdout.on('data', (chunk) => {
+      cliTail = (cliTail + chunk.toString('utf8')).slice(-16_384);
       if (combinedLog.length < 64_000) combinedLog += chunk.toString('utf8');
     });
     child.stderr.on('data', (chunk) => {
+      cliTail = (cliTail + chunk.toString('utf8')).slice(-16_384);
       if (combinedLog.length < 64_000) combinedLog += chunk.toString('utf8');
     });
     child.stdin.on('error', () => {});
@@ -303,6 +308,12 @@ export async function generateImageWithCodex({
 
     if (!foundPngPath || !fs.existsSync(foundPngPath)) {
       if (launchFailed) throw new Error('Codex CLI 启动失败，请检查服务账号的执行权限。');
+      // The CLI may exit successfully after reporting a moderation refusal in prose.
+      let finalMessage = '';
+      try { finalMessage = fs.readFileSync(lastMessage, 'utf8'); } catch {}
+      if (isImageModeration(finalMessage) || isImageModeration(cliTail.replace(fullPrompt, ''))) {
+        throw moderationError('Codex');
+      }
       const triggeredImageGen = /image_gen|imagegen/i.test(combinedLog);
       const sec = Math.round(timeoutMs / 1000);
       if (timedOut && triggeredImageGen) {

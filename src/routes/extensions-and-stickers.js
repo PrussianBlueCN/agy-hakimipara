@@ -1411,7 +1411,7 @@ export function createExtensionsAndStickersRoutes(ctx) {
               return { buffer, mimeType, label: entry.name, note: entry.note };
             });
             const shape = ['1:1 square', '16:9 landscape', '9:16 portrait'].includes(body.shape) ? body.shape : '1:1 square';
-            const result = await generateStudioImage(studioCfg, { prompt, shape, referenceImages, outputDir: outDir });
+            const result = await generateStudioImage(studioCfg, { agyConfig: cfg?.agy, dataDir: ROOT, prompt, shape, referenceImages, outputDir: outDir });
             tempOutFile = result.outputPath;
             const bytes = await fs.promises.readFile(tempOutFile);
             const mime = detectRefImageMime(bytes);
@@ -1459,7 +1459,7 @@ export function createExtensionsAndStickersRoutes(ctx) {
           const custom = typeof extractImageImpl === 'function';
           const genRes = custom
             ? await extractImageImpl({ ...options, style, includeAccessories, studioConfig: studioCfg })
-            : await generateStudioImage(studioCfg, options);
+            : await generateStudioImage(studioCfg, { ...options, agyConfig: cfg?.agy, dataDir: ROOT });
           const engineLabel = custom ? 'Custom' : genRes.engineLabel;
           tempOutFile = String(genRes?.outputPath || '').trim();
           if (!tempOutFile || !fs.existsSync(tempOutFile)) {
@@ -1520,7 +1520,8 @@ export function createExtensionsAndStickersRoutes(ctx) {
             });
           }
         } catch (err) {
-          sendJson({ ok: false, error: err?.message ?? String(err) }, 400, { safeError: true });
+          const block = err?.code === 'moderation_blocked' ? { code: err.code, retryable: false } : {};
+          sendJson({ ok: false, ...block, error: err?.message ?? String(err) }, 400, { safeError: true });
         } finally {
           studioBusy = false;
           if (tempOutFile) {
