@@ -1,0 +1,10 @@
+import RFB from '/usr/share/novnc/core/rfb.js';
+const label=document.querySelector('#state'), box=document.querySelector('#box'), key=document.querySelector('input');
+label.textContent='正在连接本机 SSH 隧道…';
+const viewer=new RFB(document.querySelector('#screen'), 'ws://'+location.host+'/websockify');
+viewer.scaleViewport=true;viewer.resizeSession=false;viewer.qualityLevel=5;
+viewer.addEventListener('credentialsrequired',e=>{label.textContent='等待桌面连接码';box.hidden=false;key.focus();});
+box.onsubmit=e=>{e.preventDefault();viewer.sendCredentials({password:key.value});key.value='';box.hidden=true;label.textContent='正在验证连接…';};
+viewer.addEventListener('connect',()=>{label.textContent='已连接。请在下方 Chrome 中完成 Google 登录，登录后桌面会自动关闭。';});
+viewer.addEventListener('disconnect',()=>{box.hidden=true;label.textContent='桌面已断开。若刚登录完成，这是正常现象。否则请刷新再试。';});
+viewer.addEventListener('securityfailure',()=>{label.textContent='连接码验证失败，请刷新再试';});

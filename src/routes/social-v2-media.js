@@ -516,8 +516,8 @@ export function createSocialV2MediaRoutes(ctx) {
         if (codexReserve.committed && shouldRollbackImageQuota(error, { qqSendStarted })) {
           ctx.botPermissions.releaseImageQuota?.({ groupId: String(id), sessionKey: key, reservation: codexReserve.reservation });
         }
-        if (error?.code === 'moderation_blocked') {
-          ctx.log(`[imagegen] moderation_blocked ${key}: ${error.message}`);
+        if (error?.code === 'moderation_blocked' || error?.retryable === false) {
+          ctx.log(`[imagegen] ${error.code} ${key}: ${error.message}`);
           sendJson({ ok: false, code: error.code, retryable: false, error: error.message }, 400, { safeError: true });
           return true;
         }

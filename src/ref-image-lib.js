@@ -63,7 +63,7 @@ export const REF_CATEGORY_LABELS = Object.freeze({
 });
 
 export const DEFAULT_STUDIO_CONFIG = Object.freeze({
-  provider: 'agy-cli',
+  provider: 'flow',
   apiBaseUrl: '',
   apiKey: '',
   model: 'gpt-image-1',
@@ -216,7 +216,7 @@ export function normalizeStudioConfig(raw = {}, prev = DEFAULT_STUDIO_CONFIG) {
   const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
   const base = prev && typeof prev === 'object' ? prev : DEFAULT_STUDIO_CONFIG;
   const rawProv = String(src.provider !== undefined ? src.provider : (base.provider || DEFAULT_STUDIO_CONFIG.provider)).trim();
-  const provider = ['agy-cli', 'agy-native', 'codex', 'openai-compat', 'comfyui'].includes(rawProv) ? rawProv : 'agy-native';
+  const provider = ['flow', 'agy-cli', 'agy-native', 'codex', 'openai-compat', 'comfyui'].includes(rawProv) ? rawProv : 'agy-native';
   const apiBaseUrl = sanitizeRefText(src.apiBaseUrl !== undefined ? src.apiBaseUrl : base.apiBaseUrl, 300).replace(/\/+$/, '');
   const model = sanitizeRefText(src.model !== undefined ? src.model : (base.model || 'gpt-image-1'), 120) || 'gpt-image-1';
   const comfyuiBaseUrl = sanitizeRefText(
@@ -928,7 +928,7 @@ export function buildOutfitExtractionPrompt({
  * 构建用于注入主模型上下文的本地画图参考图提示块。
  * 无命中时返回空字符串，零额外 Token 开销。
  */
-export function buildRefImagePromptHint(matchedItems, { provider = 'agy-native' } = {}) {
+export function buildRefImagePromptHint(matchedItems, { provider = DEFAULT_STUDIO_CONFIG.provider } = {}) {
   if (!Array.isArray(matchedItems) || matchedItems.length === 0) return '';
   const validItems = matchedItems.filter(Boolean);
   if (validItems.length === 0) return '';

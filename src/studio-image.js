@@ -1,16 +1,33 @@
 import { generateImageWithCodex } from './codex-imagegen.js';
 import { detectRefImageMime, generateImageViaComfyUi, generateImageViaOpenAiCompat } from './ref-image-lib.js';
+import { generateImageWithFlow } from './flow-imagegen.js';
 import { generateImageWithAgy } from './agy-imagegen.js';
 
-// Only this explicitly named route can forward references to a second service.
-// Share the existing 135 s deadline so the 150 s OneBot request can still send the result.
-export async function generateAgyFirst(input, agy = generateImageWithAgy, codex = generateImageWithCodex) {
+// Reserve the last 15 s of the 150 s OneBot request for sending the image.
+// All attempts in a single call share the same start time, including the Flow queue.
+const STUDIO_BUDGET_MS = 135_000;
+
+export async function generateFlowFirst(input, flow = generateImageWithFlow, agy = generateImageWithAgy, codex = generateImageWithCodex) {
   const start = Date.now();
   try {
-    return { ...await agy({ ...input, timeoutMs: 55_000 }), engineLabel: 'AGY CLI' };
+    const image = await flow({ ...input, timeoutMs: 120_000 });
+    return { ...image, elapsedMs: Date.now() - start, engineLabel: 'Google Flow' };
+  } catch (error) {
+    // A timeout or a missing download may still have created a Flow asset.
+    if (error.code !== 'flow_unavailable') throw error;
+    const image = await generateAgyFirst(input, agy, codex, start);
+    return { ...image, elapsedMs: Date.now() - start, engineLabel: image.engineLabel + '（Google Flow 不可用）' };
+  }
+}
+
+export async function generateAgyFirst(input, agy = generateImageWithAgy, codex = generateImageWithCodex, start = Date.now()) {
+  const timeoutMs = Math.min(55_000, STUDIO_BUDGET_MS - (Date.now() - start));
+  if (timeoutMs < 1000) throw new Error('生图总时限已到，未提交后续请求。');
+  try {
+    return { ...await agy({ ...input, timeoutMs }), engineLabel: 'AGY CLI' };
   } catch (error) {
     if (error.code !== 'agy_unavailable') throw error;
-    const remaining = 135_000 - (Date.now() - start);
+    const remaining = STUDIO_BUDGET_MS - (Date.now() - start);
     if (remaining < 1000) throw error;
     try {
       const image = await codex({ ...input, timeoutMs: remaining });
@@ -32,10 +49,12 @@ export async function generateStudioImage(config, { referenceImages = [], ...opt
   });
   const input = { ...options, referenceImages: references };
   switch (config?.provider) {
+    case 'flow':
+      return generateFlowFirst(input);
     case 'agy-cli':
       return generateAgyFirst(input);
     case 'codex':
-      return { ...await generateImageWithCodex({ ...input, timeoutMs: 135_000 }), engineLabel: 'Codex CLI' };
+      return { ...await generateImageWithCodex({ ...input, timeoutMs: STUDIO_BUDGET_MS }), engineLabel: 'Codex CLI' };
     case 'openai-compat':
       if (!config.apiBaseUrl || !config.apiKey) throw new Error('请先保存 OpenAI 兼容接口地址和密钥。');
       return { ...await generateImageViaOpenAiCompat({

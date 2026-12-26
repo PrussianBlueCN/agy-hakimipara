@@ -1,0 +1,18 @@
+[Unit]
+Description=Google Flow image bridge for Hakimipara
+Requires=hakimi-screen.service hakimi-flow.socket
+After=hakimi-screen.service hakimi-flow.socket network-online.target
+
+[Service]
+User=hakimiflow
+Group=hakimiflow
+Environment=DISPLAY=:87
+Environment=XAUTHORITY=/run/hakimi-screen/xauth
+Environment=XDG_RUNTIME_DIR=/run/hakimi-screen
+WorkingDirectory=/var/lib/hakimi-flow
+ExecStart=/usr/bin/node /opt/hakimi-flow/bridge.mjs
+UMask=0077
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillMode=mixed

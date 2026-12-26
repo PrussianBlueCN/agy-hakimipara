@@ -60,7 +60,7 @@ if (cfg.socialV2?.tools?.sendGeneratedImage !== false) {
 
   server.tool(
     'qq_codex_generate_image',
-    '按生图工作室当前配置生成或参考图片改图，并直接发送到当前会话。默认由 AGY CLI 生图，技术故障由宿主自动切换 Codex。参考图按标签自动附带。安全审核拦截时告知用户，不要重试、换工具或再次发图。',
+    '按生图工作室当前配置生成或参考图片改图，并直接发送到当前会话。默认使用 Google Flow（Nano Banana 2.1），技术故障时宿主按需依次尝试 AGY CLI 和 Codex。参考图按标签自动附带。安全审核拦截或结果不明时告知用户，不要重试、换工具或再次发图。',
     {
       key: z.string().describe('会话 key，格式 qq:group:群号、qq:private:QQ号 或 wechat:group:ID（原样透传唤醒消息里的会话 key）'),
       token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),

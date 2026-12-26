@@ -1,0 +1,13 @@
+<!doctype html><html lang="zh"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Flow 登录 · 专用远程桌面</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#152035;color:#edf4ff;font:16px system-ui;display:flex;flex-direction:column;height:100vh}header{padding:10px 20px;background:#23334e;display:flex;gap:25px}#screen{flex:1;min-height:0}#box{position:absolute;top:40%;left:50%;transform:translate(-50%,-50%);background:white;padding:28px;color:#1b2c44;border-radius:18px}input,button{padding:10px 14px;border:1px solid #b4c2d7;border-radius:7px;font:inherit}button{color:#fff;background:#2f58bf;cursor:pointer}small{color:#51617a}h2{margin-top:0}
+</style>
+<header>Flow 专用远程桌面 <span id="state">正在加载远程桌面组件…</span></header>
+<main id="screen"></main>
+<form id="box" hidden><h2>连接临时桌面</h2><p><small>输入本次桌面连接码。Google 密码请只在连接后的 Google 网页输入。</small></p>
+<input type="password" placeholder="8 位桌面连接码" autocomplete="off" maxlength="8" required><button>连接桌面</button></form>
+<!-- x11vnc uses Tight. Skip the optional WebCodecs probe on this viewer only. -->
+<script>delete window.VideoDecoder;</script>
+<script src="/desktop.js"></script></html>

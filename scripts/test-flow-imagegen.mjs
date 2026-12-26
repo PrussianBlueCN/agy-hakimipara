@@ -1,0 +1,166 @@
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import fs from 'node:fs/promises';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { generateFlowFirst, generateStudioImage } from '../src/studio-image.js';
+import { generateImageWithFlow } from '../src/flow-imagegen.js';
+
+import { image } from './flow-test-fixture.mjs';
+const png = Buffer.from(image, 'base64');
+const local = { skip: process.platform === 'win32' };
+
+async function bridge(t, respond) {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'flow-test-'));
+  const socketPath = path.join(tmp, 'mock.sock');
+  const outputDir = path.join(tmp, 'out');
+  const requests = [];
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    requests.push({ path: req.url, method: req.method, body: JSON.parse(Buffer.concat(chunks)) });
+    respond(res);
+  });
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    await fs.rm(tmp, { recursive: true, force: true });
+  });
+  server.listen(socketPath);
+  await once(server, 'listening');
+  return {
+    requests, outputDir,
+    generate: options => generateImageWithFlow({ prompt: '湖面上的船', outputDir, socketPath, ...options }),
+  };
+}
+
+test('Flow sends only the drawing fields and writes the returned single image privately', local, async t => {
+  const { generate, requests, outputDir } = await bridge(t, res => res.end(JSON.stringify({ ok: true, image })));
+  const ref = { buffer: png, label: '船', note: '红色', filePath: '/private', token: 'secret' };
+  const result = await generate({ shape: '16:9 landscape', referenceImages: [ref, ref, ref], token: 'secret' });
+  assert.deepEqual(requests, [{
+    path:'/image', method:'POST',
+    body: { prompt: '湖面上的船', aspect: '16:9', references: Array(3).fill({ data: image, label: '船', note: '红色' }) },
+  }]);
+  assert.equal(result.ok, true);
+  assert.equal(result.bytes, png.length);
+  assert.equal(path.dirname(result.outputPath), outputDir);
+  assert.equal(path.extname(result.outputPath), '.png');
+  assert.deepEqual(await fs.readFile(result.outputPath), png);
+  assert.equal((await fs.stat(result.outputPath)).mode & 0o777, 0o600);
+  await generate();
+  assert.deepEqual(requests[1].body.references, []);
+  assert.equal(requests[1].body.aspect, '1:1');
+});
+
+test('Flow permits fallback only for requests known not to be submitted', local, async t => {
+  const { generate, requests, outputDir } = await bridge(t, res => {
+    res.writeHead(503);
+    res.end(JSON.stringify({ ok: false, code: 'flow_unavailable' }));
+  });
+  const down = { code: 'flow_unavailable' };
+  await assert.rejects(generate({ socketPath: path.join(outputDir, 'missing.sock') }), down);
+  await assert.rejects(generate({ transparent: true }), down);
+  await assert.rejects(generate({ timeoutMs: 0 }), down);
+  await assert.rejects(generate({ referenceImages: [png,png,png,png] }), /3 张/);
+  await assert.rejects(generate({ referenceImages: [Buffer.from('bad')] }), /参考图无效/);
+  await assert.rejects(generate({ referenceImages: [Buffer.concat([png, Buffer.alloc(10 * 1024 * 1024)])] }), /10 MiB/);
+  assert.equal(requests.length, 0);
+  await assert.rejects(generate(), down);
+  assert.equal(requests.length, 1);
+});
+
+test('Flow refusals and ambiguous responses never retry, leak raw errors or trust returned paths', local, async t => {
+  let response;
+  const { generate, requests, outputDir } = await bridge(t, res => res.end(JSON.stringify(response)));
+  const cases = ['moderation_blocked', 'generation_refused', 'account_flagged', 'outcome_unknown'];
+  for (const code of cases) {
+    response = { ok: false, code, message: 'private prompt' };
+    await assert.rejects(generate(), err => err.code === code && !err.retryable && !err.message.includes('private'));
+  }
+  for (const bad of [image + '!!!!', png.subarray(0, 24).toString('base64'), '/tmp/photo.jpg', 'http://127.0.0.1']) {
+    response = { ok: true, image: bad };
+    await assert.rejects(generate(), { code: 'outcome_unknown' });
+  }
+  assert.equal(requests.length, 8);
+  await assert.rejects(fs.stat(outputDir), { code: 'ENOENT' });
+});
+
+test('Flow rejects malformed, oversized, interrupted and timed-out responses without resubmission', local, async t => {
+  const actions = [
+    res => { res.writeHead(429); res.end('rate limit'); },
+    res => { res.writeHead(200, { 'Content-Length': 40 * 1024 * 1024 }); res.flushHeaders(); },
+    res => res.destroy(),
+    res => { res.writeHead(200); res.write('{'); },
+  ];
+  const { generate, requests } = await bridge(t, res => actions.shift()(res));
+  for (let i = 0; i < 4; i++) {
+    await assert.rejects(generate({ timeoutMs: 350 }), { code: 'outcome_unknown' });
+  }
+  assert.equal(requests.length, 4);
+});
+
+test('Studio flow provider uses Google Flow for image edits', local, async t => {
+  const { outputDir, requests } = await bridge(t, res => res.end(JSON.stringify({ ok: true, image })));
+  const result = await generateStudioImage({ provider: 'flow' }, {
+    outputDir, socketPath: path.join(path.dirname(outputDir), 'mock.sock'),
+    prompt: '红色纸船', referenceImages: [png], shape: '3:4 portrait',
+  });
+  assert.equal(result.engineLabel, 'Google Flow');
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].body.aspect, '3:4');
+  assert.equal(requests[0].body.references[0].data, image);
+});
+
+test('Only pre-submit Flow failures can switch engines; the chain shares one deadline', async t => {
+  let clock = 0;
+  t.mock.method(Date, 'now', () => clock);
+  const input = { prompt: '纸船', referenceImages: [{ buffer: png }] };
+  const attempts = [];
+  const engine = (name, duration, code) => async options => {
+    assert.equal(options.referenceImages, input.referenceImages);
+    assert.equal(options.prompt, input.prompt);
+    attempts.push([name, options.timeoutMs]);
+    clock += duration;
+    if (code) throw Object.assign(new Error(code), { code });
+    return { ok: true, elapsedMs: duration };
+  };
+  const flowDown = engine('flow', 115_000, 'flow_unavailable');
+  const agyDown = engine('agy', 5000, 'agy_unavailable');
+  const codex = engine('codex', 3100);
+  const primary = await generateFlowFirst(input, engine('flow', 5100), agyDown, codex);
+  assert.deepEqual(attempts.splice(0), [['flow',120_000]]);
+  assert.equal(primary.engineLabel, 'Google Flow');
+  assert.equal(primary.elapsedMs, 5100);
+
+  const secondary = await generateFlowFirst(input, engine('flow', 50, 'flow_unavailable'), engine('agy', 4000), codex);
+  assert.deepEqual(attempts.splice(0), [['flow',120_000],['agy',55_000]]);
+  assert.match(secondary.engineLabel, /^AGY CLI/);
+  assert.equal(secondary.elapsedMs, 4050);
+
+  const last = await generateFlowFirst(input, flowDown, agyDown, codex);
+  assert.deepEqual(attempts.splice(0), [['flow',120_000],['agy',20_000],['codex',15_000]]);
+  assert.match(last.engineLabel, /^Codex CLI/);
+  assert.equal(last.elapsedMs, 123_100);
+
+  await assert.rejects(generateFlowFirst(input, flowDown, engine('agy', 19_950, 'agy_unavailable'), codex), { code: 'agy_unavailable' });
+  assert.deepEqual(attempts.splice(0), [['flow',120_000],['agy',20_000]]);
+});
+
+test('No other provider receives a blocked or possibly already submitted request', async () => {
+  const attempts = [];
+  const reject = (name, code) => async () => {
+    attempts.push(name);
+    throw Object.assign(new Error(code), { code });
+  };
+  const fallback = reject('codex', 'unexpected');
+  for (const code of ['moderation_blocked', 'generation_refused', 'account_flagged', 'outcome_unknown', 'flow_save_failed', 'ETIMEDOUT']) {
+    await assert.rejects(generateFlowFirst({}, reject('flow', code), reject('agy', 'agy_unavailable'), fallback), { code });
+    assert.deepEqual(attempts.splice(0), ['flow']);
+  }
+  await assert.rejects(generateFlowFirst({}, reject('flow', 'flow_unavailable'), reject('agy', 'moderation_blocked'), fallback),
+    { code: 'moderation_blocked' });
+  assert.deepEqual(attempts, ['flow', 'agy']);
+});

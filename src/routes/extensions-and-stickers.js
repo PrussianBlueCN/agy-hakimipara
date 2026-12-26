@@ -1520,7 +1520,7 @@ export function createExtensionsAndStickersRoutes(ctx) {
             });
           }
         } catch (err) {
-          const block = err?.code === 'moderation_blocked' ? { code: err.code, retryable: false } : {};
+          const block = err?.code === 'moderation_blocked' || err?.retryable === false ? { code: err.code, retryable: false } : {};
           sendJson({ ok: false, ...block, error: err?.message ?? String(err) }, 400, { safeError: true });
         } finally {
           studioBusy = false;

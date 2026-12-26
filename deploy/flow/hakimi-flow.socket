@@ -1,0 +1,13 @@
+[Unit]
+Description=Private Hakimipara image bridge socket
+
+[Socket]
+ListenStream=/run/hakimi-flow/bridge.sock
+SocketUser=hakimiflow
+SocketGroup=hakimipara
+SocketMode=0660
+DirectoryMode=0755
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

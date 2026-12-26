@@ -256,8 +256,13 @@ test('Phase 1.2 & 1.3: Wake prompt auto-pins ⭐本人 reference image (or built
 
     const defaultPrompt = scheduler.buildWakePromptV2('private:10001', 'private');
     assert.match(defaultPrompt, /qq_codex_generate_image/);
-    assert.match(defaultPrompt, /审核拦截/);
+    assert.match(defaultPrompt, /Google Flow.*Nano Banana 2\.1.*AGY CLI.*Codex/);
+    assert.match(defaultPrompt, /审核拦截或结果不明/);
     assert.match(defaultPrompt, /默认猫猫本人主设/);
+    refImageStore.updateStudioConfig({ provider: 'agy-cli' });
+    const agyPrompt = scheduler.buildWakePromptV2('private:10001', 'private');
+    assert.match(agyPrompt, /qq_codex_generate_image/);
+    assert.doesNotMatch(agyPrompt, /Google Flow/);
     refImageStore.updateStudioConfig({ provider: 'agy-native' });
     const fallbackPrompt = scheduler.buildWakePromptV2('private:10001', 'private');
     assert.match(fallbackPrompt, /默认猫猫本人主设/);

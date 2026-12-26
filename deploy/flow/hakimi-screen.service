@@ -1,0 +1,17 @@
+[Unit]
+Description=Private virtual display for Hakimi Flow
+After=network.target
+
+[Service]
+User=hakimiflow
+Group=hakimiflow
+Environment=DISPLAY=:87
+RuntimeDirectory=hakimi-screen
+RuntimeDirectoryMode=0700
+ExecStart=/opt/hakimi-flow/screen.sh
+Restart=on-failure
+RestartSec=4
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

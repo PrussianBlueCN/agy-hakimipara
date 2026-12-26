@@ -6858,8 +6858,7 @@ test('ref-image-lib & routes: 本地画图参考图库上传校验、标签自�
   ]);
   try {
     const store = createRefImageStore({ rootDir: tmpRoot });
-    // 默认使用 AGY CLI，技术故障时由 Codex 兜底
-    assert.equal(store.getStudioConfig().provider, 'agy-cli');
+    assert.equal(store.getStudioConfig().provider, 'flow');
 
     // 1. 非法魔数应被拒绝
     assert.throws(
@@ -6916,6 +6915,7 @@ test('ref-image-lib & routes: 本地画图参考图库上传校验、标签自�
     assert.equal(buildRefImagePromptHint([]), '');
     const hintText = buildRefImagePromptHint([hits1[0]]);
     assert.match(hintText, /AGY 生图工作室·本地参考图/);
+    assert.match(hintText, /qq_codex_generate_image/);
     assert.match(hintText, /\[人物\] 蓝毛猫娘设定/);
     assert.match(hintText, /保持冰蓝色双马尾与红围巾/);
 
@@ -7629,8 +7629,7 @@ test('phase-1 agy-image-studio: 四分类参考库、主角自设图省Token门�
   ]);
   try {
     const store = createRefImageStore({ rootDir: tmpRoot });
-    // 默认使用 AGY CLI，技术故障时由 Codex 兜底
-    assert.equal(store.getStudioConfig().provider, 'agy-cli');
+    assert.equal(store.getStudioConfig().provider, 'flow');
 
     // 1. 四分类参考图与主角自设图互斥切换/清空
     const c1 = store.add({
@@ -8120,20 +8119,27 @@ test('per-group sessionWakeOverrides: 分群仅@唤醒持久化、全局配置�
   }
 });
 
-test('studio default provider agy-cli & live-watch decision box UI wiring', async () => {
+test('studio default provider flow & live-watch decision box UI wiring', async () => {
   const { DEFAULT_STUDIO_CONFIG, normalizeStudioConfig } = await import('../src/ref-image-lib.js');
-  assert.equal(DEFAULT_STUDIO_CONFIG.provider, 'agy-cli');
-  assert.equal(normalizeStudioConfig({}).provider, 'agy-cli');
+  assert.equal(DEFAULT_STUDIO_CONFIG.provider, 'flow');
+  assert.equal(normalizeStudioConfig({}).provider, 'flow');
+  for (const provider of ['flow', 'agy-cli', 'agy-native', 'codex', 'openai-compat', 'comfyui']) {
+    const saved = normalizeStudioConfig({ provider });
+    assert.equal(saved.provider, provider);
+    assert.equal(normalizeStudioConfig({ proactiveStrategy: 'off' }, saved).provider, provider);
+  }
   assert.equal(normalizeStudioConfig({ provider: 'unknown-x' }).provider, 'agy-native');
 
   const studioJs = fs.readFileSync(path.join(process.cwd(), 'public', 'views', 'studio-and-shared-ops.js'), 'utf8');
   assert.equal(/studioProvider['"`]\)\?\.value\s*\|\|\s*'codex'/.test(studioJs), false);
-  assert.ok(studioJs.includes("|| 'agy-cli'"));
+  assert.ok(studioJs.includes("const defaultStudioProvider = 'flow'"));
 
   const liveJs = fs.readFileSync(path.join(process.cwd(), 'public', 'views', 'live.js'), 'utf8');
   const consoleHtml = assembleConsoleTemplate(path.join(process.cwd(), 'public', 'console.html'));
   const componentsCss = fs.readFileSync(path.join(process.cwd(), 'public', 'styles', 'components.css'), 'utf8');
   assert.match(liveJs, /function extractLiveSpokenEntry\(/);
+  assert.match(consoleHtml, /<option value="flow" selected>Google Flow/);
+  assert.match(consoleHtml, /<option value="agy-cli">AGY CLI/);
   assert.match(liveJs, /function renderLiveDecisionBox\(/);
   assert.match(liveJs, /function translateLiveToolName\(/);
   assert.match(liveJs, /function formatLivePromptPreview\(/);
@@ -9650,8 +9656,8 @@ test('agy-image-studio local comfyui: 127.0.0.x 白名单校验、工作流占�
   }
 });
 
-test('agy-image-studio openai-compat models probe: 读取 /v1/models、生图模型置顶与保持默认 agy-cli', async () => {
-  assert.equal(DEFAULT_STUDIO_CONFIG.provider, 'agy-cli');
+test('agy-image-studio openai-compat models probe: 读取 /v1/models、生图模型置顶与保持默认 flow', async () => {
+  assert.equal(DEFAULT_STUDIO_CONFIG.provider, 'flow');
 
   let calledUrl = '';
   let authHdr = '';
