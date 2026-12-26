@@ -19,6 +19,20 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { CODE_ROOT, ensureRuntimeInitialized, resolveDataDir, resolveNodeRuntimeExecutable } from '../../src/runtime-paths.js';
 import { readConsoleHtmlCached } from '../../src/console-template-assembler.js';
+import {
+  clearSidecarGuardianStamp,
+  computeBridgeCodeFingerprint,
+  evaluateSidecarBootBridgeAction,
+  isCodeDirMutating,
+  isLiveSelfUpdateLock,
+  isVerifiedBridgeLockPid,
+  probeBridgeVersionInfo,
+  readLiveSidecarGuardian,
+  recycleRunningBridge,
+  writeSidecarGuardianStamp,
+} from '../../src/bridge-lifecycle.js';
+
+export { isLiveSelfUpdateLock };
 
 function readBridgePort() {
   try {
@@ -86,13 +100,13 @@ function readCookieValue(req, name) {
 /**
  * 校验 Host 头是否属于本机回环或 Antigravity 插件 Sidecar 网关域名，防 DNS Rebinding。
  */
-export function isAllowedSidecarHost(hostHeader, expectedPort = 0) {
+export function isAllowedSidecarHost(hostHeader, _expectedPort = 0) {
   const raw = String(hostHeader || '').trim().toLowerCase();
   if (!raw) return false;
-  if (/^agy-hakimipara--cat_studio(?:-\d+)?$/i.test(raw)) return true;
-  const portPart = expectedPort > 0 ? `:${Number(expectedPort)}` : '(?::\\d+)?';
-  const hostRe = new RegExp(`^(?:127\\.0\\.0\\.1|localhost|\\[::1\\])${portPart}$`, 'i');
-  return hostRe.test(raw);
+  if (/^(?:agy-hakimipara(?:(?:--|\.|_)cat_studio)?(?:-\d+)?|cat_studio(?:(?:--|\.)agy-hakimipara)?(?:-\d+)?)(?:\.(?:localhost|local|internal|sidecar|plugin))?(?::\d{1,5})?$/i.test(raw)) {
+    return true;
+  }
+  return /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i.test(raw);
 }
 
 /**
@@ -102,7 +116,7 @@ export function isAllowedSidecarOrigin(originHeader, sidecarPort = 0, bridgePort
   const raw = String(originHeader || '').trim();
   if (!raw) return true;
   if (raw === 'null') return false;
-  if (/^(?:plugin:\/\/agy-hakimipara(?:--|$|[/:])|vscode-webview:\/\/[a-z0-9._-]+$)/i.test(raw)) {
+  if (/^(?:(?:plugin|sidecar):\/\/agy-hakimipara(?:--|$|[/:])|vscode-webview:\/\/[a-z0-9._-]+$)/i.test(raw)) {
     return true;
   }
   try {
@@ -124,7 +138,7 @@ const BASE_SECURITY_HEADERS = Object.freeze({
   'x-content-type-options': 'nosniff',
   'referrer-policy': 'no-referrer',
   'cache-control': 'no-store',
-  'content-security-policy': "default-src 'self' data: blob:; img-src 'self' data: blob: https: http:; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'self' plugin: vscode-webview: file: http://127.0.0.1:* http://localhost:*;",
+  'content-security-policy': "default-src 'self' data: blob:; img-src 'self' data: blob: https: http:; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'self' plugin: sidecar: vscode-webview: file: http://127.0.0.1:* http://localhost:*;",
 });
 
 /**
@@ -154,6 +168,8 @@ export function createSidecarRequestHandler({
 
     // 1. Host 头校验（防 DNS Rebinding）
     if (!isAllowedSidecarHost(req.headers.host, sidecarPort)) {
+      const safeHost = String(req.headers.host || '').replace(/[\r\n\0]+/g, ' ').slice(0, 120);
+      console.warn(`[cat_studio] 拒绝未授权 Host 头: ${safeHost || '(空)'}`);
       res.writeHead(403, { 'content-type': 'application/json; charset=utf-8', ...BASE_SECURITY_HEADERS });
       res.end(JSON.stringify({ ok: false, error: 'Host 头不被允许：拒绝非本机回环访问' }));
       return;
@@ -161,27 +177,39 @@ export function createSidecarRequestHandler({
 
     // 2. Origin 白名单校验（禁止任意外站 CORS 反射与 Private Network Access）
     const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    const isWallpaperWebSiteReq = (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS')
+      && /^\/api\/ui-prefs\/wallpaper\/web-site\/[0-9a-f]{48}(?:\/|$)/i.test(pathname);
     const currentBridgePort = Number(readBridgePortFn()) || 3120;
-    if (reqOrigin && !isAllowedSidecarOrigin(reqOrigin, sidecarPort, currentBridgePort)) {
+    if (reqOrigin && !isAllowedSidecarOrigin(reqOrigin, sidecarPort, currentBridgePort) && !(isWallpaperWebSiteReq && reqOrigin === 'null')) {
       res.writeHead(403, { 'content-type': 'application/json; charset=utf-8', ...BASE_SECURITY_HEADERS });
       res.end(JSON.stringify({ ok: false, error: 'Origin 不在 Sidecar 允许白名单内' }));
       return;
     }
 
     const trustedCorsHeaders = {};
-    if (reqOrigin) {
+    if (reqOrigin && !(isWallpaperWebSiteReq && reqOrigin === 'null')) {
       trustedCorsHeaders['access-control-allow-origin'] = reqOrigin;
       trustedCorsHeaders.vary = 'Origin';
     }
 
     if (req.method === 'OPTIONS') {
+      if (isWallpaperWebSiteReq) {
+        res.writeHead(204, {
+          'access-control-allow-origin': '*',
+          'access-control-allow-methods': 'GET, HEAD, OPTIONS',
+          'access-control-allow-headers': 'Range, Content-Type',
+          'x-content-type-options': 'nosniff',
+        });
+        res.end();
+        return;
+      }
       const optHeaders = {
         ...BASE_SECURITY_HEADERS,
         ...trustedCorsHeaders,
         'access-control-allow-methods': 'GET, HEAD, POST, PUT, DELETE, OPTIONS',
         'access-control-allow-headers': 'Content-Type, X-Sidecar-Token, X-Console-Token, Cache-Control',
       };
-      if (reqOrigin && /^(?:plugin:\/\/|vscode-webview:\/\/)/i.test(reqOrigin)) {
+      if (reqOrigin && /^(?:plugin:\/\/|sidecar:\/\/|vscode-webview:\/\/)/i.test(reqOrigin)) {
         optHeaders['access-control-allow-private-network'] = 'true';
       }
       res.writeHead(204, optHeaders);
@@ -298,9 +326,9 @@ export function createSidecarRequestHandler({
       return;
     }
 
-    // 4. 所有业务接口（含 GET 与 POST）一律强制校验强密钥
+    // 4. 所有业务接口（含 GET 与 POST）一律强制校验强密钥（Web 壁纸能力隔离静态路径由上游 192-bit 能力令牌校验）
     const isPublicAvatarImg = req.method === 'GET' && pathname === '/api/memory-v2/avatar' && urlObj.searchParams.get('format') !== 'json';
-    if (!isPublicAvatarImg) {
+    if (!isPublicAvatarImg && !isWallpaperWebSiteReq) {
       const authPass = safeTokenEq(effectiveSidecarToken, providedSidecarTok)
         || (consoleToken && safeTokenEq(consoleToken, providedConsoleTok));
       if (!authPass) {
@@ -315,7 +343,7 @@ export function createSidecarRequestHandler({
     fwdHeaders.host = `127.0.0.1:${bridgePort}`;
     delete fwdHeaders.origin;
     delete fwdHeaders.cookie;
-    if (consoleToken) fwdHeaders['x-console-token'] = consoleToken;
+    if (consoleToken && !isWallpaperWebSiteReq) fwdHeaders['x-console-token'] = consoleToken;
 
     const upReq = http.request(
       {
@@ -329,9 +357,17 @@ export function createSidecarRequestHandler({
       (upRes) => {
         const outHeaders = { ...upRes.headers };
         delete outHeaders['x-frame-options'];
-        delete outHeaders['access-control-allow-origin'];
-        delete outHeaders['access-control-allow-private-network'];
-        Object.assign(outHeaders, BASE_SECURITY_HEADERS, trustedCorsHeaders);
+        if (isWallpaperWebSiteReq) {
+          outHeaders['x-content-type-options'] = outHeaders['x-content-type-options'] || 'nosniff';
+          outHeaders['referrer-policy'] = outHeaders['referrer-policy'] || 'no-referrer';
+          if (!outHeaders['access-control-allow-origin'] && trustedCorsHeaders['access-control-allow-origin']) {
+            Object.assign(outHeaders, trustedCorsHeaders);
+          }
+        } else {
+          delete outHeaders['access-control-allow-origin'];
+          delete outHeaders['access-control-allow-private-network'];
+          Object.assign(outHeaders, BASE_SECURITY_HEADERS, trustedCorsHeaders);
+        }
         res.writeHead(upRes.statusCode || 200, outHeaders);
         upRes.pipe(res);
         res.on('close', () => {
@@ -371,21 +407,119 @@ function startImmortalSidecarProxy(sidecarPort, sidecarToken) {
   let managedChild = null;
   let shuttingDown = false;
   let bootPromise = null;
+  let initialBootPending = true;
+  let lastSpawnedFingerprint = '';
+  let fastRespawnTimer = null;
   const effectiveToken = String(sidecarToken || '').trim() || crypto.randomBytes(24).toString('hex');
 
-  const ensureBackendAlive = async () => {
+  const stampGuardianIfOwner = () => {
+    const stDir = path.join(resolveDataDir(), 'state');
+    const cur = readLiveSidecarGuardian(stDir);
+    if (!cur.alive || cur.pid === process.pid || (Number(process.ppid) > 1 && cur.ppid === Number(process.ppid))) {
+      writeSidecarGuardianStamp(stDir, {
+        pid: process.pid,
+        ppid: process.ppid,
+        codeRoot: CODE_ROOT,
+        sidecarPort,
+      });
+    }
+  };
+  stampGuardianIfOwner();
+
+  const ensureBackendAlive = async ({ checkDrift = false } = {}) => {
     const port = readBridgePort();
-    if (await isTcpPortOpen(port)) return port;
     if (shuttingDown) return port;
+    const portOpenNow = await isTcpPortOpen(port);
+    if (portOpenNow && !initialBootPending && !checkDrift) return port;
     if (bootPromise) return bootPromise;
+    // 新开窗口或已退出的桥接也不能在更新写入或依赖安装期间重启。
+    if (isCodeDirMutating(CODE_ROOT)) return port;
 
     bootPromise = (async () => {
       try {
+        const curDir = resolveDataDir();
+        const stDir = path.join(curDir, 'state');
+        const diskFp = computeBridgeCodeFingerprint(CODE_ROOT);
+        const tok = readConsoleToken();
+        if (await isTcpPortOpen(port)) {
+          if (initialBootPending) {
+            const verInfo = await probeBridgeVersionInfo({ port, consoleToken: tok, timeoutMs: 1400 });
+            if (isCodeDirMutating(CODE_ROOT)) return port;
+            initialBootPending = false;
+            if (!verInfo || verInfo.ok !== true) {
+              const lockCheck = isVerifiedBridgeLockPid(curDir);
+              if (!lockCheck.verified && verInfo?.status !== 401 && verInfo?.status !== 403) {
+                return port;
+              }
+              writeSidecarGuardianStamp(stDir, { pid: process.pid, ppid: process.ppid, codeRoot: CODE_ROOT, sidecarPort });
+              await recycleRunningBridge({
+                port,
+                dataDir: curDir,
+                consoleToken: tok,
+                isPortOpenFn: isTcpPortOpen,
+                log: (m) => console.log(`[cat_studio] ${m}`),
+              });
+            } else {
+              let decision = evaluateSidecarBootBridgeAction({
+                diskCodeFingerprint: diskFp,
+                bridgeVersionInfo: verInfo,
+                sidecarPid: process.pid,
+                sidecarParentPid: process.ppid,
+              });
+              if (decision.action === 'keep' && decision.reason === 'peer_window_sidecar_alive') {
+                await new Promise((r) => setTimeout(r, 250));
+                decision = evaluateSidecarBootBridgeAction({
+                  diskCodeFingerprint: diskFp,
+                  bridgeVersionInfo: verInfo,
+                  sidecarPid: process.pid,
+                  sidecarParentPid: process.ppid,
+                });
+              }
+              if (decision.action === 'wait_restarting') {
+                for (let i = 0; i < 18; i += 1) {
+                  await new Promise((r) => setTimeout(r, 140));
+                  if (!(await isTcpPortOpen(port))) break;
+                }
+              } else if (decision.action === 'recycle') {
+                if (isCodeDirMutating(CODE_ROOT)) {
+                  initialBootPending = true;
+                  return port;
+                }
+                console.log(`[cat_studio] 检测到插件重载或旧桥接残留 (${decision.reason})，正在平滑重启 bridge.js…`);
+                writeSidecarGuardianStamp(stDir, { pid: process.pid, ppid: process.ppid, codeRoot: CODE_ROOT, sidecarPort });
+                await recycleRunningBridge({
+                  port,
+                  dataDir: curDir,
+                  consoleToken: tok,
+                  isPortOpenFn: isTcpPortOpen,
+                  log: (m) => console.log(`[cat_studio] ${m}`),
+                });
+              }
+            }
+          } else if (checkDrift) {
+            const installingDeps = fs.existsSync(path.join(CODE_ROOT, '.npm-install.lock'));
+            const selfUpdating = isLiveSelfUpdateLock(CODE_ROOT);
+            if (!installingDeps && !selfUpdating && managedChild && managedChild.exitCode === null && lastSpawnedFingerprint && diskFp && diskFp !== lastSpawnedFingerprint) {
+              console.log('[cat_studio] 检测到磁盘桥接代码指纹更新，正在热重启托管 bridge.js…');
+              await recycleRunningBridge({
+                port,
+                dataDir: curDir,
+                consoleToken: tok,
+                isPortOpenFn: isTcpPortOpen,
+                log: (m) => console.log(`[cat_studio] ${m}`),
+              });
+            }
+          }
+          if (await isTcpPortOpen(port)) return port;
+        }
+
+        if (shuttingDown || isCodeDirMutating(CODE_ROOT)) return port;
+        initialBootPending = false;
         if (!managedChild || managedChild.exitCode !== null) {
-          const curDir = resolveDataDir();
+          writeSidecarGuardianStamp(stDir, { pid: process.pid, ppid: process.ppid, codeRoot: CODE_ROOT, sidecarPort });
           const bridgeScript = path.join(CODE_ROOT, 'src', 'bridge.js');
           const nodeRuntime = resolveNodeRuntimeExecutable();
-          managedChild = spawn(nodeRuntime.command, [bridgeScript], {
+          const child = spawn(nodeRuntime.command, [bridgeScript], {
             cwd: curDir,
             env: {
               ...process.env,
@@ -393,12 +527,24 @@ function startImmortalSidecarProxy(sidecarPort, sidecarToken) {
               QQ_CAT_DATA_DIR: curDir,
               QQ_CAT_SIDECAR_MODE: '1',
               QQ_CAT_SIDECAR_TOKEN: effectiveToken,
+              QQ_CAT_OWNER_KIND: 'sidecar',
+              QQ_CAT_OWNER_PID: String(process.pid),
+              QQ_CAT_OWNER_PPID: String(process.ppid || 0),
             },
             stdio: ['ignore', 'inherit', 'inherit'],
             windowsHide: true,
           });
-          managedChild.on('exit', () => {
-            managedChild = null;
+          managedChild = child;
+          lastSpawnedFingerprint = diskFp;
+          child.on('exit', () => {
+            if (managedChild === child) managedChild = null;
+            if (!shuttingDown && !fastRespawnTimer) {
+              fastRespawnTimer = setTimeout(() => {
+                fastRespawnTimer = null;
+                if (!shuttingDown) void ensureBackendAlive();
+              }, 320);
+              fastRespawnTimer.unref?.();
+            }
           });
         }
         for (let i = 0; i < 30; i += 1) {
@@ -439,7 +585,10 @@ function startImmortalSidecarProxy(sidecarPort, sidecarToken) {
       cleanup();
       return;
     }
-    void ensureBackendAlive();
+    if (managedChild && managedChild.exitCode === null) {
+      stampGuardianIfOwner();
+    }
+    void ensureBackendAlive({ checkDrift: true });
   }, 5000);
   watchdog.unref?.();
 
@@ -449,7 +598,7 @@ function startImmortalSidecarProxy(sidecarPort, sidecarToken) {
     codeRoot: CODE_ROOT,
     readBridgePortFn: readBridgePort,
     readConsoleTokenFn: readConsoleToken,
-    ensureBackendAliveFn: ensureBackendAlive,
+    ensureBackendAliveFn: () => ensureBackendAlive(),
   });
 
   const proxyServer = http.createServer(requestHandler);
@@ -461,6 +610,11 @@ function startImmortalSidecarProxy(sidecarPort, sidecarToken) {
     if (shuttingDown) return;
     shuttingDown = true;
     clearInterval(watchdog);
+    if (fastRespawnTimer) {
+      clearTimeout(fastRespawnTimer);
+      fastRespawnTimer = null;
+    }
+    clearSidecarGuardianStamp(path.join(resolveDataDir(), 'state'), process.pid);
     if (managedChild && managedChild.exitCode === null) {
       try { managedChild.kill('SIGTERM'); } catch {}
     }
@@ -474,7 +628,17 @@ function startImmortalSidecarProxy(sidecarPort, sidecarToken) {
   // 宿主存活已由上方 5 秒轮询的 isParentDead() 守护，切勿监听 process.stdin 的 end/close，否则会导致 Sidecar 秒退。
 }
 
-const isMainEntry = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+const isMainEntry = (() => {
+  if (!process.argv[1]) return false;
+  const selfPath = path.resolve(fileURLToPath(import.meta.url));
+  const entryPath = path.resolve(process.argv[1]);
+  if (entryPath === selfPath) return true;
+  try {
+    return fs.realpathSync(entryPath) === fs.realpathSync(selfPath);
+  } catch {
+    return false;
+  }
+})();
 if (isMainEntry) {
   ensureRuntimeInitialized(resolveDataDir());
 

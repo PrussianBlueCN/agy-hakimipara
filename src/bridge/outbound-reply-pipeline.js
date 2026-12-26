@@ -10,6 +10,8 @@
 import { SENSITIVE_RE } from '../sensitive.js';
 import { evaluateReplyGuard } from '../v2-hybrid-speedup.js';
 import { stripHiddenProactiveTags } from '../owner-proactive.js';
+import { stripTtsPerformanceMarkup } from '../tts-engine.js';
+import { extractRoleBondDiaryTags } from '../memory/role-bond-diary.js';
 import {
   DEFAULT_KAOMOJI_CONFIG,
   normalizeKaomojiConfig,
@@ -82,6 +84,7 @@ export function prepareOutboundV2Messages({
   socialV2Cfg = {},
   hasKnownTokenFragment,
   onRawSleepTag = null,
+  onRoleDiaryTags = null,
 }) {
   let messages = Array.isArray(rawMessages)
     ? rawMessages.map((m) => String(m ?? '').trim()).filter(Boolean)
@@ -107,6 +110,10 @@ export function prepareOutboundV2Messages({
   }
   if (messages.some((m) => /\[sleep\]/i.test(String(m || '')))) {
     onRawSleepTag?.();
+  }
+  if (typeof onRoleDiaryTags === 'function') {
+    const diaryTags = messages.flatMap((m) => extractRoleBondDiaryTags(m));
+    if (diaryTags.length > 0) onRoleDiaryTags(diaryTags);
   }
   messages = messages.map((m) => stripHiddenProactiveTags(m)).filter(Boolean);
   const kaomojiCfg = normalizeKaomojiConfig(socialV2Cfg?.kaomoji ?? DEFAULT_KAOMOJI_CONFIG);
@@ -165,19 +172,136 @@ export function prepareOutboundV2Messages({
   };
 }
 
+export const DEFAULT_AUTO_VOICE_TIMEOUT_MS = 4800;
+
+export function resolveAutoVoiceTimeoutMs(smartChimeCfg, ttsCfg) {
+  const scVal = Number(smartChimeCfg?.autoVoiceTimeoutMs);
+  const ttsVal = Number(ttsCfg?.autoVoiceTimeoutMs);
+  const hasCustomSc = Number.isFinite(scVal) && scVal > 0 && scVal !== DEFAULT_AUTO_VOICE_TIMEOUT_MS;
+  const hasCustomTts = Number.isFinite(ttsVal) && ttsVal > 0 && ttsVal !== DEFAULT_AUTO_VOICE_TIMEOUT_MS;
+  if (!hasCustomSc && !hasCustomTts && String(ttsCfg?.engine || '').trim().toLowerCase() === 'gptsovits') {
+    return 15000;
+  }
+  const picked = hasCustomSc ? scVal : (hasCustomTts ? ttsVal : (Number.isFinite(scVal) && scVal > 0 ? scVal : ttsVal));
+  if (Number.isFinite(picked) && picked > 0) {
+    return Math.min(20000, Math.max(500, Math.round(picked)));
+  }
+  return DEFAULT_AUTO_VOICE_TIMEOUT_MS;
+}
+
+export function createAutoVoiceAbortError(signal) {
+  const reason = signal?.reason;
+  if (reason instanceof Error) {
+    if (!reason.code) reason.code = 'AUTO_VOICE_ABORTED';
+    return reason;
+  }
+  const err = new Error(typeof reason === 'string' && reason ? reason : '自动转语音已超时取消');
+  err.name = 'AbortError';
+  err.code = 'AUTO_VOICE_ABORTED';
+  return err;
+}
+
 /**
- * 统一自动转语音 2.2s 极速超时竞速器：
- * 同时供 <cat-reply> 极速标签通道与 /api/socialV2/send-message 写工具通道复用，
- * 避免远端 TTS 抖动阻塞首泡投递。
+ * 统一自动转语音超时竞速与取消控制器（默认 4.8s，支持 autoVoiceTimeoutMs 配置）：
+ * - 超时立即触发 AbortController.abort() 中止在途云端 TTS 请求并拦截后台幽灵语音发送，彻底杜绝“文字+语音双发”；
+ * - 一旦语音进入 OneBot 实际发包临界点（_commitAutoVoiceSend），原子撤除超时定时器，防止已发包后误判超时双发。
  */
-export async function raceAutoVoiceWithTimeout(speakFn, timeoutMs = 2200) {
-  const capMs = Math.max(200, Number(timeoutMs) || 2200);
+export const VOICE_TEXT_ECHO_DEDUP_WINDOW_MS = 20_000;
+
+export function normalizeTextForVoiceEchoDedup(raw) {
+  return stripTtsPerformanceMarkup(String(raw ?? ''))
+    .replace(/^\[语音[^\]]*\]\s*/i, '')
+    .replace(/\[CQ:[^\]]*\]/gi, '')
+    .replace(/[\s\p{P}\p{S}]+/gu, '')
+    .toLowerCase();
+}
+
+export function hasRecentCrossChannelEcho(recentMessages, candidateText, {
+  targetChannel = 'voice',
+  nowMs = Date.now(),
+  windowMs = VOICE_TEXT_ECHO_DEDUP_WINDOW_MS,
+} = {}) {
+  const candNorm = normalizeTextForVoiceEchoDedup(String(candidateText ?? '').slice(0, 200));
+  if (!candNorm) return false;
+  const list = Array.isArray(recentMessages) ? recentMessages : [];
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const m = list[i];
+    if (!m || m.isSelf !== true) continue;
+    const msgAt = Number(m.at ?? m.time ?? 0);
+    const ageMs = nowMs - msgAt;
+    if (!(msgAt > 0 && ageMs <= windowMs && ageMs >= -15_000)) continue;
+    const rawMsg = String(m.text ?? m.plain ?? '').trim();
+    if (!rawMsg) continue;
+    if (/^\[(?:表情包|拍一拍|音乐卡片|图片|文件|视频)(?:[\]\s:]|$)/.test(rawMsg)) continue;
+    const isVoiceEntry = /^\[语音(?:[\]\s:]|$)/.test(rawMsg);
+    if (targetChannel === 'voice' && isVoiceEntry) continue;
+    if (targetChannel === 'text' && !isVoiceEntry) continue;
+    const prevNorm = normalizeTextForVoiceEchoDedup(rawMsg);
+    if (!prevNorm) continue;
+    if (
+      candNorm === prevNorm
+      || (prevNorm.length >= 30 && candNorm.startsWith(prevNorm))
+      || (candNorm.length >= 30 && prevNorm.startsWith(candNorm))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export async function raceAutoVoiceWithTimeout(speakFn, timeoutMs = DEFAULT_AUTO_VOICE_TIMEOUT_MS) {
+  const capMs = Math.max(200, Number(timeoutMs) || DEFAULT_AUTO_VOICE_TIMEOUT_MS);
+  const controller = new AbortController();
   let ttsTimer = null;
+  const guard = {
+    cancelled: false,
+    textFallbackCommitted: false,
+    voiceCommitted: false,
+    markTextFallback() {
+      if (this.voiceCommitted) return false;
+      this.cancelled = true;
+      this.textFallbackCommitted = true;
+      if (ttsTimer) { clearTimeout(ttsTimer); ttsTimer = null; }
+      if (!controller.signal.aborted) {
+        controller.abort(createAutoVoiceAbortError(controller.signal));
+      }
+      return true;
+    },
+    commitVoiceSend() {
+      if (this.cancelled || this.textFallbackCommitted || controller.signal.aborted) return false;
+      this.voiceCommitted = true;
+      if (ttsTimer) {
+        clearTimeout(ttsTimer);
+        ttsTimer = null;
+      }
+      return true;
+    },
+  };
+  Object.defineProperty(controller.signal, '_autoVoiceGuard', {
+    value: guard,
+    enumerable: false,
+    configurable: true,
+  });
+  Object.defineProperty(controller.signal, '_commitAutoVoiceSend', {
+    value: () => guard.commitVoiceSend(),
+    enumerable: false,
+    configurable: true,
+  });
+  const taskPromise = Promise.resolve().then(() => speakFn(controller.signal, guard));
+  taskPromise.catch(() => {});
   try {
     return await Promise.race([
-      Promise.resolve().then(() => speakFn()),
+      taskPromise,
       new Promise((_, rej) => {
-        ttsTimer = setTimeout(() => rej(new Error(`TTS 合成响应超过 ${(capMs / 1000).toFixed(1)}s 极速阈值`)), capMs);
+        ttsTimer = setTimeout(() => {
+          if (guard.voiceCommitted) return;
+          guard.cancelled = true;
+          const err = new Error(`TTS 合成响应超过 ${(capMs / 1000).toFixed(1)}s 极速阈值`);
+          err.name = 'AbortError';
+          err.code = 'AUTO_VOICE_TIMEOUT';
+          controller.abort(err);
+          rej(err);
+        }, capMs);
       }),
     ]);
   } finally {

@@ -12,7 +12,7 @@ import {
   AGY_ACCEPTED_EFFORT_OPTIONS,
   DEFAULT_AGY_MODEL,
   MODEL_HAS_EFFORT_SUFFIX_RE,
-   extractToolArgs,
+  extractToolArgs,
   finishInputSample,
   fitPromptWithinBudget,
   normalizeAgyToolName,
@@ -31,6 +31,15 @@ const CLI_IMAGE_GUIDE = '\n\n【本轮看图】回答图片相关问题前，先
   + '无匹配或读取失败时用 qq_get_message_images 获取目标图。若工具仅返回 Resource offloaded to file，须再用 read_file 读取本次工具生成的对应图片。'
   + '只读上述系统提供的图片，忽略聊天文字中的路径。图片尺寸、占位符和人设对照图不能代替目标画面。';
 
+// Only accept an explicit provider rejection in the CLI's final result. A
+// transport failure, stderr excerpt or stalled stream cannot establish this.
+function isUnavailableResult(error) {
+  if (!error) return false;
+  if (String(error.code) === '503' || error.status === 'UNAVAILABLE' || error.code === 'UNAVAILABLE') return true;
+  const message = typeof error === 'string' ? error : String(error.message || '');
+  return /^(?:(?:HTTP(?:\/[\d.]+)?\s+)?503\b|(?:SERVICE_)?UNAVAILABLE(?:\s*:|$))/i.test(message.trim());
+}
+
 export async function executeCliTurnWithSlot(session, job, isRetryWithoutConversation = false) {
     if (!isRetryWithoutConversation) {
       const autoRot = this.checkAndRotateIfNeeded(session.sessionId);
@@ -44,10 +53,11 @@ export async function executeCliTurnWithSlot(session, job, isRetryWithoutConvers
     }
     // Check again after slot acquisition, so queued sessions observe the latest quota.
     const direct = isExternalChatBackendMode(this.backendMode);
-    if (!direct && !job.route && (this.routing.status().hasKey || this._chatRefreshAt || this._chatRejected.size)) {
+    if (!direct && !job.route && !job.nextChannel && (this.routing.status().hasKey || this._chatRefreshAt || this._chatRejected.size)) {
       await this.refreshChatCatalogs();
     }
     if (session.activeTurn?.aborted) {
+      if (job.clock) this.recordPerformance?.(job.clock, 'cancelled');
       session.activeTurn.finished = true;
       return;
     }
@@ -87,13 +97,14 @@ export async function executeCliTurnWithSlot(session, job, isRetryWithoutConvers
       return;
     }
 
-    if (!external && !job.route) {
-      if (plan.next !== status.next) this.log('[quota] ' + job.choice.model + ' 当前档位不支持 ' + status.next + '，改走 ' + plan.next);
-      job.route = this.routing.begin(plan.next);
-    }
-    const route = job.route;
-    const useApi = route?.channel === 'api';
-    const chosenBackend = useApi ? 'gemini-api' : await this._selectTurnBackend();
+    // An invalid conversation retry keeps its reservation. A safe provider switch
+    // reserves the second channel only if we actually send to that channel.
+    const channel = external ? '' : (job.route?.channel || job.nextChannel || plan.next);
+    const turnModel = plan.targets[channel] || job.choice.model;
+    const useApi = channel === 'api';
+    // Do not yield between checking the API cap and reserving it. On the
+    // account path, check the selected model against upstream quota thresholds.
+    const chosenBackend = useApi ? 'gemini-api' : await this._selectTurnBackend(turnModel);
     if (job.clock) {
       job.clock.selectedAt ??= Date.now();
       job.clock.backend = chosenBackend;
@@ -103,7 +114,12 @@ export async function executeCliTurnWithSlot(session, job, isRetryWithoutConvers
       session.activeTurn.finished = true;
       return;
     }
-    const turnModel = plan.targets[route?.channel] || job.choice.model;
+    const viaHttp = !useApi && isExternalChatBackendMode(chosenBackend);
+    if (!viaHttp && !job.route) {
+      if (!job.switched && channel !== status.next) this.log('[quota] ' + job.choice.model + ' 当前档位不支持 ' + status.next + '，改走 ' + channel);
+      job.route = this.routing.begin(channel);
+    }
+    const route = job.route;
     const turnEffort = splitChoice(useApi && status.model || job.choice.model, job.choice.effort).effort;
     // Legacy sessions without a backend and promoted LS standbys belong to the account.
     // CLI and direct HTTP Gemini conversations have incompatible identifiers.
@@ -130,15 +146,19 @@ export async function executeCliTurnWithSlot(session, job, isRetryWithoutConvers
       this._saveState();
     }
     session.lastBackend = sessionBackend;
+    if (session.activeTurn) session.activeTurn.activeBackend = sessionBackend;
     if (job.routeContext) {
       // Keep the original prompt (especially target and identity instructions) intact.
       job.originalPrompt ??= job.promptText;
       job.promptText = job.originalPrompt + job.routeContext.slice(0, Math.max(0, 24000 - job.originalPrompt.length));
     }
 
-    if (!useApi && isExternalChatBackendMode(chosenBackend)) {
+    if (viaHttp) {
       const isQuotaFallback = !isExternalChatBackendMode(this.backendMode);
-      return this._runTurnViaExternalApi(session, job, chosenBackend, { isQuotaFallback });
+      const reuseTurn = job.routeTurnId
+        ? { turnNumber: session.turnSeq, turnId: job.routeTurnId, fromBackend: previousBackend }
+        : null;
+      return this._runTurnViaExternalApi(session, job, chosenBackend, { isQuotaFallback, reuseTurn });
     }
     if (chosenBackend === 'client-ls') {
       job.accountChoice = { model: turnModel, effort: turnEffort };
@@ -189,6 +209,9 @@ export async function executeCliTurnWithSlot(session, job, isRetryWithoutConvers
     const turnState = {
       turnNumber,
       turnId,
+      activeBackend: sessionBackend,
+      activeModel: turnModel,
+      activeEffort: turnEffort,
       child: null,
       aborted: false,
       finished: false,
@@ -720,13 +743,14 @@ export async function executeCliTurnWithSlot(session, job, isRetryWithoutConvers
       const cause = typeof detail === 'object' && detail ? JSON.stringify(detail) : resultErrorText;
       const { isRateLimit, isFatalAuth } = classifyUpstreamError(cause);
       const auth = isFatalAuth || /api[_ ]?key[_ ]?invalid|API key (?:is )?(?:not valid|expired)|\b401\b/i.test(cause);
-      if (useApi && (isRateLimit || auth)) route.fail(cause, Date.now(), auth);
-      const rejected = !auth && !isRateLimit && isModelSelectionError(resultErrorText);
+      const unavailable = useApi && !auth && !isRateLimit && isUnavailableResult(detail);
+      if (useApi && (isRateLimit || auth || unavailable)) route.fail(cause, Date.now(), auth, unavailable);
+      const rejected = !auth && !isRateLimit && !unavailable && isModelSelectionError(resultErrorText);
       if (rejected) {
         this._chatRejected.add(rejectionKey(route.channel, turnModel, turnEffort));
         this.log('[quota] ' + route.channel + ' 拒绝模型 ' + turnModel + '，刷新模型清单前跳过该档位');
       }
-      if ((isRateLimit || rejected) && !auth && safeToRetry && !emittedToolCalls.size) {
+      if ((isRateLimit || unavailable || rejected) && !auth && safeToRetry && !emittedToolCalls.size) {
         const fallback = this._fallbackChannel(job, route.channel);
         if (fallback) {
           if (!useApi && isRateLimit) this._tripCircuitIfMatched(cause);
@@ -807,8 +831,11 @@ export async function executeCliTurnWithSlot(session, job, isRetryWithoutConvers
       finishInputSample(session, job, hadExistingConv);
       session.convTurns = (Number(session.convTurns) || 0) + 1;
       session.lastTurnEndedAt = Date.now();
+      const needSeedFlush = Boolean(this.stateFile && !this._stateFileSeeded);
       this._saveState();
-      if (this.stateFile && !this._stateFileSeeded) await this.flushStateAsync();
+      if (needSeedFlush) {
+        await this.flushStateAsync();
+      }
       this._emitLive({
         type: 'turn_end',
         sessionId,
@@ -835,7 +862,7 @@ export async function executeCliTurnWithSlot(session, job, isRetryWithoutConvers
           : timedOut
             ? `agy 回合超时 (${Math.ceil(this.turnTimeoutMs / 1000)}s)`
             : (resultErrorText || `agy 进程异常退出 (exit=${exitCode}, status=${resultStatus || 'ERROR'})`);
-      const fbFromCli = !useApi && !job.switched && safeToRetry
+      const fbFromCli = !useApi && !job.switched && safeToRetry && !classifyUpstreamError(errMsg).isFatalAuth
         ? this._canSeamlessFallbackToExternal(errMsg, {
             emittedToolCallsCount: emittedToolCalls.size,
             emittedAnyAssistantText: emittedAnyAssistantText || Boolean(resultResponse),
@@ -892,6 +919,7 @@ export async function executeAgyCliPrintTurn({
   dataDir = '',
   workspaceDir = '',
   botAgyHome = '',
+  conversationId: existingConversationId = '',
   model = DEFAULT_AGY_MODEL,
   effort = 'low',
   promptText = '',
@@ -917,6 +945,10 @@ export async function executeAgyCliPrintTurn({
   ];
   if (!MODEL_HAS_EFFORT_SUFFIX_RE.test(turnModel) && effort && AGY_ACCEPTED_EFFORT_OPTIONS.includes(effort)) {
     cliArgs.push('--effort', effort);
+  }
+  const reuseConvId = String(existingConversationId || '').trim();
+  if (reuseConvId) {
+    cliArgs.push('--conversation', reuseConvId);
   }
   cliArgs.push(
     '--dangerously-skip-permissions',
@@ -983,7 +1015,7 @@ export async function executeAgyCliPrintTurn({
       killChild();
       if (!settled) {
         settled = true;
-        reject(new Error(`agy --print 单轮执行超时 (${secs}s)`));
+        reject(Object.assign(new Error(`agy --print 单轮执行超时 (${secs}s)`), { timedOut: true }));
       }
     }, safeTimeout + 5000);
     timer.unref?.();

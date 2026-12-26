@@ -1,6 +1,9 @@
 /**
  * 跨端共享记忆账本与通用标准桥接管理路由模块 (src/routes/shared-memory.js)
  */
+import { botConfigStore } from '../bot-credentials.js';
+import { settings, probe, botRates } from '../chat-bots.js';
+import { sharedMemoryItemForModel } from '../shared-memory.js';
 import crypto from 'node:crypto';
 import path from 'node:path';
 
@@ -9,6 +12,7 @@ import path from 'node:path';
  * @param {object} ctx
  */
 export function createSharedMemoryAndGenericRoutes(ctx) {
+  const botStore = botConfigStore(ctx);
   const {
     getCfg,
     ROOT,
@@ -29,21 +33,26 @@ export function createSharedMemoryAndGenericRoutes(ctx) {
     isOwnerPrivateSessionKey,
     verifyDesktopOwnerCall,
     getBoundBridgePort,
+    ownerContext = null,
     appendActivity,
     log,
   } = ctx;
 
   return async function handleSharedMemoryAndGenericRoutes(req, _res, url, { readBody, sendJson }) {
     const cfg = getCfg();
+    // 新客户端对 qzone 使用独立路径。旧 Bridge 对该路径返回 404，不能把未知分类当作全量。
+    const qzoneOnly = url.pathname.startsWith('/api/shared-memory/admin/qzone/')
+      || url.pathname.startsWith('/api/shared-memory/desktop/qzone/');
+    const memoryPath = qzoneOnly ? url.pathname.replace('/qzone/', '/') : url.pathname;
 
     if (url.pathname.startsWith('/api/shared-memory/admin/')) {
-      if (req.headers['x-agent-token'] || req.headers['x-agent-call'] !== undefined) {
+      if (req.headers['x-agent-token'] !== undefined || req.headers['x-agent-call'] !== undefined) {
         sendJson({ ok: false, error: '该共享记忆管理接口仅控制台管理员可用' }, 403);
         return true;
       }
-      if (req.method === 'GET' && url.pathname === '/api/shared-memory/admin/list') {
+      if (req.method === 'GET' && memoryPath === '/api/shared-memory/admin/list') {
         const visibility = String(url.searchParams.get('visibility') || 'all');
-        const category = String(url.searchParams.get('category') || 'all');
+        const category = qzoneOnly ? 'qzone' : String(url.searchParams.get('category') || 'all');
         const keyword = String(url.searchParams.get('keyword') || '');
         const limit = Number(url.searchParams.get('limit')) || 100;
         const resList = sharedMemory.query({ canReadOwner: true, visibility, category, keyword, limit });
@@ -63,13 +72,13 @@ export function createSharedMemoryAndGenericRoutes(ctx) {
         sendJson({ ok: true, config: nextSm });
         return true;
       }
-      if (req.method === 'POST' && url.pathname === '/api/shared-memory/admin/upsert') {
+      if (req.method === 'POST' && memoryPath === '/api/shared-memory/admin/upsert') {
         try {
           const body = await readBody();
           const r = sharedMemory.upsert({
             content: body?.content,
             visibility: body?.visibility || 'owner',
-            category: body?.category || 'note',
+            category: qzoneOnly ? 'qzone' : (body?.category || 'note'),
             source: body?.source || 'console',
             pinned: Boolean(body?.pinned),
             canWriteOwner: true,
@@ -97,11 +106,22 @@ export function createSharedMemoryAndGenericRoutes(ctx) {
         sendJson(r, r.ok ? 200 : 404, { safeError: true });
         return true;
       }
-      if (req.method === 'POST' && url.pathname === '/api/shared-memory/admin/clear') {
+      if (req.method === 'POST' && memoryPath === '/api/shared-memory/admin/clear') {
         const body = await readBody();
-        const vis = body?.visibility || 'all';
-        const cat = body?.category || 'all';
+        if (!body || (!Object.hasOwn(body, 'visibility') && !Object.hasOwn(body, 'category'))) {
+          sendJson({ ok: false, error: '请指定共享记忆清空范围' }, 400, { safeError: true });
+          return true;
+        }
+        const { visibility: vis = 'all', category: cat = 'all' } = body;
+        if (qzoneOnly && cat !== 'qzone') {
+          sendJson({ ok: false, error: '清空范围与空间见闻不符' }, 400, { safeError: true });
+          return true;
+        }
         const r = sharedMemory.clear({ visibility: vis, category: cat, canWriteOwner: true });
+        if (!r.ok) {
+          sendJson(r, 400, { safeError: true });
+          return true;
+        }
         log(`控制台：已清空跨端共享记忆 (visibility=${vis}, category=${cat}, 共 ${r.removedCount} 条)`);
         sendJson(r);
         return true;
@@ -112,7 +132,7 @@ export function createSharedMemoryAndGenericRoutes(ctx) {
 
     // 桌面客户端日常会话专属通道
     if (url.pathname.startsWith('/api/shared-memory/desktop/')) {
-      if (req.headers['x-agent-token']) {
+      if (req.headers['x-agent-token'] !== undefined) {
         sendJson({ ok: false, error: '未授权：普通会话令牌不可访问桌面共享记忆' }, 403);
         return true;
       }
@@ -122,28 +142,29 @@ export function createSharedMemoryAndGenericRoutes(ctx) {
           return true;
         }
       }
-      if (req.method === 'GET' && url.pathname === '/api/shared-memory/desktop/list') {
+      if (req.method === 'GET' && memoryPath === '/api/shared-memory/desktop/list') {
         const visibility = String(url.searchParams.get('visibility') || 'all');
-        const category = String(url.searchParams.get('category') || 'all');
+        const category = qzoneOnly ? 'qzone' : String(url.searchParams.get('category') || 'all');
         const keyword = String(url.searchParams.get('keyword') || '');
         const limit = Number(url.searchParams.get('limit')) || 50;
-        sendJson({ ok: true, ...sharedMemory.query({ canReadOwner: true, visibility, category, keyword, limit }) });
+        const result = sharedMemory.query({ canReadOwner: true, visibility, category, keyword, limit });
+        sendJson({ ok: true, ...result, items: result.items.map(sharedMemoryItemForModel) });
         return true;
       }
-      if (req.method === 'POST' && url.pathname === '/api/shared-memory/desktop/add') {
+      if (req.method === 'POST' && memoryPath === '/api/shared-memory/desktop/add') {
         try {
           const body = await readBody();
           const r = sharedMemory.upsert({
             content: body?.content,
             visibility: body?.visibility || 'owner',
-            category: body?.category || 'note',
+            category: qzoneOnly ? 'qzone' : (body?.category || 'note'),
             source: 'desktop',
             pinned: Boolean(body?.pinned),
             canWriteOwner: true,
           });
           log(`[shared-memory] 桌面客户端写入共享记忆 [${r.entry.visibility}]: ${r.entry.content.slice(0, 60)}`);
           appendActivity(`共享记忆 [桌面写入·${r.entry.visibility}]：${r.entry.content.slice(0, 50)}`);
-          sendJson(r);
+          sendJson({ ...r, entry: sharedMemoryItemForModel(r.entry) });
         } catch (err) {
           sendJson({ ok: false, error: err?.message ?? String(err) }, 400, { safeError: true });
         }
@@ -152,7 +173,7 @@ export function createSharedMemoryAndGenericRoutes(ctx) {
       if (req.method === 'POST' && url.pathname === '/api/shared-memory/desktop/delete') {
         const body = await readBody();
         const r = sharedMemory.removeById(body?.id, { canWriteOwner: true });
-        sendJson(r, r.ok ? 200 : 404, { safeError: true });
+        sendJson(r.ok ? { ...r, removed: sharedMemoryItemForModel(r.removed) } : r, r.ok ? 200 : 404, { safeError: true });
         return true;
       }
       sendJson({ ok: false, error: '未知的桌面共享记忆接口' }, 404);
@@ -195,16 +216,21 @@ export function createSharedMemoryAndGenericRoutes(ctx) {
           sendJson({ ok: false, error: '会话令牌无效或会话不在允许范围内' }, 403);
           return true;
         }
+        if (ownerContext?.isTargetKey?.(auth.cKey)) {
+          sendJson({ ok: true, isOwnerSession: auth.isOwner, items: [], total: 0, isolatedByProvider: true });
+          return true;
+        }
         const category = String(url.searchParams.get('category') || 'all');
         const keyword = String(url.searchParams.get('keyword') || '');
         const resList = sharedMemory.query({
           canReadOwner: auth.isOwner,
+          sessionKey: auth.cKey,
           visibility: auth.isOwner ? 'all' : 'public',
           category,
           keyword,
           limit: 30,
         });
-        sendJson({ ok: true, isOwnerSession: auth.isOwner, ...resList });
+        sendJson({ ok: true, isOwnerSession: auth.isOwner, ...resList, items: resList.items.map(sharedMemoryItemForModel) });
         return true;
       }
       if (req.method === 'POST' && url.pathname === '/api/socialV2/shared-memory-add') {
@@ -213,6 +239,14 @@ export function createSharedMemoryAndGenericRoutes(ctx) {
           const auth = verifySharedMemSession(body?.key);
           if (!auth) {
             sendJson({ ok: false, error: '会话令牌无效或会话不在允许范围内' }, 403);
+            return true;
+          }
+          if (ownerContext?.isTargetKey?.(auth.cKey)) {
+            sendJson({ ok: false, error: '当前主人私聊已启用 外部角色记忆，已禁用跨端共享记忆写入以避免双写' }, 403);
+            return true;
+          }
+          if (!auth.isOwner && body?.category === 'qzone') {
+            sendJson({ ok: false, error: '普通聊天会话不能写入空间见闻' }, 403);
             return true;
           }
           const r = sharedMemory.upsert({
@@ -225,7 +259,7 @@ export function createSharedMemoryAndGenericRoutes(ctx) {
           });
           log(`[shared-memory] 猫猫会话 (${auth.cKey}) 写入共享记忆 [${r.entry.visibility}]: ${r.entry.content.slice(0, 60)}`);
           appendActivity(`共享记忆 [${auth.cKey}·${r.entry.visibility}]：${r.entry.content.slice(0, 50)}`);
-          sendJson(r);
+          sendJson({ ...r, entry: sharedMemoryItemForModel(r.entry) });
         } catch (err) {
           sendJson({ ok: false, error: err?.message ?? String(err) }, 400, { safeError: true });
         }
@@ -238,6 +272,74 @@ export function createSharedMemoryAndGenericRoutes(ctx) {
       const boundBridgePort = typeof getBoundBridgePort === 'function' ? getBoundBridgePort() : 3120;
       if (req.headers['x-agent-token'] || req.headers['x-agent-call'] !== undefined) {
         sendJson({ ok: false, error: '该通用桥接管理接口仅控制台管理员可用' }, 403);
+        return true;
+      }
+      const sticker = url.pathname.match(/^\/api\/generic\/admin\/(discord|telegram)\/stickers$/);
+      if (sticker && req.method === 'POST') {
+        const body = await readBody({ maxBytes:1500000 });
+        try { sendJson({ok:true, items:await genericAdapter.bots.manageSticker(sticker[1],body)}); }
+        catch (e) { sendJson({ok:false,error:e.message},400); }
+        return true;
+      }
+      const avatar = url.pathname.match(/^\/api\/generic\/admin\/(discord|telegram)\/avatar\/(\d{1,20})$/);
+      if (avatar && req.method === 'GET') {
+        sendJson({ ok:true, image:await genericAdapter.bots.avatar(avatar[1], avatar[2]) });
+        return true;
+      }
+      const history = url.pathname.match(/^\/api\/generic\/admin\/(discord|telegram)\/history$/);
+      if (history && ['GET', 'POST'].includes(req.method)) {
+        const key = history[1];
+        const file = path.join(ROOT, 'state', key + '-bot.json');
+        const body = req.method === 'POST' ? await readBody() : null;
+        let config;
+        try { config = botStore.load(file, key); }
+        catch (e) { sendJson({ ok: false, error: e.message }, 400); return true; }
+        const rows = genericAdapter.bots.history(key);
+        if (body) {
+          const { scope, rate } = body;
+          if (!rows.some(r => scope === r.sessionKey || scope === r.sessionKey + '/' + r.user)) {
+            sendJson({ ok: false, error: '会话已失效，请刷新' }, 400);
+            return true;
+          }
+          if (rate === null) delete config.rates[scope];
+          else {
+            try { Object.assign(config.rates, botRates({ [scope]: rate })); }
+            catch { sendJson({ ok: false, error: '频率参数无效' }, 400); return true; }
+          }
+          try { botStore.save(file, config); }
+          catch (e) { sendJson({ ok: false, error: e.message }, 500); return true; }
+          genericAdapter.bots.setRates(key, config.rates);
+        }
+        sendJson({ ok: true, rows, rates: config.rates });
+        return true;
+      }
+      const botRoute = url.pathname.match(/^\/api\/generic\/admin\/(discord|telegram)(\/test)?$/);
+      if (botRoute && ['GET', 'POST'].includes(req.method)) {
+        const key = botRoute[1];
+        const file = path.join(ROOT, 'state', key + '-bot.json');
+        const body = req.method === 'POST' ? await readBody() : null;
+        let config;
+        try { config = botStore.load(file, key, { replaceToken: !botRoute[2] && Boolean(body?.clearToken || String(body?.token || "").trim()) }); }
+        catch (e) { sendJson({ ok: false, error: e.message }, 400); return true; }
+        if (body) {
+          const next = { ...body, ownerQQ:cfg.ownerQQ };
+          if (config.ownerUser && body.ownerUser === config.ownerUser && config.ownerQQ !== String(cfg.ownerQQ)) {
+            sendJson({ ok:false, error:'QQ 主人已变化，请先清空绑定并保存，再重新绑定' }, 400);
+            return true;
+          }
+          try { config = settings(key, botRoute[2] ? { ...next, enabled: false } : next, config); }
+          catch (e) { sendJson({ ok: false, error: e.message }, 400); return true; }
+          if (botRoute[2]) {
+            try { sendJson({ ok: true, username: await probe(key, config) }); }
+            catch { sendJson({ ok: false, error: '认证失败，请检查 Token 与网络' }, 400); }
+            return true;
+          }
+          try { botStore.save(file, config); }
+          catch (e) { sendJson({ ok: false, error: e.message }, 500); return true; }
+          genericAdapter.bots.apply(key, config);
+        }
+        const { token, ...safe } = config;
+        sendJson({ ok: true, config: { ...safe, hasToken: !!token }, status: genericAdapter.bots.status(key) });
         return true;
       }
       if (req.method === 'GET' && url.pathname === '/api/generic/admin/config') {

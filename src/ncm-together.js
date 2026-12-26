@@ -6,14 +6,61 @@
  * 3. 一起听建房 / 粘贴链接进房 / 25s 心跳保活 / 毫秒级进度本地平滑推算 / 推歌切歌
  * 4. Song ID 永久「听感卡片」缓存：听过的歌只读当前秒数与对应歌词，绝不重复听音频烧 Token
  * 5. 网易云歌曲链接（含 163cn.tv 短链）自动解析 -> 未缓存则拉取高潮附近 30 秒音频供模型 read_file 听
- * 6. Windows WMI 事件钩子：平时 0 轮询 0 日志；仅在 cloudmusic.exe 启动瞬间触发客观事实唤醒，
- *    并仅在运行期间启动 10 秒存活检测（进程关闭即停，支持联动自动停止听歌）
+ * 6. Windows 网易云客户端轻量低频探测（基于 Get-Process，不创建 WMI 事件订阅，避免 WmiPrvSE.exe 高占用与僵尸订阅泄漏）：
+ *    空闲期按低频间隔检测 cloudmusic.exe 启动，检测到运行后切换为 10 秒存活与 SMTC 曲目监控（进程关闭即停，支持联动自动停止听歌）
  */
 
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto, { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
+import { resolveFfmpeg } from './voice-core.js';
+
+/**
+ * @deprecated startProcessHook() 已不再使用 WMI ManagementEventWatcher 订阅（避免 WmiPrvSE.exe 高占用与强杀导致僵尸订阅泄漏）。
+ * 保留导出仅用于向后兼容。
+ */
+export function buildNcmWmiWatcherScript({ exeName = 'cloudmusic.exe', dirLower = '' } = {}) {
+  const safeExe = String(exeName || '').replace(/[^a-zA-Z0-9._-]/g, '') || 'cloudmusic.exe';
+  const safeDir = String(dirLower || '').replace(/'/g, "''");
+  const emitStmt = safeDir
+    ? `$ep = [string]$ev.TargetInstance.ExecutablePath; if (-not $ep -or $ep.ToLower().StartsWith('${safeDir}')) { [Console]::Out.WriteLine("NCM_STARTED"); [Console]::Out.Flush(); }`
+    : '[Console]::Out.WriteLine("NCM_STARTED"); [Console]::Out.Flush();';
+  return [
+    '$ErrorActionPreference = "Stop";',
+    '$w = $null;',
+    '$failCount = 0;',
+    'try {',
+    `  $q = New-Object System.Management.WqlEventQuery("SELECT * FROM __InstanceCreationEvent WITHIN 3 WHERE TargetInstance ISA 'Win32_Process' AND TargetInstance.Name = '${safeExe}'");`,
+    '  $w = New-Object System.Management.ManagementEventWatcher($q);',
+    '  while ($true) {',
+    '    try {',
+    '      $ev = $w.WaitForNextEvent();',
+    '      $failCount = 0;',
+    `      if ($ev) { ${emitStmt} }`,
+    '    } catch {',
+    '      $failCount++;',
+    '      $msg = [string]$_.Exception.Message;',
+    '      [Console]::Error.WriteLine("NCM_WMI_ERR:" + $msg);',
+    '      [Console]::Error.Flush();',
+    "      if ($failCount -ge 3 -or $msg -match 'Quota violation|0x80041032|Access denied|Invalid namespace|Initialization failure') {",
+    '        exit 22;',
+    '      }',
+    '      Start-Sleep -Seconds (5 * $failCount);',
+    '    }',
+    '  }',
+    '} catch {',
+    '  [Console]::Error.WriteLine("NCM_WMI_ERR:" + [string]$_.Exception.Message);',
+    '  [Console]::Error.Flush();',
+    '  exit 22;',
+    '} finally {',
+    '  if ($w -ne $null) {',
+    '    try { $w.Stop() } catch {}',
+    '    try { $w.Dispose() } catch {}',
+    '  }',
+    '}',
+  ].join(' ');
+}
 
 function getBeijingTimeParts(ts = Date.now()) {
   const bj = new Date(Number(ts) + 8 * 3600 * 1000);
@@ -367,6 +414,9 @@ export function createNcmTogetherManager({
   cacheDir,
   getConfig,
   fetchImpl = globalThis.fetch,
+  spawnImpl = spawn,
+  platformOverride = process.platform,
+  idleFallbackPollMs = 30 * 1000,
   log = () => {},
   onTrackChanged = null,
   onSoloClientOpened = null,
@@ -388,8 +438,12 @@ export function createNcmTogetherManager({
   let heartbeatTimer = null;
   let trackDebounceTimer = null;
   let lastNotifiedSongId = '';
-  let wmiWatcherProc = null;
   let alivePollTimer = null;
+  let fallbackIdlePollTimer = null;
+  let soloNotifyTimer = null;
+  let idlePollInFlight = false;
+  let alivePollInFlight = false;
+  let hookGeneration = 0;
   let pendingQr = null; // { unikey, qrUrl, createdAt }
   const lyricsMemCache = new Map();
   const coverMemCache = new Map(); // songId -> data:image/jpeg;base64,...
@@ -909,7 +963,7 @@ export function createNcmTogetherManager({
           const buf = Buffer.from(await res.arrayBuffer());
           if (buf.length > 4096) {
             fs.writeFileSync(rawPath, buf);
-            const ff = String(ffmpegPath || process.env.FFMPEG_PATH || 'ffmpeg').trim();
+            const ff = resolveFfmpeg({ ffmpegPath });
             if (isTrial) {
               audioFilePath = rawPath;
               audioMode = 'audio_trial_clip';
@@ -1561,7 +1615,7 @@ export function createNcmTogetherManager({
     return { ok: false, error: `不支持的歌单操作 action：${action}（可选 add / next / mode / search）` };
   }
 
-  // ── Windows 网易云启动事件钩子（平时 0 轮询 0 日志） ────────────────────
+  // ── Windows 网易云客户端轻量低频探测（基于 Get-Process，不创建 WMI 事件订阅） ──
   function resolveNcmTargetProcess() {
     const raw = String(cfg().clientPath || '').trim().replace(/^["']|["']$/g, '');
     if (!raw) return { exeName: 'cloudmusic.exe', procName: 'cloudmusic', dirLower: '' };
@@ -1595,9 +1649,13 @@ export function createNcmTogetherManager({
     if (alivePollTimer) { clearInterval(alivePollTimer); alivePollTimer = null; }
   }
 
+  function stopFallbackIdlePoll() {
+    if (fallbackIdlePollTimer) { clearInterval(fallbackIdlePollTimer); fallbackIdlePollTimer = null; }
+  }
+
   function queryWindowsClientAndSmtc() {
     return new Promise((resolve) => {
-      if (process.platform !== 'win32') { resolve({ running: false, track: null }); return; }
+      if (platformOverride !== 'win32') { resolve({ running: false, track: null }); return; }
       const target = resolveNcmTargetProcess();
       const safeProc = target.procName.replace(/[^a-zA-Z0-9._-]/g, '') || 'cloudmusic';
       const safeDir = target.dirLower.replace(/'/g, "''");
@@ -1623,10 +1681,10 @@ export function createNcmTogetherManager({
         '}',
         '@{ running=$running; title=$title; artist=$artist; playing=$playing } | ConvertTo-Json -Compress',
       ].join(' ');
-      const proc = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+      const proc = spawnImpl('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
       let out = '';
       const timer = setTimeout(() => { try { proc.kill(); } catch {}; resolve({ running: state.clientRunning, track: state.localTrack }); }, 4000);
-      proc.stdout.on('data', (d) => { out += d.toString('utf8'); });
+      proc.stdout?.on('data', (d) => { out += d.toString('utf8'); });
       proc.on('error', () => { clearTimeout(timer); resolve({ running: false, track: null }); });
       proc.on('exit', () => {
         clearTimeout(timer);
@@ -1643,21 +1701,83 @@ export function createNcmTogetherManager({
     });
   }
 
+  function handleDetectedClientStarted(now = Date.now(), initialTrack = null) {
+    const wasRunning = state.clientRunning;
+    state.clientRunning = true;
+    if (initialTrack) state.localTrack = initialTrack;
+    if (!wasRunning) {
+      const gen = hookGeneration;
+      state.clientStartedAt = now;
+      startRunningAlivePoll();
+      // 稍等 3 秒看是否读到 SMTC 曲目，并决定是否触发“主人独自打开网易云”客观事实通知
+      if (soloNotifyTimer) clearTimeout(soloNotifyTimer);
+      soloNotifyTimer = setTimeout(async () => {
+        soloNotifyTimer = null;
+        if (gen !== hookGeneration || !cfg().enabled || !cfg().processHookEnabled) return;
+        const info = await queryWindowsClientAndSmtc();
+        if (gen !== hookGeneration) return;
+        state.localTrack = info.track;
+        if (!cfg().notifyOnSoloOpen) return;
+        if (state.room?.active) return; // 已经在一起听中不重复打扰
+        const cdMs = cfg().soloOpenCooldownMin * 60 * 1000;
+        if (state.lastSoloNotifyAt > 0 && (Date.now() - state.lastSoloNotifyAt) < cdMs) return;
+        state.lastSoloNotifyAt = Date.now();
+        pushLog(`进程探测触发：主人打开了网易云客户端${info.track?.title ? `（正在播放：${info.track.title}）` : ''}`);
+        if (typeof onSoloClientOpened === 'function') {
+          void onSoloClientOpened({ openedAt: now, track: info.track });
+        }
+      }, 3000);
+      soloNotifyTimer.unref?.();
+    }
+  }
+
+  function startFallbackIdlePoll() {
+    if (fallbackIdlePollTimer) return;
+    const interval = Math.max(50, Number(idleFallbackPollMs) || 30_000);
+    fallbackIdlePollTimer = setInterval(async () => {
+      if (platformOverride !== 'win32' || !cfg().enabled || !cfg().processHookEnabled) {
+        stopFallbackIdlePoll();
+        return;
+      }
+      if (state.clientRunning || idlePollInFlight) return;
+      const gen = hookGeneration;
+      idlePollInFlight = true;
+      try {
+        const info = await queryWindowsClientAndSmtc();
+        if (gen !== hookGeneration || !cfg().enabled || !cfg().processHookEnabled) return;
+        if (info?.running) {
+          handleDetectedClientStarted(Date.now(), info.track);
+        }
+      } finally {
+        idlePollInFlight = false;
+      }
+    }, interval);
+    fallbackIdlePollTimer.unref?.();
+  }
+
   function startRunningAlivePoll() {
     if (alivePollTimer) return;
     // 仅在检测到 cloudmusic.exe 启动后，才每 10 秒检查一次存活与 SMTC 状态
     alivePollTimer = setInterval(async () => {
-      const info = await queryWindowsClientAndSmtc();
-      state.localTrack = info.track;
-      if (!info.running) {
-        state.clientRunning = false;
-        state.localTrack = null;
-        stopAlivePoll();
-        pushLog('检测到本机网易云客户端已关闭 -> 停止运行期存活监控');
-        if (cfg().autoStopOnClientExit && state.room?.active) {
-          await leaveRoom('本机网易云客户端已关闭');
+      if (alivePollInFlight) return;
+      const gen = hookGeneration;
+      alivePollInFlight = true;
+      try {
+        const info = await queryWindowsClientAndSmtc();
+        if (gen !== hookGeneration) return;
+        state.localTrack = info.track;
+        if (!info.running) {
+          state.clientRunning = false;
+          state.localTrack = null;
+          stopAlivePoll();
+          pushLog('检测到本机网易云客户端已关闭 -> 停止运行期存活监控');
+          if (cfg().autoStopOnClientExit && state.room?.active) {
+            await leaveRoom('本机网易云客户端已关闭');
+          }
+          if (typeof onClientStopped === 'function') onClientStopped();
         }
-        if (typeof onClientStopped === 'function') onClientStopped();
+      } finally {
+        alivePollInFlight = false;
       }
     }, 10 * 1000);
     alivePollTimer.unref?.();
@@ -1665,72 +1785,28 @@ export function createNcmTogetherManager({
 
   function startProcessHook() {
     stopProcessHook();
-    if (process.platform !== 'win32' || !cfg().enabled || !cfg().processHookEnabled) return;
-    const target = resolveNcmTargetProcess();
-    const safeExe = target.exeName.replace(/[^a-zA-Z0-9._-]/g, '') || 'cloudmusic.exe';
-    const safeDir = target.dirLower.replace(/'/g, "''");
-    const psScript = [
-      '$ErrorActionPreference = "SilentlyContinue";',
-      `$q = New-Object System.Management.WqlEventQuery("SELECT * FROM __InstanceCreationEvent WITHIN 3 WHERE TargetInstance ISA 'Win32_Process' AND TargetInstance.Name = '${safeExe}'");`,
-      '$w = New-Object System.Management.ManagementEventWatcher($q);',
-      'while ($true) {',
-      '  $ev = $w.WaitForNextEvent();',
-      '  if ($ev) {',
-      safeDir
-        ? `    $ep = [string]$ev.TargetInstance.ExecutablePath; if (-not $ep -or $ep.ToLower().StartsWith('${safeDir}')) { [Console]::Out.WriteLine("NCM_STARTED"); [Console]::Out.Flush(); }`
-        : '    [Console]::Out.WriteLine("NCM_STARTED"); [Console]::Out.Flush();',
-      '  }',
-      '}',
-    ].join(' ');
-    try {
-      // 启动钩子时先探测一次：若网易云原本就开着，直接进入运行期 10 秒存活监控（没开则保持 0 轮询静默）
-      void queryWindowsClientAndSmtc().then((initInfo) => {
-        if (initInfo?.running) {
-          state.clientRunning = true;
-          state.clientStartedAt = Date.now();
-          state.localTrack = initInfo.track;
-          startRunningAlivePoll();
-        }
-      }).catch(() => {});
-
-      wmiWatcherProc = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psScript], { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
-      wmiWatcherProc.stdout.on('data', async (chunk) => {
-        const txt = chunk.toString('utf8');
-        if (!txt.includes('NCM_STARTED')) return;
-        const now = Date.now();
-        const wasRunning = state.clientRunning;
+    if (platformOverride !== 'win32' || !cfg().enabled || !cfg().processHookEnabled) return;
+    const gen = hookGeneration;
+    // 直接使用轻量 Get-Process 低频探测，避免创建 WMI WITHIN 事件订阅引发 WmiPrvSE.exe 高占用与强杀泄漏僵尸订阅
+    void queryWindowsClientAndSmtc().then((initInfo) => {
+      if (gen !== hookGeneration || !cfg().enabled || !cfg().processHookEnabled) return;
+      if (initInfo?.running) {
         state.clientRunning = true;
-        if (!wasRunning) {
-          state.clientStartedAt = now;
-          startRunningAlivePoll();
-          // 稍等 3 秒看是否读到 SMTC 曲目，并决定是否触发“主人独自打开网易云”客观事实通知
-          setTimeout(async () => {
-            const info = await queryWindowsClientAndSmtc();
-            state.localTrack = info.track;
-            if (!cfg().notifyOnSoloOpen) return;
-            if (state.room?.active) return; // 已经在一起听中不重复打扰
-            const cdMs = cfg().soloOpenCooldownMin * 60 * 1000;
-            if (state.lastSoloNotifyAt > 0 && (Date.now() - state.lastSoloNotifyAt) < cdMs) return;
-            state.lastSoloNotifyAt = Date.now();
-            pushLog(`进程钩子触发：主人打开了网易云客户端${info.track?.title ? `（正在播放：${info.track.title}）` : ''}`);
-            if (typeof onSoloClientOpened === 'function') {
-              void onSoloClientOpened({ openedAt: now, track: info.track });
-            }
-          }, 3000).unref?.();
-        }
-      });
-      wmiWatcherProc.on('error', () => { wmiWatcherProc = null; });
-      wmiWatcherProc.on('exit', () => { wmiWatcherProc = null; });
-    } catch (err) {
-      log(`[ncm] 启动网易云进程钩子失败: ${err?.message ?? err}`);
-    }
+        state.clientStartedAt = Date.now();
+        state.localTrack = initInfo.track;
+        startRunningAlivePoll();
+      }
+    }).catch(() => {});
+    startFallbackIdlePoll();
   }
 
   function stopProcessHook() {
+    hookGeneration += 1;
     stopAlivePoll();
-    if (wmiWatcherProc) {
-      try { wmiWatcherProc.kill(); } catch {}
-      wmiWatcherProc = null;
+    stopFallbackIdlePoll();
+    if (soloNotifyTimer) {
+      clearTimeout(soloNotifyTimer);
+      soloNotifyTimer = null;
     }
   }
 

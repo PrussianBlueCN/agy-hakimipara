@@ -1,3 +1,7 @@
+import { applyAffectionMood } from '../affection-mood.js';
+import { collectToolDiaryTags } from '../bridge/role-diary-turn.js';
+import { recordReplySuccess } from '../reply-completion.js';
+import { sessionSendConfig } from '../send-limits.js';
 import {
   MAX_CUSTOM_PRESETS,
   VALID_SOCIAL_V2_PRESETS,
@@ -9,7 +13,7 @@ import {
   parseRouteMessagesList,
 } from './social-v2-route-helpers.js';
 import { createSocialV2WakeAndWaitRoutes } from './social-v2-wake-and-wait.js';
-import { buildAssistantStickerRecord, prepareOutboundV2Messages, raceAutoVoiceWithTimeout } from '../bridge/outbound-reply-pipeline.js';
+import { buildAssistantStickerRecord, hasRecentCrossChannelEcho, prepareOutboundV2Messages, raceAutoVoiceWithTimeout, resolveAutoVoiceTimeoutMs } from '../bridge/outbound-reply-pipeline.js';
 /**
  * 二代自主社交核心配置、读写、主动唤醒与文字/表情交互 HTTP 路由模块 (src/routes/social-v2-core.js)
  */
@@ -67,7 +71,34 @@ import {
 } from '../music-client.js';
 import { normalizeIdentityLinks } from '../identity-links.js';
 import { executeOneBotPoke, resolveGroupPokeTargetUid } from '../onebot-client.js';
+import {
+  buildProviderMemoryBlock,
+  buildProviderPersonaBlock,
+} from '../owner-context.js';
 
+
+function parseSnapshotMessageId(value) {
+  if (typeof value !== 'number' && (typeof value !== 'string' || !/^-?\d+$/.test(value))) return null;
+  const id = Number(value);
+  return Number.isSafeInteger(id) ? id : null;
+}
+
+function parseSnapshotContextCount(raw) {
+  const value = raw === null ? 6 : Number(raw);
+  return Math.min(20, Math.max(0, Number.isFinite(value) ? Math.round(value) : 6));
+}
+
+function formatSnapshotHistoryItem(msg) {
+  const id = parseSnapshotMessageId(msg.messageId);
+  return {
+    messageId: id === null ? null : String(id),
+    userId: String(msg.userId ?? ''),
+    nickname: String(msg.sender ?? '').slice(0, 40),
+    text: String(msg.plain ?? msg.text ?? '').slice(0, 280),
+    isSelf: Boolean(msg.isSelf),
+    createdAt: Number(msg.time) || 0,
+  };
+}
 
 /**
  * 创建二代自主社交核心配置、读写、唤醒控制与交互路由处理器。
@@ -103,13 +134,27 @@ export function createSocialV2CoreRoutes(ctx) {
       if (req.headers['x-agent-token'] && !ctx.v2ToolEnabled('getPrompt')) { sendJson({ ok: false, error: '工具未启用：qq_get_prompt' }, 403); return true; }
       const st = ctx.getSocialV2State(key);
       const roleState = ctx.readRoleState();
-      const effectiveRole = typeof ctx.resolveSessionRole === 'function'
-        ? ctx.resolveSessionRole(key)
-        : (roleState.role ?? null);
+      const providerActive = Boolean(ctx.ownerContext?.isTargetKey?.(key));
+      const providerCtx = providerActive ? ctx.ownerContext.getLatestContext(key) : null;
+      const effectiveRole = providerActive
+        ? (providerCtx?.name || 'Provider')
+        : (typeof ctx.resolveSessionRole === 'function'
+          ? ctx.resolveSessionRole(key)
+          : (roleState.role ?? null));
+      const effectiveRoleHint = providerActive
+        ? (providerCtx ? buildProviderPersonaBlock(providerCtx) : '')
+        : (ctx.currentMode === 'reserved2' ? ctx.currentRoleHintV2(key) : ctx.currentRoleHint(key));
+      const effectiveMemory = providerActive
+        ? (providerCtx ? buildProviderMemoryBlock(providerCtx) : '')
+        : ctx.formatMemoryV2(st);
+      const scopedStForPart = providerActive && providerCtx
+        ? { ...st, recentMessages: ctx.ownerContext.filterMessagesForScope(key, st.recentMessages, providerCtx.scopeId) }
+        : st;
+      const effectiveParticipation = ctx.formatParticipationV2(scopedStForPart, key);
       const selfInfo = {
         nickname: ctx.selfDisplayName || null,
         userId: ctx.selfUserId || null,
-        line: ctx.selfIdentityTextV2().trim() || null
+        line: ctx.selfIdentityTextV2(key).trim() || null
       };
       if (section === 'role') {
         sendJson({
@@ -120,7 +165,7 @@ export function createSocialV2CoreRoutes(ctx) {
           self: selfInfo,
           role: {
             name: effectiveRole,
-            hint: ctx.currentMode === 'reserved2' ? ctx.currentRoleHintV2(key) : ctx.currentRoleHint(key),
+            hint: effectiveRoleHint,
           },
         });
         return true;
@@ -131,11 +176,23 @@ export function createSocialV2CoreRoutes(ctx) {
           key,
           section: 'memory',
           time: new Date().toISOString(),
-          memory: ctx.formatMemoryV2(st),
-          participation: ctx.formatParticipationV2(st, key),
+          memory: effectiveMemory,
+          participation: effectiveParticipation,
         });
         return true;
       }
+      const tools = ctx.cfg.socialV2?.tools ?? {};
+      const studio = ctx.refImageStore?.getStudioConfig?.({ maskSecret: false });
+      const allowsImages = tools.sendGeneratedImage !== false
+        && ctx.refImageStore?.imagegenGuard?.isSessionWhitelisted?.({
+          sessionKey: key, isOwner: Boolean(ctx.isOwnerSession?.(key)),
+        })?.allowed !== false;
+      const canGenerate = allowsImages && (
+        studio?.provider === 'flow' || studio?.provider === 'agy-cli'
+        || (studio?.provider === 'openai-compat' && Boolean(studio.apiBaseUrl && studio.apiKey))
+        || (studio?.provider === 'comfyui' && Boolean(studio.comfyuiBaseUrl))
+        || (studio?.provider === 'codex' && Boolean(resolveCodexBinary()))
+      );
       const toolMap = {
         getPrompt: 'qq_get_prompt',
         getUnread: 'qq_get_unread_messages',
@@ -169,14 +226,14 @@ export function createSocialV2CoreRoutes(ctx) {
         collectSticker: 'qq_collect_sticker',
         getSelfImage: 'qq_get_self_image',
         sendSelfImage: 'qq_send_self_image',
-        sendGeneratedImage: 'qq_send_generated_image',
+        ...(allowsImages ? { sendGeneratedImage: 'qq_send_generated_image' } : {}),
         sendWebImage: 'qq_send_web_image',
-        ...(['flow', 'agy-cli'].includes(ctx.refImageStore?.getStudioConfig?.()?.provider) || resolveCodexBinary() ? { codexGenerateImage: 'qq_codex_generate_image' } : {}),
-        sendVoice: 'qq_send_voice / qq_list_voices',
+        sendExtractedVideo: 'qq_extract_and_send_video',
+        ...(canGenerate ? { codexGenerateImage: 'qq_codex_generate_image' } : {}),
+        sendVoice: 'qq_speak / qq_send_voice / qq_list_voices',
         reminders: 'qq_reminder_add / qq_reminder_list / qq_reminder_remove',
         music: 'music_listen / music_search / qq_share_music'
       };
-      const tools = ctx.cfg.socialV2?.tools ?? {};
       const stickerToolFlags = new Set(['listStickers', 'getStickerImage', 'sendSticker', 'setStickerRemark', 'stickerNote', 'collectSticker']);
       const enabledTools = [];
       for (const [flag, name] of Object.entries(toolMap)) {
@@ -226,7 +283,7 @@ export function createSocialV2CoreRoutes(ctx) {
         time: new Date().toISOString(),
         // 机器人自己的身份：agent 需要它才能把「@樰」对到自己身上（issue #29）。
         self: selfInfo,
-        role: { name: effectiveRole, hint: ctx.currentMode === 'reserved2' ? ctx.currentRoleHintV2(key) : ctx.currentRoleHint(key) },
+        role: { name: effectiveRole, hint: effectiveRoleHint },
         recommended: ctx.cfg.socialV2?.provideRecommendations === false ? null : {
           wake: ctx.cfg.socialV2?.wake ?? {},
           send: ctx.cfg.socialV2?.send ?? {},
@@ -236,11 +293,11 @@ export function createSocialV2CoreRoutes(ctx) {
         enabledTools,
         replyTiming: ctx.replyTimingV2(st),
         unreadCount: st.unread.length,
-        recentCount: st.recentMessages.length,
+        recentCount: scopedStForPart.recentMessages.length,
         currentWakeConfig: st.wakeConfig,
         wakeSafety: ctx.computeWakeSafetyV2(st.wakeConfig),
-        memory: ctx.formatMemoryV2(st),
-        participation: ctx.formatParticipationV2(st, key),
+        memory: effectiveMemory,
+        participation: effectiveParticipation,
         slang: {
           enabled: ctx.cfg.slang?.enabled !== false,
           entries: slangList,
@@ -261,9 +318,10 @@ export function createSocialV2CoreRoutes(ctx) {
               strategy: '本轮已按控制台表情包发送概率限制设为纯文字回合，请勿调用表情工具。',
             };
           }
+          const shareCollectedAcrossGroups = ctx.cfg.socialV2?.sticker?.collect?.shareAcrossGroups === true;
           const visibleEntries = typeof ctx.getVisibleStickerEntries === 'function'
             ? ctx.getVisibleStickerEntries(ctx.stickerEntries, key)
-            : filterStickerEntries(ctx.stickerEntries, { includeBuiltin: ctx.cfg.socialV2?.sticker?.includeBuiltinStickers !== false, currentKey: key });
+            : filterStickerEntries(ctx.stickerEntries, { includeBuiltin: ctx.cfg.socialV2?.sticker?.includeBuiltinStickers !== false, currentKey: key, shareCollectedAcrossGroups });
           return {
             enabled: stickerAllowed,
             probability: stickerGate.probability,
@@ -271,6 +329,7 @@ export function createSocialV2CoreRoutes(ctx) {
             context: ctx.cfg.socialV2?.sticker?.includeInPrompt !== false
               ? buildStickerContext(visibleEntries, ctx.cfg.socialV2?.sticker?.promptMaxStickers ?? 8, key, {
                 includeBuiltin: ctx.cfg.socialV2?.sticker?.includeBuiltinStickers !== false,
+                shareCollectedAcrossGroups,
               })
               : '',
             strategy: ctx.cfg.socialV2?.sticker?.includeInPrompt !== false ? buildStickerStrategyHint(stickerGate.probability) : '',
@@ -371,9 +430,46 @@ export function createSocialV2CoreRoutes(ctx) {
       if (req.headers['x-agent-token'] && !ctx.v2SessionAllowed(key)) { sendJson({ ok: false, error: '目标不在当前模式允许范围内' }, 403); return true; }
       if (req.headers['x-agent-token'] && !ctx.v2ToolEnabled('getRecent')) { sendJson({ ok: false, error: '工具未启用：qq_get_recent_messages' }, 403); return true; }
       const eventId = Number(url.searchParams.get('eventId')) || 0;
+      const rawBefore = url.searchParams.get('before');
+      const rawAfter = url.searchParams.get('after');
+      const rawMessageId = url.searchParams.get('messageId');
+      if (rawMessageId !== null) {
+        const messageId = parseSnapshotMessageId(rawMessageId);
+        if (messageId === null) {
+          sendJson({ ok: false, error: 'messageId 必须是安全整数或整数字符串', items: [] }, 400);
+          return true;
+        }
+        const parsed = parsePlatformKey(key);
+        // 裸 key 只有明确解析为 QQ 时才做快照匹配，不把同号的微信会话当作 QQ。
+        const resolved = parsed && !parsed.explicit ? ctx.resolveSessionPlatform?.(parsed.bareKey) : null;
+        if (parsed?.platform === 'qq' || (resolved?.ok && !resolved.ambiguous && resolved.platform === 'qq')) {
+          const recent = ctx.getSocialV2State(key).recentMessages;
+          const scoped = ctx.ownerContext?.isTargetKey?.(key)
+            ? ctx.ownerContext.filterMessagesForScope(key, recent)
+            : recent;
+          const visible = Array.isArray(scoped) ? scoped.filter((msg) => msg && !msg.recalled) : [];
+          const anchor = visible.findLastIndex((msg) => parseSnapshotMessageId(msg.messageId) === messageId);
+          if (anchor !== -1) {
+            const before = parseSnapshotContextCount(rawBefore);
+            const after = parseSnapshotContextCount(rawAfter);
+            // QQ messageId 与 SQLite eventId 独立。只返回授权快照里的文本窗口，
+            // 不猜数据库 id，也不返回媒体路径等运行时字段。
+            const items = visible.slice(Math.max(0, anchor - before), anchor + after + 1).map(formatSnapshotHistoryItem);
+            sendJson({ ok: true, scope: key, source: 'recent', anchorMessageId: String(messageId), items });
+            return true;
+          }
+        }
+        if (eventId <= 0) {
+          sendJson({
+            ok: false,
+            error: 'message_not_found_in_scope',
+            hint: '当前 QQ 会话的最近快照中找不到这条消息，可用 qq_search_history 搜索更早的聊天，再用返回的 eventId 查询。',
+            items: [],
+          }, 404);
+          return true;
+        }
+      }
       if (eventId > 0) {
-        const rawBefore = url.searchParams.get('before');
-        const rawAfter = url.searchParams.get('after');
         const result = ctx.sqliteMemory.getHistoryContext({
           scope: key,
           eventId,
@@ -410,7 +506,7 @@ export function createSocialV2CoreRoutes(ctx) {
         sendJson({ ok: false, error: 'key 和 messages 不能为空' }, 400);
         return true;
       }
-      const sendCfgBurst = ctx.cfg.socialV2?.send ?? {};
+      const sendCfgBurst = sessionSendConfig(ctx.cfg, key, ctx.isOwnerChatSessionKey);
       if (sendCfgBurst.burstEnabled === false && messages.length > 1) {
         sendJson({ ok: false, error: '已禁用多条发送，请合并为一条消息' }, 403);
         return true;
@@ -453,9 +549,10 @@ export function createSocialV2CoreRoutes(ctx) {
         rawMessages: messages,
         optKaomoji,
         st: stBurst,
-        socialV2Cfg: ctx.cfg.socialV2 ?? {},
+        socialV2Cfg: { ...ctx.cfg.socialV2, send: sendCfgBurst },
         hasKnownTokenFragment: ctx.hasKnownTokenFragment,
         onRawSleepTag: () => ctx.onOwnerRawSleepTagV2?.(key),
+        onRoleDiaryTags: (tags) => collectToolDiaryTags(ctx.sqliteMemory, key, stBurst, tags),
       });
       if (!prepBurst.ok) { sendJson({ ok: false, error: prepBurst.error }, prepBurst.status || 400); return true; }
       if (kind === 'group') {
@@ -470,7 +567,7 @@ export function createSocialV2CoreRoutes(ctx) {
       if (prepBurst.emptyReason === 'kaomoji_disabled') { sendJson({ ok: true, key, sent: 0, failed: 0, skippedByKaomojiDisabled: true }); return true; }
       if (prepBurst.emptyReason === 'kaomoji_probability') { sendJson({ ok: true, key, sent: 0, failed: 0, kaomojiSkippedByProbability: true }); return true; }
       messages = prepBurst.messages;
-      const sendCfgB = ctx.cfg.socialV2?.send ?? {};
+      const sendCfgB = sessionSendConfig(ctx.cfg, key, ctx.isOwnerChatSessionKey);
       const nowB = Date.now();
       try {
         const maxPerMinB = Number(sendCfgB.maxSendPerMinute) || 0;
@@ -485,6 +582,8 @@ export function createSocialV2CoreRoutes(ctx) {
         if (stBurst.sendTimes.length > 500) stBurst.sendTimes = stBurst.sendTimes.slice(-500);
         const delaysB = ctx.computeGapsV2(messages, 'auto', undefined, undefined, sendCfgB);
         const useFastRetB = sendCfgB.fastReturnAfterFirst !== false;
+        const providerTailBurst = Boolean(useFastRetB && messages.length > 1 && ctx.ownerContext?.isTargetKey?.(key));
+        if (providerTailBurst) ctx.ownerContext.beginTailDelivery(key);
         let firstSentAtB = 0;
         const sentBurst = await ctx.sendMessagesV2(key, messages, delaysB, null, null, {
           onFirstBubbleSent: (at) => { firstSentAtB = at; },
@@ -499,13 +598,16 @@ export function createSocialV2CoreRoutes(ctx) {
             if (idx >= 0) stBurst.sendTimes.splice(idx, 1);
             ctx.saveSocialV2State({ key });
           },
+          ...(providerTailBurst ? {
+            onTailFinish: () => {
+              ctx.ownerContext.finishTailDelivery(key);
+            },
+          } : {}),
         });
         ctx.recordSentMessagesV2(key, sentBurst);
         const queuedTailB = sentBurst?.tailScheduled ? (Number(sentBurst.queuedTailCount) || 0) : 0;
         const acceptedB = sentBurst.length + queuedTailB;
-        stBurst.lastAiReplyAt = firstSentAtB || Date.now();
-        stBurst.lastActionAt = stBurst.lastAiReplyAt;
-        stBurst.wakeConfig.noActionCount = 0;
+        recordReplySuccess(stBurst, firstSentAtB || Date.now());
         ctx.saveSocialV2State({ key });
         ctx.log(`[reserved2] 工具分条发送 ${key}: 成功 ${acceptedB}/${messages.length} 条${queuedTailB > 0 ? `（首条已送达，余 ${queuedTailB} 条后台保序连发）` : ''}`);
         ctx.appendActivity(`${key} [reserved2] 工具分条发送：成功 ${acceptedB}/${messages.length} 条`);
@@ -538,7 +640,7 @@ export function createSocialV2CoreRoutes(ctx) {
       const gapMs = Number(body.gapMs);
       const gaps = Array.isArray(body.gaps) ? body.gaps.map(Number) : [];
       if (!key || !messages.length) { sendJson({ ok: false, error: 'key 和 messages 不能为空' }, 400); return true; }
-      const sendCfg = ctx.cfg.socialV2?.send ?? {};
+      const sendCfg = sessionSendConfig(ctx.cfg, key, ctx.isOwnerChatSessionKey);
       if (sendCfg.burstEnabled === false && messages.length > 1) { sendJson({ ok: false, error: '已禁用多条发送，请合并为一条消息' }, 403); return true; }
       if (req.headers['x-agent-token'] && !ctx.agentTokenOk(key, req.headers['x-agent-token'])) { sendJson({ ok: false, error: 'agent token 无效' }, 403); return true; }
       if (req.headers['x-agent-token']) {
@@ -579,9 +681,10 @@ export function createSocialV2CoreRoutes(ctx) {
         rawMessages: messages,
         optKaomoji,
         st,
-        socialV2Cfg: ctx.cfg.socialV2 ?? {},
+        socialV2Cfg: { ...ctx.cfg.socialV2, send: sendCfg },
         hasKnownTokenFragment: ctx.hasKnownTokenFragment,
         onRawSleepTag: () => ctx.onOwnerRawSleepTagV2?.(key),
+        onRoleDiaryTags: (tags) => collectToolDiaryTags(ctx.sqliteMemory, key, st, tags),
       });
       if (!prep.ok) {
         sendJson({ ok: false, error: prep.error }, prep.status || 400);
@@ -627,6 +730,35 @@ export function createSocialV2CoreRoutes(ctx) {
         return true;
       }
       messages = prep.messages;
+      if (body.allowRepeatText !== true && Array.isArray(st?.recentMessages) && st.recentMessages.length > 0) {
+        const nowEchoCheck = Date.now();
+        const nonEchoMessages = messages.filter((m) => !hasRecentCrossChannelEcho(st.recentMessages, m, { targetChannel: 'text', nowMs: nowEchoCheck }));
+        if (nonEchoMessages.length === 0) {
+          let autoMarkedRead = false;
+          let markedCount = 0;
+          if (body.throughSeq !== undefined && body.throughSeq !== null) {
+            try {
+              const reqSeq = ctx.requestedReadThroughSeqV2(st, body, !!req.headers['x-agent-token']);
+              markedCount = ctx.acknowledgeMessagesV2(st, reqSeq);
+              const canAutoFinish = !(ctx.isSleepingConfigV2(st.wakeConfig) && ctx.preSleepWaitBlockedV2(st, key));
+              if (canAutoFinish) {
+                if (!st.wakeConfig.infinite && !st.wakeConfig.sleepUntil) st.wakeConfig.infinite = true;
+                ctx.ensureWakeableV2(st, { key });
+                st.wakeConfig.confirmedAt = Date.now();
+                st.wakeConfig.confirmedBy = 'send_message_voice_echo_skip';
+                ctx.cancelReplyCheckV2(key);
+                ctx.markReadCalledKeys.add(key);
+                autoMarkedRead = true;
+              }
+              ctx.saveSocialV2State({ key });
+            } catch {}
+          }
+          ctx.log(`[tts] ${key} 检测到 20 秒内已发送相同语音条，已拦截重复文字气泡复述`);
+          sendJson({ ok: true, key, sent: 0, failed: 0, deduplicated: true, deduplicatedAgainstVoice: true, skippedEcho: true, markedRead: autoMarkedRead, markedCount });
+          return true;
+        }
+        messages = nonEchoMessages;
+      }
       const kaomojiApplied = prep.kaomojiApplied;
       const kaomojiSkippedByProbability = prep.kaomojiSkippedByProbability;
       const delays = ctx.computeGapsV2(messages, gapMode, gapMs, gaps, sendCfg);
@@ -696,13 +828,14 @@ export function createSocialV2CoreRoutes(ctx) {
         ) {
           const visibleStickers = typeof ctx.getVisibleStickerEntries === 'function'
             ? ctx.getVisibleStickerEntries(ctx.stickerEntries, key)
-            : filterStickerEntries(ctx.stickerEntries, { includeBuiltin: ctx.cfg.socialV2?.sticker?.includeBuiltinStickers !== false, currentKey: key });
+            : filterStickerEntries(ctx.stickerEntries, { includeBuiltin: ctx.cfg.socialV2?.sticker?.includeBuiltinStickers !== false, currentKey: key, shareCollectedAcrossGroups: ctx.cfg.socialV2?.sticker?.collect?.shareAcrossGroups === true });
           const pickedSticker = pickContextualAutoSticker({
             kind,
             config: ctx.cfg.socialV2.smartChime,
             stickerEntries: visibleStickers,
             replyText: messages.join(' '),
             recentMessages: st.recentMessages,
+            currentKey: key,
             lastStickerId: st.lastAutoStickerId || '',
           });
           if (pickedSticker?.id) {
@@ -737,7 +870,6 @@ export function createSocialV2CoreRoutes(ctx) {
         let autoVoiceResult = null;
         if (isPlainObj(ctx.cfg.socialV2?.smartChime)) {
           const canAutoSpeak = platform === 'qq'
-            && ctx.cfg.socialV2?.voice?.enabled !== false
             && ctx.cfg.socialV2?.voice?.tts?.enabled === true
             && typeof ctx.speakVoiceV2 === 'function'
             && (kind !== 'group' || typeof ctx.botPermissions?.evaluate !== 'function' || ctx.botPermissions.evaluate({
@@ -756,18 +888,34 @@ export function createSocialV2CoreRoutes(ctx) {
             hasReply: Boolean(actualReplyToMessageId),
           });
           if (autoVoiceCheck.convert) {
+            let avGuard = null;
             try {
-              const vRes = await raceAutoVoiceWithTimeout(() => ctx.speakVoiceV2(key, messages[0], {}), 2200);
+              const autoVoiceTimeoutMs = resolveAutoVoiceTimeoutMs(ctx.cfg.socialV2?.smartChime, ctx.cfg.socialV2?.voice?.tts);
+              const vRes = await raceAutoVoiceWithTimeout((signal, guard) => {
+                avGuard = guard;
+                const reqTone = typeof body?.voiceTone === 'string' && body.voiceTone.trim() ? body.voiceTone.trim() : (typeof body?.instructions === 'string' ? body.instructions.trim() : '');
+                return ctx.speakVoiceV2(key, messages[0], { signal, autoVoiceGuard: guard, isAutoVoice: true, ...(reqTone ? { instructions: reqTone } : {}) });
+              }, autoVoiceTimeoutMs);
               if (vRes?.ok) {
                 autoVoiceResult = vRes;
                 sentMessages = [messages[0]];
+              } else {
+                avGuard?.markTextFallback?.();
               }
             } catch (vErr) {
-              ctx.log(`[tts] ${key} 自动转语音降级为文字发送（${vErr?.message ?? vErr}）`);
+              if (avGuard?.voiceCommitted) {
+                sentMessages = [messages[0]];
+              } else {
+                avGuard?.markTextFallback?.();
+                ctx.log(`[tts] ${key} 自动转语音降级为文字发送（${vErr?.message ?? vErr}）`);
+              }
             }
           }
         }
         if (!sentMessages) {
+          const hasTailMsg = Boolean(useFastReturn && messages.length >= 1 && (messages.length > 1 || shouldSendSticker));
+          const providerTailMsg = Boolean(hasTailMsg && ctx.ownerContext?.isTargetKey?.(key));
+          if (providerTailMsg) ctx.ownerContext.beginTailDelivery(key);
           sentMessages = await ctx.sendMessagesV2(key, messages, delays, actualReplyToMessageId, atUserId, {
             returnAfterFirst: useFastReturn,
             onFirstBubbleSent: (at) => { firstSentAt = at; },
@@ -788,6 +936,11 @@ export function createSocialV2CoreRoutes(ctx) {
                 } catch (sErr) {
                   ctx.log(`[reserved2] qq_send_message 附带表情 ${effectiveStickerId} 发送失败: ${sErr?.message ?? sErr}`);
                 }
+              },
+            } : {}),
+            ...(providerTailMsg ? {
+              onTailFinish: () => {
+                ctx.ownerContext.finishTailDelivery(key);
               },
             } : {}),
           });
@@ -850,7 +1003,8 @@ export function createSocialV2CoreRoutes(ctx) {
 
         let affectionApplied = null;
         if (
-          sentMessages.length > 0
+          !ctx.ownerContext?.isTargetKey?.(key)
+          && sentMessages.length > 0
           && hasInlineAffection
           && typeof ctx.sqliteMemory?.applyAffectionDelta === 'function'
         ) {
@@ -884,11 +1038,7 @@ export function createSocialV2CoreRoutes(ctx) {
               if (affectionApplied?.ok && (Math.abs(affectionApplied.appliedDelta || 0) >= 0.05 || reqTrustDelta !== undefined || reqIntimacyDelta !== undefined)) {
                 const sign = (affectionApplied.appliedDelta || 0) > 0 ? '+' : '';
                 ctx.log(`[affection] ${key} ${affectionApplied.nickname}: 好感 ${affectionApplied.beforeScore} -> ${affectionApplied.afterScore} (${sign}${affectionApplied.appliedDelta ?? 0}), 信任=${affectionApplied.trust ?? 0}, 亲密=${affectionApplied.intimacy ?? 0}${affectionApplied.damperNote ? ` (${affectionApplied.damperNote})` : ''} [${affectionApplied.afterStage?.label}]`);
-                try {
-                  const ad = Number(affectionApplied.appliedDelta) || 0;
-                  if (ad > 0) ctx.companionState?.nudgeMood?.({ dValence: Math.min(10, ad * 2), dArousal: 3, reason: `${affectionApplied.nickname || '群友'}聊得开心`, source: 'qq' });
-                  else if (ad < 0 && !body.affectionFriendlyBanter) ctx.companionState?.nudgeMood?.({ dValence: Math.max(-14, ad * 2.5), dArousal: 4, reason: `${affectionApplied.nickname || '群友'}惹猫猫不爽`, source: 'qq' });
-                } catch {}
+                applyAffectionMood(ctx.companionState, affectionApplied, body.affectionFriendlyBanter);
               }
             } else if (tgt.ambiguous) {
               const candStr = (tgt.candidateNames || []).join('、');
@@ -908,9 +1058,7 @@ export function createSocialV2CoreRoutes(ctx) {
 
         const queuedTailCount = sentMessages?.tailScheduled ? (Number(sentMessages.queuedTailCount) || 0) : 0;
         const acceptedCount = sentMessages.length + queuedTailCount;
-        st.lastAiReplyAt = firstSentAt || Date.now();
-        st.lastActionAt = st.lastAiReplyAt;
-        st.wakeConfig.noActionCount = 0;
+        recordReplySuccess(st, firstSentAt || Date.now());
         ctx.saveSocialV2State({ key });
         ctx.log(`[reserved2] 工具统一发送 ${key}: 成功 ${acceptedCount}/${messages.length} 条${queuedTailCount > 0 ? `（首条已送达，余 ${queuedTailCount} 条后台保序连发）` : ''}${sentStickerEntry ? ' (+1表情)' : ''}${autoMarkedRead ? ` (一步标已读 ${markedCount} 条)` : ''}`);
         ctx.appendActivity(`${key} [reserved2] 工具统一发送：成功 ${acceptedCount}/${messages.length} 条${sentStickerEntry ? ' +表情' : ''}`);

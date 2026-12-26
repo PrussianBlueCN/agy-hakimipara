@@ -625,12 +625,16 @@ export async function checkNativeEnvironment(mode = 'auto') {
 }
 
 class WinUiaDriver {
-  constructor({ selfName = '我', watchCsv = '', accountName = '', execFileFn = null, sendRunner = null } = {}) {
+  constructor({ selfName = '我', watchCsv = '', accountName = '', execFileFn = null, sendRunner = null, onDiscoveredChats = null, log = null } = {}) {
     this.selfName = selfName;
     this.watchCsv = watchCsv;
     this.accountName = String(accountName || '').trim();
     this.execFileFn = typeof execFileFn === 'function' ? execFileFn : execFileAsync;
     this.sendRunner = typeof sendRunner === 'function' ? sendRunner : null;
+    this.onDiscoveredChats = typeof onDiscoveredChats === 'function' ? onDiscoveredChats : null;
+    this.log = typeof log === 'function' ? log : null;
+    this._lastPollErrAt = 0;
+    this._lastPollErrMsg = '';
     this.primed = false;
     this.seenHashes = new Set();
     this.seenQueue = [];
@@ -784,18 +788,41 @@ class WinUiaDriver {
       if (rows.length === 0) return [];
 
       const incoming = [];
-      for (const item of rows) {
+      const discovered = new Map();
+      for (let rowIdx = 0; rowIdx < rows.length; rowIdx += 1) {
+        const item = rows[rowIdx];
         if (!item || !item.chatName || !item.text) continue;
         const resolvedChatKey = item.chatKey || item.chatName;
         const resolvedAcc = typeof item.accountId === 'string' && item.accountId.trim() ? item.accountId.trim() : this.accountName;
         const resolvedWin = typeof item.windowId === 'string' && item.windowId.trim() ? item.windowId.trim() : '';
+        if ((!this.primed || !this.lastSessionRaw.has(resolvedChatKey)) && this.onDiscoveredChats) {
+          const dk = `${item.isGroup ? 'g' : 'p'}:${resolvedChatKey}`;
+          if (!discovered.has(dk)) {
+            discovered.set(dk, {
+              chatKey: resolvedChatKey,
+              chatName: item.chatName,
+              isGroup: Boolean(item.isGroup),
+              accountId: resolvedAcc,
+              windowId: resolvedWin,
+            });
+          }
+        }
         if (item.source === 'session') {
+          if (/你已被移出群聊|你将不再接收此群聊消息/.test(String(item.text))) {
+            this.lastSessionRaw.delete(resolvedChatKey);
+            continue;
+          }
           const curSummary = item.rawSummary || item.text;
           const prev = this.lastSessionRaw.get(resolvedChatKey);
           this.lastSessionRaw.set(resolvedChatKey, curSummary);
-          if (!this.primed || prev === undefined || prev === curSummary) continue;
-          // 点开会话消除未读角标（群名|正文|1 -> 群名|正文|）时正文未变，跳过防重复入队
-          if (this._stripSessionBadge(prev) === this._stripSessionBadge(curSummary) && String(curSummary).endsWith('|')) {
+          if (!this.primed || prev === curSummary) continue;
+          if (prev === undefined) {
+            const hasUnreadSignal = Boolean(item.isAtMe)
+              || /\|\d+\+?$|\d+条新消息$|\[(?:\d+条|有人@我|有全体消息)\]/.test(String(curSummary));
+            const isPassiveTailShift = !hasUnreadSignal && rows.length >= 20 && rowIdx >= rows.length - 3;
+            if (isPassiveTailShift) continue;
+          } else if (this._stripSessionBadge(prev) === this._stripSessionBadge(curSummary) && String(curSummary).endsWith('|')) {
+            // 点开会话消除未读角标（群名|正文|1 -> 群名|正文|）时正文未变，跳过防重复入队
             continue;
           }
         }
@@ -833,12 +860,22 @@ class WinUiaDriver {
           });
         }
       }
+      if (this.onDiscoveredChats && discovered.size > 0) {
+        try { this.onDiscoveredChats([...discovered.values()]); } catch {}
+      }
       if (!this.primed) {
         this.primed = true;
         return [];
       }
       return incoming;
-    } catch {
+    } catch (err) {
+      const msg = String(err?.message || err || '').trim();
+      const now = Date.now();
+      if (this.log && msg && (msg !== this._lastPollErrMsg || now - this._lastPollErrAt > 30000)) {
+        this._lastPollErrMsg = msg;
+        this._lastPollErrAt = now;
+        this.log(`[wechat-bridge] UIA 轮询异常: ${msg}`);
+      }
       return [];
     } finally {
       this.busy = false;
@@ -906,9 +943,16 @@ class WinUiaDriver {
 }
 
 class MacAxDriver {
-  constructor({ selfName = '我' } = {}) {
+  constructor({ selfName = '我', watchCsv = '', execFileFn = null, onDiscoveredChats = null, log = null } = {}) {
     this.selfName = selfName;
+    this.watchSet = new Set(String(watchCsv || '').split(/[,，;\r\n]+/).map((s) => s.trim()).filter(Boolean));
+    this.execFileFn = typeof execFileFn === 'function' ? execFileFn : execFileAsync;
+    this.onDiscoveredChats = typeof onDiscoveredChats === 'function' ? onDiscoveredChats : null;
+    this.log = typeof log === 'function' ? log : null;
+    this._lastPollErrAt = 0;
+    this._lastPollErrMsg = '';
     this.primed = false;
+    this.discoveredKeys = new Set();
     this.seenHashes = new Set();
     this.recentSent = [];
     this.busy = false;
@@ -920,15 +964,39 @@ class MacAxDriver {
     if (this.busy) return [];
     this.busy = true;
     try {
-      const rawOut = await execFileAsync('osascript', [MAC_AX_SCRIPT, 'poll'], { timeout: 5000 });
+      const rawOut = await this.execFileFn('osascript', [MAC_AX_SCRIPT, 'poll'], { timeout: 5000 });
       const data = JSON.parse(rawOut.trim() || '[]');
       if (!data || !data.window || !Array.isArray(data.items)) return [];
+      const winName = String(data.window).trim();
+      const discovered = new Map();
+      const registerDiscovered = (rawName) => {
+        const cleanName = String(rawName || '').trim();
+        if (!cleanName || cleanName === '微信' || cleanName === 'WeChat') return;
+        if (this.watchSet.size > 0 && !this.watchSet.has(cleanName)) return;
+        const isGrp = /\(\d+\)$|（\d+）$/.test(cleanName);
+        const chatTitle = cleanName.replace(/\s*(?:\(\d+\)|（\d+）)$/, '').trim() || cleanName;
+        const dk = `${isGrp ? 'g' : 'p'}:${chatTitle}`;
+        if (!this.discoveredKeys.has(dk) && !discovered.has(dk)) {
+          this.discoveredKeys.add(dk);
+          discovered.set(dk, { chatKey: chatTitle, chatName: chatTitle, isGroup: isGrp });
+        }
+      };
+      registerDiscovered(winName);
+      if (Array.isArray(data.sessions)) {
+        for (const s of data.sessions) registerDiscovered(s);
+      }
+      if (this.onDiscoveredChats && discovered.size > 0) {
+        try { this.onDiscoveredChats([...discovered.values()]); } catch {}
+      }
+      const cleanWinTitle = winName.replace(/\s*(?:\(\d+\)|（\d+）)$/, '').trim() || winName;
+      const winIsGroup = /\(\d+\)$|（\d+）$/.test(winName);
+      if (this.watchSet.size > 0 && !this.watchSet.has(winName) && !this.watchSet.has(cleanWinTitle)) return [];
       const incoming = [];
       for (const txt of data.items.slice(-5)) {
         const clean = String(txt || '').trim();
         if (!clean) continue;
         if (this.recentSent.some((x) => Date.now() - x.ts <= 15000 && x.text === clean)) continue;
-        const fp = crypto.createHash('sha1').update(`${data.window}:${clean}`).digest('hex');
+        const fp = crypto.createHash('sha1').update(`${cleanWinTitle}:${clean}`).digest('hex');
         if (!this.primed) {
           if (!this.seenHashes.has(fp)) {
             this.seenHashes.add(fp);
@@ -948,11 +1016,11 @@ class MacAxDriver {
             this.seenHashes.delete(oldest);
           }
           incoming.push({
-            chatKey: data.window,
-            chatName: data.window,
-            isGroup: false,
-            senderId: data.window,
-            senderName: data.window,
+            chatKey: cleanWinTitle,
+            chatName: cleanWinTitle,
+            isGroup: winIsGroup,
+            senderId: cleanWinTitle,
+            senderName: cleanWinTitle,
             text: clean,
             ts: Math.floor(Date.now() / 1000),
           });
@@ -963,7 +1031,14 @@ class MacAxDriver {
         return [];
       }
       return incoming;
-    } catch {
+    } catch (err) {
+      const msg = String(err?.message || err || '').trim();
+      const now = Date.now();
+      if (this.log && msg && (msg !== this._lastPollErrMsg || now - this._lastPollErrAt > 30000)) {
+        this._lastPollErrMsg = msg;
+        this._lastPollErrAt = now;
+        this.log(`[wechat-bridge] UIA 轮询异常: ${msg}`);
+      }
       return [];
     } finally {
       this.busy = false;
@@ -1082,12 +1157,36 @@ class WeChatOneBotBridge {
     for (const [k, name, isGroup] of (this.driver.seedKnownChats?.() || [])) {
       this.idMap.toNumeric(k, name, { isGroup });
     }
+    if (!this.driver.onDiscoveredChats) {
+      this.driver.onDiscoveredChats = (chats) => {
+        let added = 0;
+        for (const c of (Array.isArray(chats) ? chats : [])) {
+          if (!c?.chatKey) continue;
+          const prefix = c.isGroup ? 'g:' : 'p:';
+          const scoped = (String(c.chatKey).startsWith('g:') || String(c.chatKey).startsWith('p:')) ? c.chatKey : `${prefix}${c.chatKey}`;
+          const existed = this.idMap.byKey.has(scoped);
+          this.idMap.toNumeric(c.chatKey, c.chatName, {
+            isGroup: Boolean(c.isGroup),
+            accountId: c.accountId || '',
+            windowId: c.windowId || '',
+          });
+          if (!existed) added += 1;
+        }
+        if (chats?.length) {
+          console.log(`[wechat-bridge] 首次扫描识别 ${chats.length} 个活跃会话（新增登记 ${added} 个）`);
+        }
+      };
+    }
 
     this.ws = new OneBotReverseWsClient(wsUrl, {
       authSecret,
       selfId: this.selfId,
       onAction: (req) => this.handleAction(req),
-      onConnect: () => { void this.flushOnce(); },
+      onConnect: () => {
+        console.log(`[wechat-bridge] 已连接主网关 ${wsUrl} (selfName=${this.selfName})`);
+        void this.flushOnce();
+      },
+      log: (m) => console.log(m),
     });
   }
 
@@ -1152,6 +1251,7 @@ class WeChatOneBotBridge {
         accountName: rec.accountId || this.driver.accountName || '',
         windowId: rec.windowId || '',
       });
+      console.log(`[wechat-bridge] 已发送${isGroup ? '群' : '私聊'}消息 → ${rec.name || rec.key} (${text ? text.slice(0, 24) : `${images.length}张图`})`);
       return { message_id: Number(res?.message_id) || (++this.msgSeq) };
     }
 
@@ -1428,6 +1528,7 @@ class WeChatOneBotBridge {
         ...(m.isGroup ? { group_id: chatNum, group_name: m.chatName } : {}),
       };
       this.ws.sendJson(payload);
+      console.log(`[wechat-bridge] 收到${m.isGroup ? '群' : '私聊'}消息 [${m.chatName}] ${m.senderName}: ${String(m.text || '').slice(0, 32)}`);
     }
   }
 
@@ -1504,13 +1605,13 @@ async function main() {
       console.error('[wechat-bridge] win 模式仅支持 Windows 平台');
       process.exit(1);
     }
-    driver = new WinUiaDriver({ selfName: args.selfName, watchCsv: args.watch });
+    driver = new WinUiaDriver({ selfName: args.selfName, watchCsv: args.watch, log: (m) => console.log(m) });
   } else if (effectiveMode === 'mac') {
     if (process.platform !== 'darwin') {
       console.error('[wechat-bridge] mac 模式仅支持 macOS 平台');
       process.exit(1);
     }
-    driver = new MacAxDriver({ selfName: args.selfName });
+    driver = new MacAxDriver({ selfName: args.selfName, watchCsv: args.watch, log: (m) => console.log(m) });
   } else {
     console.error(`[wechat-bridge] 当前系统 (${process.platform}) 不支持微信桌面桥接（仅支持 Windows 与 macOS）`);
     process.exit(1);
@@ -1535,9 +1636,19 @@ async function main() {
   process.on('SIGTERM', shutdown);
 }
 
-export { WinUiaDriver, WeChatOneBotBridge };
+export { WinUiaDriver, MacAxDriver, WeChatOneBotBridge };
 
-const isEntry = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+const isEntry = (() => {
+  if (!process.argv[1]) return false;
+  const selfPath = path.resolve(fileURLToPath(import.meta.url));
+  const entryPath = path.resolve(process.argv[1]);
+  if (entryPath === selfPath) return true;
+  try {
+    return fs.realpathSync(entryPath) === fs.realpathSync(selfPath);
+  } catch {
+    return false;
+  }
+})();
 if (isEntry) {
   main().catch((err) => {
     console.error(err);

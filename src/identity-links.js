@@ -80,14 +80,21 @@ export function resolveWechatUidFromSources(rawRef, {
   const clean = cleanWechatAccountRef(rawRef);
   if (!clean) return '';
   if (/^\d+$/.test(clean)) return clean;
+  const cleanLower = clean.toLowerCase();
 
   if (Array.isArray(friends)) {
     const hit = friends.find((f) => {
       if (!f || (f.platform && f.platform !== 'wechat')) return false;
       const uid = String(f.id ?? f.user_id ?? '').trim();
+      const wxAlias = String(f.wechatId ?? f.alias ?? f.account ?? '').trim();
+      const wxid = String(f.wxid ?? '').trim();
+      const rawId = String(f.rawId ?? '').trim();
       return (
-        f.rawId === clean
-        || f.wxid === clean
+        rawId === clean
+        || wxid === clean
+        || wxAlias === clean
+        || (wxAlias && wxAlias.toLowerCase() === cleanLower)
+        || (wxid && wxid.toLowerCase() === cleanLower)
         || uid === clean
         || f.remark === clean
         || f.nickname === clean
@@ -98,7 +105,7 @@ export function resolveWechatUidFromSources(rawRef, {
   }
 
   if (idMapEntries && typeof idMapEntries === 'object' && !Array.isArray(idMapEntries)) {
-    const directCandidates = [clean, `u:${clean}`];
+    const directCandidates = [clean, `p:${clean}`, `u:${clean}`];
     for (const dk of directCandidates) {
       const entry = idMapEntries[dk];
       if (entry && typeof entry === 'object' && entry.is_group !== true && !dk.startsWith('g:')) {
@@ -111,8 +118,15 @@ export function resolveWechatUidFromSources(rawRef, {
       if (entry.is_group === true || String(k).startsWith('g:')) continue;
       const num = String(entry.id ?? '').trim();
       if (!/^\d+$/.test(num)) continue;
+      const wxAlias = String(entry.wechatId ?? entry.alias ?? entry.account ?? '').trim();
+      const wxid = String(entry.wxid ?? '').trim();
       if (
-        entry.wxid === clean
+        entry.key === clean
+        || wxid === clean
+        || wxAlias === clean
+        || (wxAlias && wxAlias.toLowerCase() === cleanLower)
+        || (wxid && wxid.toLowerCase() === cleanLower)
+        || entry.remark === clean
         || entry.raw_id === clean
         || entry.rawId === clean
         || entry.name === clean
@@ -137,16 +151,16 @@ export function createIdentityResolver({
     return /^\d+$/.test(raw) ? raw : '';
   }
 
-  function resolveWechatUid(rawRef) {
+  function resolveWechatUid(rawRef, idMapEntries) {
     return resolveWechatUidFromSources(rawRef, {
       friends: typeof getWechatFriends === 'function' ? getWechatFriends() : [],
-      idMapEntries: typeof getWechatIdMap === 'function' ? getWechatIdMap() : null,
+      idMapEntries: idMapEntries === undefined ? (typeof getWechatIdMap === 'function' ? getWechatIdMap() : null) : idMapEntries,
     });
   }
 
-  function resolveOwnerWechatUid() {
+  function resolveOwnerWechatUid(idMapEntries) {
     const cfg = getCfg() || {};
-    return resolveWechatUid(cfg.wechat?.ownerWechatId ?? '');
+    return resolveWechatUid(cfg.wechat?.ownerWechatId ?? '', idMapEntries);
   }
 
   function isOwnerQqSessionKey(key) {
@@ -190,7 +204,10 @@ export function createIdentityResolver({
       return Boolean(ownerWx && resolvedInput && resolvedInput === ownerWx);
     }
     const ownerQq = resolveOwnerQqUid();
-    return Boolean(ownerQq && cleanQqAccountRef(uid) === ownerQq);
+    const cleanUid = cleanQqAccountRef(uid);
+    if (ownerQq && cleanUid === ownerQq) return true;
+    const cfg = getCfg() || {};
+    return Boolean(cleanUid && Array.isArray(cfg.adminQQs) && cfg.adminQQs.some((a) => String(a ?? '').trim() === cleanUid));
   }
 
   function getOwnerInteropContext() {

@@ -15,8 +15,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { installSplitSourceTestShim } from './helpers/split-source-test-shim.mjs';
+installSplitSourceTestShim(path.resolve(import.meta.dirname, '..'));
 import test from 'node:test';
 import vm from 'node:vm';
+import { fileURLToPath } from 'node:url';
 
 import { raceAutoVoiceWithTimeout } from '../src/bridge/outbound-reply-pipeline.js';
 import { createCompanionStateManager } from '../src/companion-state.js';
@@ -122,7 +125,7 @@ test('Social Energy Fix 1: 群聊高频刷屏潜水 (consumeEnergy:false) 零消
     });
     assert.equal(gateAfterRecovery.allowWake, true, '回血后主动找主人门卫必须放行');
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
   }
 });
 
@@ -162,7 +165,7 @@ test('Social Energy Fix 2: 群聊就算真实高频插话 100 轮也保留 25% �
     const wakeSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'bridge', 'wake-prompt-and-scheduler.js'), 'utf8');
     assert.match(wakeSrc, /recordChatInteraction\?\.\(\{\s*scope:\s*key,\s*userText:\s*plainContent\s*\|\|\s*textContent,\s*consumeEnergy:\s*false/);
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
   }
 });
 
@@ -471,7 +474,7 @@ test('Wait & Merge Mutual Glitch Fix 2: client_ls_slim 裁剪时不诱导调不�
 
 // ── Issue #62: 代码库架构瘦身、CSS 结构/主题解耦、上游遗留清理与测试套件纳管 ────────────
 test('Issue #62 (1): base.css 提取共享布局密度/层级令牌，components.css 承载跨主题结构层，且全站 4 份 CSS 花括号严格配平', () => {
-  const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   const baseCss = fs.readFileSync(path.join(repoRoot, 'public/styles/base.css'), 'utf8');
   const compCss = fs.readFileSync(path.join(repoRoot, 'public/styles/components.css'), 'utf8');
   const lgCss = fs.readFileSync(path.join(repoRoot, 'public/styles/liquid-glass.css'), 'utf8');
@@ -526,7 +529,7 @@ test('Issue #62 (1): base.css 提取共享布局密度/层级令牌，components
 });
 
 test('Issue #62 (2): 退役无引用死文件 src/preset-prompt.js、清理孤儿 DOM 查询与孤儿 CSS #id 规则，并收敛用户可见 DSH 遗留日志文案', () => {
-  const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   assert.equal(
     fs.existsSync(path.join(repoRoot, 'src/preset-prompt.js')),
     false,
@@ -576,7 +579,7 @@ test('Issue #62 (2): 退役无引用死文件 src/preset-prompt.js、清理孤�
 });
 
 test('Issue #62 (3): src/core/session-router.test.mjs 正式纳入 npm test CI 门禁，且主题分支绝不拦截业务保存接口', () => {
-  const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
   assert.ok(
     pkg.scripts.test.includes('src/core/session-router.test.mjs'),

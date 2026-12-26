@@ -13,6 +13,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { parseTestSuiteList, runTestSuitePool } from './run-tests.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -122,22 +123,39 @@ const LINE_BUDGET_RULES = [
   { rel: 'src/extensions-loader.js', maxExclusive: 2000 },
   { rel: 'src/bridge/mux-and-notice-runtime.js', maxExclusive: 2000 },
   { rel: 'src/bridge/wake-prompt-and-scheduler.js', maxExclusive: 2450 },
-  { rel: 'src/client-ls-runner.js', maxExclusive: 2850 },
+  { rel: 'src/client-ls-runner.js', maxExclusive: 1800 },
+  { rel: 'src/whale-wechat-adapter.js', maxExclusive: 2250 },
+  { rel: 'src/trpg-dice.js', maxExclusive: 2200 },
+  { rel: 'src/tabletop-games.js', maxExclusive: 1900 },
+  { rel: 'src/external-chat-backend.js', maxExclusive: 2300 },
   { rel: 'src/mcp-onebot-safe.js', maxExclusive: 2400 },
   { rel: 'src/onebot-client.js', maxExclusive: 2150 },
   { rel: 'src/routes/social-v2-core.js', maxExclusive: 1200 },
   { rel: 'src/routes/social-v2-wake-and-wait.js', maxExclusive: 2150 },
   { rel: 'src/routes/social-v2-media.js', maxExclusive: 1750 },
-  { rel: 'src/routes/console-admin.js', maxExclusive: 2100 },
+  { rel: 'src/routes/console-admin.js', maxExclusive: 1900 },
+  { rel: 'src/routes/slang-admin-routes.js', maxExclusive: 800 },
+  { rel: 'src/slang-packs.js', maxExclusive: 800 },
   { rel: 'src/agy-client.js', maxExclusive: 2600 },
-  { rel: 'src/memory-sqlite.js', maxExclusive: 3450 },
+  { rel: 'src/bili-client.js', maxExclusive: 2750 },
+  { rel: 'src/douyin-cdp.js', maxExclusive: 1850 },
+  { rel: 'src/remote-task-runner.js', maxExclusive: 2400 },
+  { rel: 'src/bridge/incoming-command-and-chat-handler.js', maxExclusive: 1300 },
+  { rel: 'src/memory-sqlite.js', maxExclusive: 2000 },
   { rel: 'public/console.html', maxExclusive: 1150 },
-  { rel: 'public/views/router.js', maxExclusive: 3150 },
+  { rel: 'public/views/router.js', maxExclusive: 1850 },
+  { rel: 'public/views/persona.js', maxExclusive: 2400 },
+  { rel: 'public/views/persona-companion-and-pet.js', maxExclusive: 1600 },
+  { rel: 'public/views/onboarding.js', maxExclusive: 1900 },
+  { rel: 'public/views/market.js', maxExclusive: 2650 },
   { rel: 'public/views/memory.js', maxExclusive: 2500 },
   { rel: 'public/views/liquid-glass.js', maxExclusive: 2800 },
   { rel: 'public/views/social-v2.js', maxExclusive: 2500 },
   { rel: 'public/views/updater-shared.js', maxExclusive: 2200 },
-  { rel: 'public/styles/liquid-glass.css', maxInclusive: 9000 },
+  { rel: 'public/styles/components.css', maxInclusive: 3500 },
+  { rel: 'public/styles/components-market-and-views.css', maxInclusive: 2500 },
+  { rel: 'public/styles/liquid-glass.css', maxInclusive: 4200 },
+  { rel: 'public/styles/liquid-glass-dark.css', maxInclusive: 3200 },
 ];
 
 for (const rule of LINE_BUDGET_RULES) {
@@ -154,6 +172,24 @@ for (const rule of LINE_BUDGET_RULES) {
 }
 console.log(`[check-all]    架构行数护栏通过（${LINE_BUDGET_RULES.length} 个核心巨型文件均在预算内）`);
 
+// 源码文本耦合测试水位护栏（只减不增：精确识别 readFileSync 参数中直接读取 src/ 或 public/ 源码的测试）
+const MAX_SOURCE_COUPLED_TESTS = 52;
+const allTestScripts = fs.readdirSync(path.join(ROOT, 'scripts'))
+  .filter((f) => /^test-.*\.mjs$/.test(f));
+let sourceCoupledTestCount = 0;
+const READ_SRC_CALL_RE = /readFileSync\s*\([^)\n]*(?:src\/|public\/|['"]src['"]|['"]public['"])/m;
+for (const fname of allTestScripts) {
+  const txt = fs.readFileSync(path.join(ROOT, 'scripts', fname), 'utf8');
+  if (READ_SRC_CALL_RE.test(txt)) {
+    sourceCoupledTestCount += 1;
+  }
+}
+if (sourceCoupledTestCount > MAX_SOURCE_COUPLED_TESTS) {
+  console.error(`[check-all] ❌ 源码耦合测试数量超标: 当前 ${sourceCoupledTestCount}/${allTestScripts.length} 个（水位上限 <= ${MAX_SOURCE_COUPLED_TESTS}），新增测试请改写为纯行为断言！`);
+  process.exit(1);
+}
+console.log(`[check-all]    测试解耦水位通过（源码耦合测试 ${sourceCoupledTestCount}/${allTestScripts.length}，上限 <= ${MAX_SOURCE_COUPLED_TESTS}）`);
+
 if (syntaxOnly) {
   process.exit(0);
 }
@@ -166,39 +202,17 @@ let res = spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'privacy-scan.
 });
 if (res.status !== 0) process.exit(res.status || 1);
 
-console.log(`[check-all] 3/4 全量单元测试 (npm test, 并发=${TEST_CONCURRENCY})...`);
+console.log(`[check-all] 3/4 全量单元测试 (npm test, 并发=${serialMode ? 1 : TEST_CONCURRENCY})...`);
 const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-const testCmd = String(pkg.scripts?.test || '');
-const testFiles = testCmd.split('&&').map((s) => s.trim()).filter(Boolean);
-
-if (serialMode) {
-  for (const cmd of testFiles) {
-    const parts = cmd.split(/\s+/);
-    const args = parts[0] === 'node' ? parts.slice(1) : parts;
-    const r = spawnSync(process.execPath, args, { cwd: ROOT, stdio: 'inherit', windowsHide: true });
-    if (r.status !== 0) process.exit(r.status || 1);
-  }
-} else {
-  let doneCount = 0;
-  const testT0 = performance.now();
-  const allTestsOk = await runPool(testFiles, TEST_CONCURRENCY, async (cmd) => {
-    const parts = cmd.split(/\s+/);
-    const args = parts[0] === 'node' ? parts.slice(1) : parts;
-    const label = args[args.length - 1] || cmd;
-    const r = await runNodeAsync(args);
-    doneCount += 1;
-    if (r.code !== 0) {
-      console.error(`\n[check-all] ❌ 测试失败 [${doneCount}/${testFiles.length}] ${label} (${r.elapsedMs}ms):`);
-      if (r.stdout) process.stdout.write(r.stdout);
-      if (r.stderr) process.stderr.write(r.stderr);
-      return false;
-    }
-    console.log(`[check-all]    ✔ [${doneCount}/${testFiles.length}] ${label} (${r.elapsedMs}ms)`);
-    return true;
-  });
-  if (!allTestsOk) process.exit(1);
-  console.log(`[check-all]    全部 ${testFiles.length} 组测试通过（总耗时 ${(Math.round((performance.now() - testT0) / 100) / 10)}s）`);
-}
+const testFiles = parseTestSuiteList(String(pkg.scripts?.test || ''));
+const poolRes = await runTestSuitePool(testFiles, {
+  rootDir: ROOT,
+  concurrency: TEST_CONCURRENCY,
+  serial: serialMode,
+  logPrefix: '[check-all]',
+});
+if (!poolRes.ok) process.exit(1);
+console.log(`[check-all]    全部 ${poolRes.total} 组测试通过（总耗时 ${(poolRes.elapsedMs / 1000).toFixed(1)}s）`);
 
 console.log('[check-all] 4/4 离线回放评测 (eval:replay)...');
 res = spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'prompt-replay-eval.mjs')], {

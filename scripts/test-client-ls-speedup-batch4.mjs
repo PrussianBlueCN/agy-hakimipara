@@ -208,7 +208,7 @@ test('Batch4-1: 免 CLI 备用空会话预建池（Standby Cascade Pool）在第
     // The v4 session writer can still be renaming a snapshot at turn/end.
     await client.flushStateAsync();
   } finally {
-    await fs.promises.rm(tmpHome, { recursive: true, force: true });
+    await fs.promises.rm(tmpHome, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
   }
 });
 
@@ -357,7 +357,7 @@ test('Batch4-2: CreateConversation 与 UpdateConversation 全链路共享 501 �
     assert.equal(cachedCfg?.resolvedModelId, 'gemini-4-hydrogen-low');
     assert.equal(modelCatalogCalls, 1);
   } finally {
-    await fs.promises.rm(tmpHome, { recursive: true, force: true });
+    await fs.promises.rm(tmpHome, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
   }
 });
 
@@ -464,7 +464,7 @@ test('Batch4-4: ensureClientLsSlimMcpConfigSynced 自动迁移老环境 mcp_conf
     const secondSync = ensureClientLsSlimMcpConfigSynced({ homeDir: tmpHome });
     assert.equal(secondSync.patchedPaths.length, 0, '已补齐的配置再次扫描必须零写盘幂等');
   } finally {
-    await fs.promises.rm(tmpHome, { recursive: true, force: true });
+    await fs.promises.rm(tmpHome, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
   }
 });
 

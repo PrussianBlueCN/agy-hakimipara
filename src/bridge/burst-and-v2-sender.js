@@ -10,6 +10,41 @@ import {
   stripKaomojiPlaceholders,
   stripKaomojiFromText,
 } from '../kaomoji-lib.js';
+import {
+  downgradeQqFacesForPlain,
+  isQqFaceEnabled,
+  normalizeQqFaceConfig,
+  parseQqFaceSegments,
+} from '../qq-faces.js';
+
+function buildOutboundFaceOrTextSegments(escapedText, cfg, targetKey) {
+  const faceCfg = normalizeQqFaceConfig(cfg?.socialV2?.qqFace);
+  if (isQqFaceEnabled(cfg, targetKey)) {
+    const parsed = parseQqFaceSegments(escapedText, {
+      mode: 'qq',
+      maxPerBubble: faceCfg.maxPerBubble,
+      nonQqFallback: faceCfg.nonQqFallback,
+    });
+    if (parsed.hasFace) {
+      return { segments: parsed.segments, visibleText: parsed.plainText };
+    }
+    if (parsed.downgradedCount > 0 || parsed.invalidCount > 0) {
+      return {
+        segments: [{ type: 'text', data: { text: parsed.plainText } }],
+        visibleText: parsed.plainText,
+      };
+    }
+    return {
+      segments: [{ type: 'text', data: { text: escapedText } }],
+      visibleText: escapedText,
+    };
+  }
+  const plain = downgradeQqFacesForPlain(escapedText, faceCfg.nonQqFallback);
+  return {
+    segments: [{ type: 'text', data: { text: plain } }],
+    visibleText: plain,
+  };
+}
 
 function splitDenseParagraphForMobile(line, { triggerLen = 72, minChunkLen = 42, minTailLen = 18 } = {}) {
   const clean = String(line ?? '').replace(/[ \t]{2,}/g, ' ').trim();
@@ -357,8 +392,10 @@ export function createBurstAndV2Sender({
       sendChain = sendChain
         .then(async () => {
           assertSendAllowed();
-          if (kind === 'private') await withTimeout(getBotForKey(key).sendPrivateMessage(Number(id), text(escapeCqText(msg))), SEND_TIMEOUT_MS, `QQ发送 ${kind}:${id}`);
-          else await withTimeout(getBotForKey(key).sendGroupMessage(Number(id), text(escapeCqText(msg))), SEND_TIMEOUT_MS, `QQ发送 ${kind}:${id}`);
+          const faceOut = buildOutboundFaceOrTextSegments(escapeCqText(msg), getCfg(), key);
+          const outSegs = faceOut.segments.length ? faceOut.segments : text('');
+          if (kind === 'private') await withTimeout(getBotForKey(key).sendPrivateMessage(Number(id), outSegs), SEND_TIMEOUT_MS, `QQ发送 ${kind}:${id}`);
+          else await withTimeout(getBotForKey(key).sendGroupMessage(Number(id), outSegs), SEND_TIMEOUT_MS, `QQ发送 ${kind}:${id}`);
           sent.push(msg);
         })
         .catch((error) => {
@@ -374,7 +411,7 @@ export function createBurstAndV2Sender({
     return rememberSendChain(key, sendChain).then(() => sent);
   }
 
-  async function onebotSend(kind, id, message, replyToMessageId, atUserId = null, sessionKey = '') {
+  async function onebotSend(kind, id, message, replyToMessageId, atUserId = null, sessionKey = '', onTextAck, index) {
     const cfg = getCfg();
     const segments = [];
     if (replyToMessageId !== undefined && replyToMessageId !== null && String(replyToMessageId).trim() !== '') {
@@ -413,11 +450,20 @@ export function createBurstAndV2Sender({
       log(`发送内容包含会话令牌，已阻止发送 (${kind}:${id})`);
       throw new Error('发送内容包含会话令牌，已阻止发送');
     }
-    segments.push({ type: 'text', data: { text: escapeCqText(rawMessage) } });
+    const escapedVisible = escapeCqText(rawMessage);
+    const targetKeyForFace = sessionKey || `${kind}:${id}`;
+    const faceOut = buildOutboundFaceOrTextSegments(escapedVisible, cfg, targetKeyForFace);
+    const visible = faceOut.visibleText;
+    for (const seg of faceOut.segments) segments.push(seg);
     const action = kind === 'private' ? 'send_private_msg' : 'send_group_msg';
     const params = kind === 'private' ? { user_id: Number(id), message: segments } : { group_id: Number(id), message: segments };
     const targetBot = sessionKey ? getBotForKey(sessionKey) : getBotForKey(`${kind}:${id}`);
-    return await targetBot.call(action, params, { timeoutMs: 20000 });
+    const result = await targetBot.call(action, params, { timeoutMs: 20000 });
+    if (onTextAck && kind === 'private' && sessionKey === 'qq:private:' + id) {
+      // Only confirm the actual visible body, after all formatting and filtering.
+      try { onTextAck(index, visible, result?.message_id == null ? null : String(result.message_id)); } catch {}
+    }
+    return result;
   }
 
   function sendMessagesV2(key, messages, delays, replyToMessageId, atUserId = null, opts = null) {
@@ -473,18 +519,23 @@ export function createBurstAndV2Sender({
       const useReply = i === 0 ? replyToMessageId : null;
       const useAt = i === 0 ? atUserId : null;
       assertSendAllowed();
+      const isQqGroup = kind === 'group' && (!partsV2.platform || partsV2.platform === 'qq');
+      const fwdMode = String(opts?.forwardMode || 'auto').trim().toLowerCase();
+      const shouldPackForward = fwdMode === 'force'
+        ? true
+        : (fwdMode === 'never' ? false : shouldPackLongForward(msg, cfg.socialV2?.longForward));
       if (
-        kind === 'group'
+        isQqGroup
         && !useReply
         && !useAt
         && messages.length === 1
-        && shouldPackLongForward(msg, cfg.socialV2?.longForward)
+        && shouldPackForward
       ) {
         const packed = await trySendGroupForward(id, redactKnownTokensOnly(msg), key);
         if (packed) return null;
         assertSendAllowed();
       }
-      const sendRes = await onebotSend(kind, id, msg, useReply, useAt, key);
+      const sendRes = await onebotSend(kind, id, msg, useReply, useAt, key, opts?.onTextAck, i);
       const msgIdStr = sendRes?.message_id != null ? String(sendRes.message_id) : null;
       if (msgIdStr) rememberSelfSentMessageId(key, msgIdStr);
       return msgIdStr;
@@ -514,23 +565,33 @@ export function createBurstAndV2Sender({
         ? { key, plan, floor: Math.max(350, Math.ceil(Number(cfg.sendDelayMs ?? 300))), queued: false, expedite: null }
         : null;
       const tailStep = firstStep.then(() => runInActiveSendChain(activeKey, async () => {
-        if (firstError) return;
-        for (let i = 1; i < messages.length; i++) {
-          const gap = i - 1 < delays.length ? Number(delays[i - 1]) : 0;
-          if (gap > 0) await waitTailGap(tail, i - 1, gap);
-          try {
-            const msgIdStr = await sendSingleBubble(messages[i], i);
-            await opts?.onTailBubbleSent?.(messages[i], msgIdStr, i);
-          } catch (error) {
-            handleSendFailure(error);
-            await opts?.onTailBubbleFailed?.(error, messages[i], i);
+        try {
+          if (firstError) return;
+          for (let i = 1; i < messages.length; i++) {
+            const gap = i - 1 < delays.length ? Number(delays[i - 1]) : 0;
+            if (gap > 0) await waitTailGap(tail, i - 1, gap);
+            try {
+              const msgIdStr = await sendSingleBubble(messages[i], i);
+              await opts?.onTailBubbleSent?.(messages[i], msgIdStr, i);
+            } catch (error) {
+              handleSendFailure(error);
+              await opts?.onTailBubbleFailed?.(error, messages[i], i);
+            }
           }
-        }
-        if (typeof opts?.afterTail === 'function') {
-          try {
-            await opts.afterTail();
-          } catch (error) {
-            log(`QQ 尾随动作失败 (${key}):`, error?.message ?? error);
+          if (typeof opts?.afterTail === 'function') {
+            try {
+              await opts.afterTail();
+            } catch (error) {
+              log(`QQ 尾随动作失败 (${key}):`, error?.message ?? error);
+            }
+          }
+        } finally {
+          if (typeof opts?.onTailFinish === 'function') {
+            try {
+              await opts.onTailFinish();
+            } catch (error) {
+              log(`QQ 尾随完成回调失败 (${key}):`, error?.message ?? error);
+            }
           }
         }
       }));

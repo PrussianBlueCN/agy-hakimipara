@@ -1,8 +1,8 @@
-# 🐾 AGY哈基米控制台 · HAKIMI☆PARA (`agy-hakimipara`) ![Version](https://img.shields.io/badge/version-v4.0.3-blue)
+# 🐾 AGY哈基米控制台 · HAKIMI☆PARA (`agy-hakimipara`) ![Version](https://img.shields.io/badge/version-v4.8.1-blue)
 
 <p align="left">
   <img src="assets/author-avatar.jpg" width="76" height="76" alt="Bilibili 陆嘉静" style="border-radius:16px;vertical-align:middle;margin-right:12px" />
-  <b>作者：Bilibili 陆嘉静 · 当前版本：v4.0.3</b>
+  <b>作者：Bilibili 陆嘉静 · 当前版本：v4.8.1</b>
 </p>
 
 > **在 Google Antigravity 客户端里开一座哈基米乐园（HAKIMI☆PARA）**  
@@ -10,8 +10,13 @@
 
 ---
 
+## Discord 和 Telegram Bot
+
+在控制台「接入与频道」中分别打开「Telegram 接入」或「Discord 接入」，支持白名单私聊、群聊和分话题文本回复。参见[接入和排错说明](docs/chat-bots.md)。
+
 ## ✨ 项目亮点
 
+- **🎲 海豹兼容 0-Token 跑团骰娘底座 & 短局群聊桌游状态机（v4.1.1-beta.3）**：内置零模型消耗真随机骰点核心，完整兼容海豹 JSON/YAML `.draw` 权重牌堆、`.pc` 跨群多角色卡与 `.st export` 导卡串、`.sn` 自动群名片、`.rav` 双人对抗与 `@代骰`、`.init next` 先攻推进及 `.log` 跑团日志多格式导出（TXT / 海豹染色 JSON / HTML）；同时基于「入座玩家分流 + 15 分钟自动散桌 + 跨重启快照恢复」架构内置 **海龟汤（50 汤双模裁判）、谁是卧底（120 组词对 0-Token 状态机）与数字炸弹**，未入座群友水群 100% 零打扰。
 - **🧩 原生 Antigravity 客户端插件（免装 CLI 开箱即用）**：安装后直接在 Antigravity 右侧辅助面板（Sidecar Aux Pane）打开完整可视化控制台，**直接调用客户端内置 Language Server 引擎推理，无需额外安装外部 `agy` CLI**；同时保留 `auto / client-ls / agy-cli` 双引擎自由切换，客户端关闭时也可挂后台 CLI 独立运行。
 - **🔌 标准 OneBot v11 全协议适配**：纯 Node.js 原生实现 RFC 6455 正向 WebSocket、反向 WebSocket（推荐，零端口配置）与 HTTP API 混合通道，支持在线测试连通性与一键免重启热切换。
 - **🧭 三步可视化接入向导**：内置 NapCatQQ、OpenQQ、SnowLuma、LLOneBot、Lagrange.OneBot 预设卡片、本机配置文件一键导入令牌、反向 WS 地址一键复制、连通性实时诊断，以及**一键拉取群列表/好友列表勾选白名单与主人 QQ**，告别手改 `config.json`。
@@ -149,8 +154,11 @@ npm start
 在「访问与安全 → 远程派活」选取 AGY 返回的模型 ID 和推理强度。带强度后缀的模型仅显示清单中存在的组合。旧配置和单次命令的 pro、flash、flash_lite 仍兼容，按当前清单解析。清单来自当前订阅账号。
 
 - 远程派活仅使用 AGY 账号订阅，独立保存 `remoteTask.model` 和 `remoteTask.effort`。主对话的额度策略只影响聊天。订阅限流、不可用或登录失效时，派活停止，不会调用 Gemini API。派活与聊天共享订阅计数、订阅冷却和并发限制。
-- 管理员用 `/agy 任务内容` 发起，`/agy-status` 查进度，`#答 D1 1` 确认，`/agy-cancel T1` 取消。CLI 在数据目录下的 `remote-workspace` 工作，使用独立会话，沿用 CLI 权限限制。工作目录本身不提供系统级隔离。仅授权可信管理员。
-- QQ 上使用 `/agy --file 生成一份可离线打开的九九乘法表 HTML`，机器人会把一个成品附件传回原私聊或原群。群文件对群成员可见。普通 `/agy` 仍回复文字。需要 AGY CLI 和 OneBot 的 `upload_private_file` 或 `upload_group_file` 权限。
+- QQ 主人和远程任务白名单成员可以用 `/agyhelp` 查看指令速查，`/agy 帮助` 和 `/agy help` 打开同一份帮助。普通管理员不会因此获得服务器权限。
+- `/agy 任务内容` 总是新开对话。接着做时直接引用机器人发的任务回执或结果，运行中的补充会排队。没有常驻的工作模式，普通聊天不会交给远程任务。CLI 在数据目录下的 `remote-workspace` 工作，工作目录本身不提供系统级隔离。
+- 消息刷远后，发 `/agy resume`。机器人会把你在当前聊天里最近可续接的对话逐条发来，直接引用其中一条说出要求即可。控制台可设置 `remoteTask.resumeCount` 为 3、4 或 5，默认 4。同一段对话始终用同一个编号，默认在最近 24 小时内可续接。
+- `/agy resumeT1` 单独找回 T1，不执行任务。知道编号时也可直接发 `/agy T1 加个封面`。用 `/agy 状态` 查进度，`/答 D1 1` 回复问题 D1 的第一项，`/agy 取消 T1` 停止 T1 正在运行和排队的任务。已完成的文件修改不会自动撤销。
+- 生成周报、表格等明确成品时，机器人会把成品附件发回原私聊或原群。查日志、改代码只回文字，交付意图不清时会先询问。仍可用 `/agy --file 生成一份 HTML 日历` 明确要求附件。群文件对群成员可见。需要 AGY CLI 和 OneBot 的 `upload_private_file` 或 `upload_group_file` 权限。
 - 附件任务使用独立临时目录，结束后清理。每次限一个不超过 10 MiB 的文件，支持 HTML、PDF、DOCX、XLSX、PPTX、CSV、TXT、MD、PNG、JPG、JPEG、WebP、GIF、MP3、WAV 和 MP4。上传未获确认时先检查 QQ，系统不会自动重发。敏感字串检查无法覆盖压缩文档或图片内的内容，请勿要求生成含隐私信息的群文件。
 - CLI 通过结构化响应请求确认，桥接校验任务权限并将结果交还同一进程。跨会话发送会进入管理员审批。任务已有输出或工具操作时停止自动重试。单次任务可能包含多次模型请求。
 - 运行 `node scripts/test-remote-task-cli.mjs` 验证仅订阅执行、密钥隔离、确认、取消和控制台模型校验。测试使用模拟进程。

@@ -1,4 +1,17 @@
 import crypto from 'node:crypto';
+import { isBuiltinStickerEntry, isSamePlatformGroupScope } from '../sticker-lib.js';
+import { computeImageDHashDetailed, computeImageDHashDetailedAsync, hammingDistanceHex } from '../sticker-ops.js';
+import { resolveFfmpeg, syncLiveFfmpegPathFromDisk } from '../voice-core.js';
+
+const SYNC_BACKFILL_CAP = 6;
+const BG_BACKFILL_CAP = 24;
+
+function isPixelTrustedStickerHash(entry) {
+  if (!entry?.dhash || !/^[0-9a-f]{16}$/i.test(String(entry.dhash))) return false;
+  if (Number(entry.dhashVer) >= 2) return true;
+  const ref = `${entry.url || ''} ${entry.id || ''}`;
+  return /\.(?:png|gif|bmp)(?:\?|#|$)/i.test(ref);
+}
 
 export function createStickerCollectAndNotesRuntime({
   USER_STICKERS_DIR,
@@ -32,9 +45,13 @@ export function createStickerCollectAndNotesRuntime({
   compressImageForSticker,
   computeImageDHash,
   computeImageDHashAsync,
+  readStickerImageBuffer = null,
   shouldForkScopedSticker,
   log,
 }) {
+  const inFlightCollects = new Map();
+  let bgBackfillRunning = false;
+
   // 更新本地 AI 认知（含义/标签/用法）。
   function applyStickerNoteV2(stickerId, note, tags, usage, currentKey = '') {
     const stickerEntries = getStickerEntries();
@@ -102,6 +119,12 @@ export function createStickerCollectAndNotesRuntime({
     const cleanTags = rawTags.map((t) => String(t ?? '').trim().slice(0, 20)).filter(Boolean).slice(0, 12);
     const maxRemarkChars = Math.max(1, Number(cfg.socialV2?.sticker?.collect?.maxRemarkChars) || 20);
     const cleanRemark = String(opts.remark ?? '').trim().slice(0, maxRemarkChars);
+    const cleanUsage = typeof opts.usage === 'string' ? opts.usage.trim().slice(0, 200) : '';
+    const recordCollectionNotes = (id) => {
+      if (cleanRemark || cleanTags.length || cleanUsage) {
+        applyStickerNoteV2(id, cleanRemark || undefined, cleanTags.length ? cleanTags : undefined, cleanUsage || undefined, key);
+      }
+    };
 
     const assertSendAllowed = captureSendGuard(key, { ai: true, explicitAllow: Boolean(primaryUrl) });
     const st = getSocialV2State(key);
@@ -163,7 +186,12 @@ export function createStickerCollectAndNotesRuntime({
       if (!rawBuf) throw new Error('无法获取该表情的图片源');
     }
 
-    const ffmpegPath = process.env.FFMPEG_PATH || cfg.socialV2?.voice?.ffmpegPath || null;
+    const liveFfmpegFromCfg = syncLiveFfmpegPathFromDisk(cfg);
+    const extraRoot = String(cfg?.wechat?.whaleWebhook?.managedLauncher?.installDir || '').trim();
+    const ffmpegPath = resolveFfmpeg({
+      ffmpegPath: process.env.FFMPEG_PATH || liveFfmpegFromCfg || cfg.socialV2?.voice?.ffmpegPath || null,
+      extraRoots: extraRoot ? [extraRoot] : [],
+    }) || null;
     const comp = await compressImageForSticker(rawBuf, {
       maxBytes: 900 * 1024,
       maxEdge: customEdge || 512,
@@ -176,6 +204,172 @@ export function createStickerCollectAndNotesRuntime({
     }
 
     assertSendAllowed();
+    const collectionScope = key ? normalizeNoteScope(key) : 'global';
+    const rawMd5 = crypto.createHash('md5').update(rawBuf).digest('hex').toUpperCase();
+    const inflightKey = `${collectionScope}::${rawMd5}`;
+    if (opts.forceDuplicate !== true && inFlightCollects.has(inflightKey)) {
+      const sharedRes = await inFlightCollects.get(inflightKey).catch(() => null);
+      if (sharedRes?.emojiId) {
+        recordCollectionNotes(sharedRes.emojiId);
+        const latestShared = findSticker(getStickerEntries(), sharedRes.emojiId) || sharedRes.entry;
+        return {
+          ...sharedRes,
+          entry: stickerForScope(latestShared, key),
+          remark: cleanRemark,
+          via: 'dedup_inflight',
+          deduplicated: true,
+          duplicateOf: sharedRes.emojiId,
+          matchReason: 'inflight_md5_exact',
+          matchDistance: 0,
+        };
+      }
+    }
+
+    const finalizeCollect = async () => {
+    const imgMd5 = comp.buffer === rawBuf
+      ? rawMd5
+      : crypto.createHash('md5').update(comp.buffer).digest('hex').toUpperCase();
+
+    const hashDetailed = async (buf) => {
+      try {
+        if (typeof computeImageDHashDetailedAsync === 'function' && !computeImageDHashAsync?.__isCustomMock) {
+          return await computeImageDHashDetailedAsync(buf, { ffmpegPath: ffmpegPath || '' });
+        }
+        const h = typeof computeImageDHashAsync === 'function'
+          ? (await computeImageDHashAsync(buf, { ffmpegPath: ffmpegPath || '' })) || ''
+          : (typeof computeImageDHash === 'function' ? computeImageDHash(buf, { ffmpegPath: ffmpegPath || '' }) : computeImageDHashDetailed(buf, { ffmpegPath: ffmpegPath || '' }).hash) || '';
+        return { hash: h, pixelDecoded: Boolean(h) };
+      } catch {
+        return { hash: '', pixelDecoded: false };
+      }
+    };
+    const imgHashInfo = await hashDetailed(comp.buffer);
+    const imgDhash = imgHashInfo.hash;
+    const rawHashInfo = comp.buffer === rawBuf ? imgHashInfo : await hashDetailed(rawBuf);
+    const rawDhash = rawHashInfo.hash;
+
+    // ── 前置查重（拦截 QQ add_custom_face 重复上传与跨压缩格式撞车） ──
+    if (opts.forceDuplicate !== true) {
+      if (typeof syncStickerLibrary === 'function') {
+        await syncStickerLibrary(false).catch(() => null);
+      }
+      const shareAcrossGroups = cfg.socialV2?.sticker?.collect?.shareAcrossGroups === true;
+      const isGroupScope = collectionScope.startsWith('group:') || collectionScope.startsWith('wechat:group:');
+      const parsedMaxDist = Number(opts.maxDistance ?? cfg.socialV2?.sticker?.collect?.dedupMaxDistance);
+      const dedupThreshold = Math.min(16, Math.max(0, Math.round(Number.isFinite(parsedMaxDist) ? parsedMaxDist : 6)));
+      const isEligiblePreDedupEntry = (e) => {
+        if (!e || e.disabled === true || isBuiltinStickerEntry(e)) return false;
+        const esc = getStickerPrivacyScope(e);
+        if (esc === collectionScope) return true;
+        if (!isGroupScope && esc === 'global') return true;
+        if (isGroupScope && shareAcrossGroups && (esc === 'global' || isSamePlatformGroupScope(esc, key))) return true;
+        return false;
+      };
+      const matchPreDedupCandidate = (e) => {
+        const emd5 = String(e?.md5 || '').trim().toUpperCase();
+        if (emd5 && (emd5 === imgMd5 || emd5 === rawMd5)) {
+          return { entry: e, reason: 'md5_exact', distance: 0 };
+        }
+        if (isPixelTrustedStickerHash(e)) {
+          const d1 = imgDhash ? hammingDistanceHex(imgDhash, e.dhash) : 64;
+          const d2 = (rawDhash && rawDhash !== imgDhash) ? hammingDistanceHex(rawDhash, e.dhash) : 64;
+          const dist = Math.min(d1, d2);
+          if (dist <= dedupThreshold) {
+            return { entry: e, reason: dist === 0 ? 'dhash_exact' : 'dhash_similar', distance: dist };
+          }
+        }
+        return null;
+      };
+
+      const preCandidates = (getStickerEntries() || []).filter(isEligiblePreDedupEntry);
+      let dupMatch = null;
+      for (const cand of preCandidates) {
+        dupMatch = matchPreDedupCandidate(cand);
+        if (dupMatch) break;
+      }
+
+      if (!dupMatch && typeof readStickerImageBuffer === 'function') {
+        const allPendingBackfill = preCandidates
+          .filter((e) => e.url && (!e.dhash || !isPixelTrustedStickerHash(e)));
+        const backfillTargets = allPendingBackfill.slice(0, SYNC_BACKFILL_CAP);
+        const backfillOne = async (target) => {
+          const media = await readStickerImageBuffer(target);
+          if (!media?.buffer || !Buffer.isBuffer(media.buffer)) return null;
+          const bfMd5 = target.md5 || crypto.createHash('md5').update(media.buffer).digest('hex').toUpperCase();
+          const bfInfo = await computeImageDHashDetailedAsync(media.buffer, { ffmpegPath: ffmpegPath || '' });
+          if (!bfInfo.hash) return null;
+          return {
+            ...target,
+            md5: bfMd5,
+            dhash: bfInfo.hash,
+            ...(bfInfo.pixelDecoded ? { dhashVer: 2 } : {}),
+          };
+        };
+        if (backfillTargets.length > 0) {
+          const patchById = new Map();
+          for (const target of backfillTargets) {
+            try {
+              const upgraded = await backfillOne(target);
+              if (!upgraded) continue;
+              patchById.set(target.id, upgraded);
+              const hit = matchPreDedupCandidate(upgraded);
+              if (hit) {
+                dupMatch = hit;
+                break;
+              }
+            } catch {}
+          }
+          if (patchById.size > 0) {
+            setStickerEntries((getStickerEntries() || []).map((e) => (e && patchById.has(e.id) ? patchById.get(e.id) : e)));
+            saveStickerStoreSafe();
+          }
+        }
+        const deferredTargets = allPendingBackfill.slice(SYNC_BACKFILL_CAP, SYNC_BACKFILL_CAP + BG_BACKFILL_CAP);
+        if (!dupMatch && deferredTargets.length > 0 && !bgBackfillRunning) {
+          bgBackfillRunning = true;
+          setImmediate(async () => {
+            try {
+              const bgPatches = new Map();
+              for (const item of deferredTargets) {
+                try {
+                  const up = await backfillOne(item);
+                  if (up) bgPatches.set(item.id, up);
+                } catch {}
+              }
+              if (bgPatches.size > 0) {
+                setStickerEntries((getStickerEntries() || []).map((e) => (e && bgPatches.has(e.id) ? { ...e, ...bgPatches.get(e.id) } : e)));
+                saveStickerStoreSafe();
+              }
+            } finally {
+              bgBackfillRunning = false;
+            }
+          });
+        }
+      }
+
+      if (dupMatch?.entry?.id) {
+        const dupId = dupMatch.entry.id;
+        const dupScope = getStickerPrivacyScope(dupMatch.entry);
+        if (dupScope === collectionScope || (!dupMatch.entry.localNote && !dupMatch.entry.desc)) {
+          recordCollectionNotes(dupId);
+        }
+        log(`[sticker] 前置查重命中已有库存 ${dupId} (${dupMatch.reason}, dist=${dupMatch.distance})，跳过重复上传收藏`);
+        const latestDup = findSticker(getStickerEntries(), dupId) || dupMatch.entry;
+        return {
+          emojiId: dupId,
+          entry: stickerForScope(latestDup, key),
+          remark: cleanRemark,
+          compressed: Boolean(comp.compressed),
+          compressNote: comp.note || '',
+          via: 'dedup_existing',
+          deduplicated: true,
+          duplicateOf: dupId,
+          matchReason: dupMatch.reason,
+          matchDistance: dupMatch.distance,
+        };
+      }
+    }
+
     let emojiId = '';
     let storedVia = 'qq_official';
     let officialErrMsg = '';
@@ -206,8 +400,6 @@ export function createStickerCollectAndNotesRuntime({
       }
     };
 
-    const collectionScope = key ? normalizeNoteScope(key) : 'global';
-
     if (emojiId && collectionScope !== 'global') {
       const existingSameId = findSticker(getStickerEntries(), emojiId);
       if (existingSameId) {
@@ -226,13 +418,6 @@ export function createStickerCollectAndNotesRuntime({
 
     if (emojiId) {
       assertSendAllowed();
-      const imgMd5 = crypto.createHash('md5').update(comp.buffer).digest('hex').toUpperCase();
-      let imgDhash = '';
-      try {
-        imgDhash = typeof computeImageDHashAsync === 'function'
-          ? (await computeImageDHashAsync(comp.buffer, { ffmpegPath: ffmpegPath || '' })) || ''
-          : computeImageDHash(comp.buffer, { ffmpegPath: ffmpegPath || '' }) || '';
-      } catch {}
       const currentEntries = getStickerEntries();
       const existingEntry = findSticker(currentEntries, emojiId);
       if (!existingEntry) {
@@ -241,6 +426,7 @@ export function createStickerCollectAndNotesRuntime({
           resId: emojiId,
           md5: imgMd5,
           ...(imgDhash ? { dhash: imgDhash } : {}),
+          ...(imgDhash && imgHashInfo.pixelDecoded ? { dhashVer: 2 } : {}),
           source: 'qq',
           pack: 'qq',
           pendingSync: true,
@@ -257,7 +443,7 @@ export function createStickerCollectAndNotesRuntime({
             ? {
                 ...e,
                 md5: e.md5 || imgMd5,
-                ...(imgDhash && !e.dhash ? { dhash: imgDhash } : {}),
+                ...(imgDhash && (!e.dhash || Number(e.dhashVer) < 2) ? { dhash: imgDhash, ...(imgHashInfo.pixelDecoded ? { dhashVer: 2 } : {}) } : {}),
                 pendingSync: true,
                 ...(collectionScope !== 'global' && !e.collectedScope ? { collectedScope: collectionScope } : {}),
                 ...(collectionScope !== 'global' && (!e.noteScope || e.noteScope === 'global') ? { noteScope: collectionScope } : {}),
@@ -267,12 +453,10 @@ export function createStickerCollectAndNotesRuntime({
         saveStickerStoreSafe();
       }
       stampCollectedScope(emojiId);
-      const synced = await syncStickerLibrary(true, { afterMutation: true });
+      await syncStickerLibrary(true, { afterMutation: true });
       stampCollectedScope(emojiId);
-      if (cleanRemark || cleanTags.length) {
-        applyStickerNoteV2(emojiId, cleanRemark || undefined, cleanTags.length ? cleanTags : undefined, undefined, key);
-      }
-      const entry = findSticker(synced?.entries ?? getStickerEntries(), emojiId) || findSticker(getStickerEntries(), emojiId);
+      recordCollectionNotes(emojiId);
+      const entry = findSticker(getStickerEntries(), emojiId);
       return {
         emojiId,
         entry: stickerForScope(entry, key),
@@ -318,9 +502,7 @@ export function createStickerCollectAndNotesRuntime({
     setStickerEntries(mergeLocalStickersIntoLibrary(getStickerEntries()));
     stampCollectedScope(localId);
     saveStickerStoreSafe();
-    if (cleanRemark || cleanTags.length) {
-      applyStickerNoteV2(localId, cleanRemark || undefined, cleanTags.length ? cleanTags : undefined, undefined, key);
-    }
+    recordCollectionNotes(localId);
     const localEntry = findSticker(getStickerEntries(), localId);
     return {
       emojiId: localId,
@@ -330,6 +512,19 @@ export function createStickerCollectAndNotesRuntime({
       compressNote: comp.note || '',
       via: storedVia,
     };
+    };
+
+    const runPromise = finalizeCollect();
+    if (opts.forceDuplicate !== true) {
+      inFlightCollects.set(inflightKey, runPromise);
+    }
+    try {
+      return await runPromise;
+    } finally {
+      if (inFlightCollects.get(inflightKey) === runPromise) {
+        inFlightCollects.delete(inflightKey);
+      }
+    }
   }
 
   return {

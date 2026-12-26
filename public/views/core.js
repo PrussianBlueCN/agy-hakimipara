@@ -185,6 +185,38 @@ function patchHtmlIfChanged(el, nextHtml) {
 }
 window.patchHtmlIfChanged = patchHtmlIfChanged;
 
+/**
+ * 卡片删除 / 归档 / 状态刷新时保持局部滚动容器与页面视口停留在原位，杜绝列表弹回顶部或整列位移。
+ */
+function withPreservedScroll(targets, mutateFn) {
+  const list = Array.isArray(targets) ? targets : (targets ? [targets] : []);
+  const snapshots = [];
+  for (const item of list) {
+    const el = typeof item === 'string' ? document.getElementById(item) : item;
+    if (el) {
+      snapshots.push({ el, top: Number(el.scrollTop) || 0, left: Number(el.scrollLeft) || 0 });
+    }
+  }
+  const hasWinScroll = typeof window !== 'undefined' && typeof window.scrollTo === 'function';
+  const prevWinX = hasWinScroll ? (Number(window.scrollX ?? window.pageXOffset) || 0) : 0;
+  const prevWinY = hasWinScroll ? (Number(window.scrollY ?? window.pageYOffset) || 0) : 0;
+  const result = typeof mutateFn === 'function' ? mutateFn() : undefined;
+  for (const snap of snapshots) {
+    if (!snap.el || snap.el.isConnected === false) continue;
+    if (snap.top > 0) snap.el.scrollTop = snap.top;
+    if (snap.left > 0) snap.el.scrollLeft = snap.left;
+  }
+  if (hasWinScroll) {
+    const curX = Number(window.scrollX ?? window.pageXOffset) || 0;
+    const curY = Number(window.scrollY ?? window.pageYOffset) || 0;
+    if (Math.abs(curY - prevWinY) > 1 || Math.abs(curX - prevWinX) > 1) {
+      try { window.scrollTo(prevWinX, prevWinY); } catch {}
+    }
+  }
+  return result;
+}
+window.withPreservedScroll = withPreservedScroll;
+
 const __APPLE_EMPTY_ICONS = {
   tray: '<svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 13h4.5l1.5 2.5h4L15.5 13H20"/><path d="M5.4 6h13.2a1.5 1.5 0 0 1 1.46 1.15L21.5 13v5a2 2 0 0 1-2 2h-15a2 2 0 0 1-2-2v-5l1.44-5.85A1.5 1.5 0 0 1 5.4 6Z"/></svg>',
   clock: '<svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5v4.8l3.2 1.9"/></svg>',
@@ -205,10 +237,36 @@ window.renderAppleEmptyState = renderAppleEmptyState;
 function getMcpFrontendTimeoutMs(relPath) {
   if (relPath.startsWith('api/ref-images/studio-preview') || relPath.startsWith('api/ref-images/extract-outfit')) return 190_000;
   if (relPath.startsWith('api/system/update-apply')) return 305_000;
-  if (relPath.startsWith('api/system/update-check') || relPath.includes('codex-generate-image')) return 125_000;
+  if (relPath.startsWith('api/system/update-check') || relPath.includes('codex-generate-image') || relPath.startsWith('api/roles/co-create')) return 125_000;
   if (relPath === 'api/status') return 6_500;
   return 34_000;
 }
+
+// Share pending reads only. Mutations fence reads on both sides of the write.
+const consoleRead = (() => {
+  const pending = new Map();
+  const eligible = /^api\/(?:status|sessions|extensions|generic\/admin\/(?:discord|telegram)(?:\/history)?)$/;
+  return async (path, method, body, retried, send) => {
+    if ((method || 'GET').toUpperCase() !== 'GET') {
+      pending.clear();
+      try { return await send(); } finally { pending.clear(); }
+    }
+    if (retried || body !== undefined || !eligible.test(path)) return send();
+    const side = window.__CAT_SIDECAR__;
+    const scope = [window.__CAT_MCP_APP__, window.__catMcpApiCall, side, side?.bridgePort,
+      side?.consoleToken || safeStorageGet('consoleToken') || safeStorageGet('qq_bridge_console_token')];
+    const hit = pending.get(path);
+    if (hit && scope.every((v, i) => v === hit.scope[i])) {
+      const value = await hit.promise;
+      if (value == null) return value;
+      return typeof structuredClone === 'function' ? structuredClone(value) : JSON.parse(JSON.stringify(value));
+    }
+    const entry = { scope, promise: send() };
+    pending.set(path, entry);
+    try { return await entry.promise; }
+    finally { if (pending.get(path) === entry) pending.delete(path); }
+  };
+})();
 
 async function api(path, method, body, _retried = 0) {
   if (method && typeof method === 'object' && !Array.isArray(method)) {
@@ -224,6 +282,11 @@ async function api(path, method, body, _retried = 0) {
     }
   }
   const relPath = String(path || '').startsWith('/') ? String(path).replace(/^\/+/, '') : String(path || '');
+  const send = () => sendConsoleApi(path, method, body, _retried, relPath);
+  return consoleRead(relPath, method, body, _retried, send);
+}
+
+async function sendConsoleApi(path, method, body, _retried, relPath) {
   // 通道 1：官方 MCP App JSON-RPC 桥接（左侧主栏全屏视图 / Aux Pane MCP 视图，零端口依赖、无视 CSP）
   if (window.__CAT_MCP_APP__ && typeof window.__catMcpApiCall === 'function') {
     const timeoutMs = getMcpFrontendTimeoutMs(relPath);
@@ -327,7 +390,7 @@ var currentConsolePage = 'overview';
 var usageIsFlatPricing = false;
 var obLoadedGroupsMeta = new Map();
 var obLoadedFriendsMeta = new Map();
-var wlSavedState = { ownerQQ: '', groups: new Set(), privates: new Set(), loaded: false };
+var wlSavedState = { ownerQQ: '', adminQQs: new Set(), accessMode: 'whitelist', groupAccessMode: 'whitelist', privateAccessMode: 'whitelist', groups: new Set(), privates: new Set(), denyGroups: new Set(), denyPrivates: new Set(), loaded: false };
 var wlDraftDirty = false;
 var wlContactsAutoFetched = false;
 var cgFormInitialized = false;
@@ -508,7 +571,6 @@ async function refresh() {
       throw new Error(s?.error || '桥接状态获取失败');
     }
     checkConsoleUiFreshness(s?.uiAssetVer, s?.pluginVersion?.version);
-    document.querySelectorAll('#modeRow button').forEach(b => (b.classList.toggle('active', b.dataset.mode === s.mode), b.setAttribute('aria-pressed', String(b.dataset.mode === s.mode))));
     document.getElementById('roleText').textContent = s.role || '无';
     document.getElementById('roleModeText').textContent = s.roleMode === 'silent' ? '静默' : '正常';
     const modeLabel = s.mode === 'reserved' ? '一代仿真模式' : s.mode === 'reserved2' ? '发言模式' : s.mode === 'closed-agent' ? '封闭 Agent' : '聊天模式';
@@ -517,8 +579,6 @@ async function refresh() {
       window.notifyOnebotLiveConnected(Boolean(s?.onebot?.connected));
     }
     document.getElementById('activity').textContent = s.activity || '（空）';
-    const presetSel = document.getElementById('closedPreset');
-    if (presetSel && document.activeElement !== presetSel) presetSel.value = s.closedAgentPreset || '';
   } catch (e) {
     const isMcpTimeout = Boolean(window.__CAT_MCP_APP__ && (e?.isMcpChannelError || /内嵌|MCP|握手超时/i.test(String(e?.message || ''))));
     document.getElementById('statusText').textContent = isMcpTimeout
@@ -532,6 +592,7 @@ async function refreshPresets() {
   try {
     const r = await api('/api/presets');
     const sel = document.getElementById('closedPreset');
+    if (!sel) return;
     sel.innerHTML = '';
     // 空值 = 使用引擎默认预设
     const defOpt = document.createElement('option');
@@ -551,7 +612,7 @@ async function refreshPresets() {
 async function saveMode(mode) {
   // 默认预设留空交由桥接自动匹配；
   // 留空表示使用桥接内置标准预设。
-  const preset = document.getElementById('closedPreset').value || '';
+  const preset = document.getElementById('closedPreset')?.value || '';
   const r = await api('/api/mode', 'POST', { mode, closedAgentPreset: preset });
   if (r.ok) {
     refresh();

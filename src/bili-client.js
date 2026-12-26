@@ -8,6 +8,8 @@
  * 4. 私信发送强制校验白名单 UID（主人 UID + allowMids），公开评论默认关闭且受每日配额硬限制。
  */
 
+import { cachePictures, selectComments, dynamicSummary } from './bili-media.js';
+import { sniffImage } from './media-normalize.js';
 import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
@@ -15,515 +17,90 @@ import os from 'node:os';
 import path from 'node:path';
 import { renderQrDataUrl } from './bili-qr.js';
 import { resolveDataDir } from './runtime-paths.js';
-
-export class BiliAuthError extends Error {
-  constructor(message) {
-    super(message);
-    this.name = 'BiliAuthError';
-  }
-}
-
-const PASSPORT_ORIGIN = 'https://passport.bilibili.com';
-const API_ORIGIN = 'https://api.bilibili.com';
-const VC_ORIGIN = 'https://api.vc.bilibili.com';
-const QR_TTL_MS = 180_000;
-const QR_POLL_INTERVAL_MS = 2_000;
-const NAV_TTL_MS = 10 * 60 * 1000;
-const META_CACHE_TTL_MS = 30 * 60 * 1000;
-const THROTTLE_GAP_MS = 300;
-const BAN_CODES = new Set([-412, -352, -799, -509, -10403]);
-
-const DEFAULT_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
-
-const WBI_MIXIN_TAB = [
-  46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35,
-  27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13,
-  37, 48, 7, 16, 24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4,
-  22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52,
-];
-
-const BV_RE = /\b(BV[0-9A-Za-z]{10})\b/;
-const AV_RE = /\bav(\d{1,15})\b/i;
-const SAFE_MID_RE = /^[1-9]\d{0,19}$/;
-
-export const DEFAULT_BILI_CONFIG = Object.freeze({
-  enabled: false,
-  ownerMid: '',
-  ownerName: '主人',
-  allowMids: [],
-  listenDm: true,
-  listenMentions: false,
-  pollIntervalSec: 25,
-  allowSendDm: true,
-  allowPublicComment: false,
-  dailyCommentLimit: 10,
-  roamEnabled: false,
-  roamWindow: '20:00-23:30',
-  roamDailyMax: 5,
-  roamKeywords: ['哈基米', '猫咪', '鬼畜'],
-  roamBlacklist: ['带货', '擦边', '标题党', '纯搬运'],
-  roamShareTarget: '',
-  roamShareTargets: [],
-  roamShareCover: true,
-  roamCommentEnabled: false,
-});
-
-function parseTagList(raw, fallback = []) {
-  if (Array.isArray(raw)) {
-    return [...new Set(raw.map((x) => String(x ?? '').trim()).filter(Boolean))].slice(0, 20);
-  }
-  if (typeof raw === 'string') {
-    const arr = raw.split(/[,，;；\r\n]+/).map((x) => x.trim()).filter(Boolean);
-    return [...new Set(arr)].slice(0, 20);
-  }
-  return [...fallback];
-}
-
-/**
- * 解析并规范化「逛 B 站分享目标」列表（支持多目标、中文冒号与简写别名），并返回无效项清单。
- */
-export function parseRoamShareTargets(raw = '') {
-  const tokens = Array.isArray(raw)
-    ? raw.map((x) => String(x ?? '').trim()).filter(Boolean)
-    : String(raw ?? '').split(/[,，;；\r\n]+/).map((x) => x.trim()).filter(Boolean);
-
-  const targets = [];
-  const invalid = [];
-  const seen = new Set();
-
-  for (const rawTok of tokens) {
-    const cleaned = rawTok.replace(/\s*[：:]\s*/g, ':').trim();
-    let normalized = '';
-    let m;
-    if ((m = /^(qq|wechat):(?:group|g|群):(\d{1,20})$/i.exec(cleaned))) {
-      normalized = `${m[1].toLowerCase()}:group:${m[2]}`;
-    } else if ((m = /^(qq|wechat):(?:private|p|私聊|好友):(\d{1,20})$/i.exec(cleaned))) {
-      normalized = `${m[1].toLowerCase()}:private:${m[2]}`;
-    } else if ((m = /^(?:微信群):(\d{1,20})$/i.exec(cleaned))) {
-      normalized = `wechat:group:${m[1]}`;
-    } else if ((m = /^(?:微信私聊|微信好友):(\d{1,20})$/i.exec(cleaned))) {
-      normalized = `wechat:private:${m[1]}`;
-    } else if ((m = /^(?:group|g|群|qq群):(\d{1,20})$/i.exec(cleaned))) {
-      normalized = `group:${m[1]}`;
-    } else if ((m = /^(?:private|p|qq|私聊|好友):(\d{1,20})$/i.exec(cleaned))) {
-      normalized = `private:${m[1]}`;
-    } else if (/^(?:bili-dm|bili|dm|b站私信|私信)$/i.exec(cleaned)) {
-      normalized = 'bili-dm';
-    } else if ((m = /^(?:bili-dm|bili|dm|b站私信):(\d{1,20})$/i.exec(cleaned))) {
-      normalized = `bili-dm:${m[1]}`;
-    } else if (/^\d{5,20}$/.test(cleaned)) {
-      invalid.push({ raw: rawTok, reason: '纯数字缺少前缀，请写成 qq:group:群号 或 qq:private:QQ号' });
-      continue;
-    } else {
-      invalid.push({ raw: rawTok, reason: '格式无效，支持 qq:group:群号、qq:private:QQ号、wechat:group:群ID 或 bili-dm' });
-      continue;
-    }
-
-    if (!seen.has(normalized)) {
-      seen.add(normalized);
-      targets.push(normalized);
-      if (targets.length >= 10) break;
-    }
-  }
-
-  return { targets, invalid };
-}
-
-export function isTimeInWindow(windowStr, dateObj = new Date()) {
-  const m = /^(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})$/.exec(String(windowStr || '').trim());
-  if (!m) return false;
-  const sh = Number(m[1]);
-  const sm = Number(m[2]);
-  const eh = Number(m[3]);
-  const em = Number(m[4]);
-  if (sh > 23 || sm > 59 || eh > 24 || (eh === 24 && em > 0) || em > 59) return false;
-  const startMin = sh * 60 + sm;
-  const endMin = eh * 60 + em;
-  const curMin = dateObj.getHours() * 60 + dateObj.getMinutes();
-  if (startMin <= endMin) {
-    return curMin >= startMin && curMin <= endMin;
-  }
-  // 支持跨零点窗口（如 23:00-01:30）
-  return curMin >= startMin || curMin <= endMin;
-}
-
-export function normalizeBiliConfig(raw = {}) {
-  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
-  const ownerMid = String(src.ownerMid ?? '').trim();
-  const cleanAllow = Array.isArray(src.allowMids)
-    ? [...new Set(src.allowMids.map((x) => String(x ?? '').trim()).filter((x) => SAFE_MID_RE.test(x)))]
-    : String(src.allowMids ?? '')
-        .split(/[\s,，;；]+/)
-        .map((x) => x.trim())
-        .filter((x) => SAFE_MID_RE.test(x));
-  const pollSecRaw = Number(src.pollIntervalSec);
-  const pollIntervalSec = Number.isFinite(pollSecRaw)
-    ? Math.min(600, Math.max(10, Math.round(pollSecRaw)))
-    : DEFAULT_BILI_CONFIG.pollIntervalSec;
-  const dailyRaw = (src.dailyCommentLimit === '' || src.dailyCommentLimit === null || src.dailyCommentLimit === undefined)
-    ? NaN
-    : Number(src.dailyCommentLimit);
-  const dailyCommentLimit = Number.isFinite(dailyRaw)
-    ? Math.min(500, Math.max(0, Math.round(dailyRaw)))
-    : DEFAULT_BILI_CONFIG.dailyCommentLimit;
-  const roamMaxRaw = (src.roamDailyMax === '' || src.roamDailyMax === null || src.roamDailyMax === undefined)
-    ? NaN
-    : Number(src.roamDailyMax);
-  // 0 表示不设每日逛片次数上限，1..999 为指定上限
-  const roamDailyMax = Number.isFinite(roamMaxRaw)
-    ? Math.min(999, Math.max(0, Math.round(roamMaxRaw)))
-    : DEFAULT_BILI_CONFIG.roamDailyMax;
-  const roamWinRaw = String(src.roamWindow ?? DEFAULT_BILI_CONFIG.roamWindow).trim();
-  const roamWindow = /^\d{1,2}:\d{2}\s*-\s*\d{1,2}:\d{2}$/.test(roamWinRaw)
-    ? roamWinRaw.replace(/\s+/g, '')
-    : DEFAULT_BILI_CONFIG.roamWindow;
-
-  const rawShareSource = src.roamShareTargets !== undefined
-    ? src.roamShareTargets
-    : (src.roamShareTarget ?? '');
-  const parsedShare = parseRoamShareTargets(rawShareSource);
-
-  return {
-    enabled: Boolean(src.enabled),
-    ownerMid: SAFE_MID_RE.test(ownerMid) ? ownerMid : '',
-    ownerName: String(src.ownerName ?? '主人').trim().slice(0, 32) || '主人',
-    allowMids: cleanAllow,
-    listenDm: src.listenDm !== undefined ? Boolean(src.listenDm) : true,
-    listenMentions: Boolean(src.listenMentions),
-    pollIntervalSec,
-    allowSendDm: src.allowSendDm !== undefined ? Boolean(src.allowSendDm) : true,
-    allowPublicComment: Boolean(src.allowPublicComment),
-    dailyCommentLimit,
-    roamEnabled: Boolean(src.roamEnabled),
-    roamWindow,
-    roamDailyMax,
-    roamKeywords: src.roamKeywords !== undefined
-      ? parseTagList(src.roamKeywords, DEFAULT_BILI_CONFIG.roamKeywords)
-      : [...DEFAULT_BILI_CONFIG.roamKeywords],
-    roamBlacklist: src.roamBlacklist !== undefined
-      ? parseTagList(src.roamBlacklist, DEFAULT_BILI_CONFIG.roamBlacklist)
-      : [...DEFAULT_BILI_CONFIG.roamBlacklist],
-    roamShareTargets: parsedShare.targets,
-    roamShareTarget: parsedShare.targets.join(', ').slice(0, 256),
-    roamShareCover: src.roamShareCover !== undefined ? Boolean(src.roamShareCover) : true,
-    roamCommentEnabled: Boolean(src.roamCommentEnabled),
-  };
-}
-
-/**
- * 解析手动粘贴的 Cookie（支持整串 Cookie 字符串或分字段传入），防 CRLF/分号注入
- */
-export function parseBiliCookieInput(input = {}) {
-  const rawObj = typeof input === 'string' ? { rawCookie: input } : (input || {});
-  const fullCookie = String(rawObj.rawCookie || rawObj.cookie || '').trim();
-
-  const pickField = (explicitVal, cookieKey) => {
-    const base = String(explicitVal || fullCookie || '').trim();
-    if (!base) return '';
-    const match = base.match(new RegExp(`(?:^|;)\\s*${cookieKey}\\s*=\\s*([^;]+)`, 'i'));
-    const extracted = match
-      ? match[1]
-      : (explicitVal ? base.replace(new RegExp(`^${cookieKey}\\s*=`, 'i'), '') : '');
-    return extracted.replace(/^["'\s]+|["';\s]+$/g, '').trim();
-  };
-
-  const sessdata = pickField(rawObj.sessdata ?? rawObj.SESSDATA, 'SESSDATA');
-  const bili_jct = pickField(rawObj.bili_jct ?? rawObj.csrf, 'bili_jct');
-  const buvid3 = pickField(rawObj.buvid3, 'buvid3');
-  const dedeUserId = pickField(rawObj.dedeUserId ?? rawObj.DedeUserID, 'DedeUserID');
-
-  const fields = [sessdata, bili_jct, buvid3, dedeUserId];
-  if (
-    sessdata.length < 16
-    || sessdata.length > 8192
-    || !/^[0-9a-fA-F]{32}$/.test(bili_jct)
-    || fields.some((v) => /[\r\n;\x00-\x1f\x7f]/.test(v) || v.length > 8192)
-  ) {
-    throw new BiliAuthError('Cookie 凭据不完整或格式无效：请确保同时包含有效的 SESSDATA 与 32 位十六进制 bili_jct。');
-  }
-
-  return {
-    sessdata,
-    bili_jct,
-    buvid3,
-    ...(SAFE_MID_RE.test(dedeUserId) ? { dedeUserId } : {}),
-  };
-}
-
-function wbiKeyPart(urlStr) {
-  const clean = String(urlStr || '').split('?')[0];
-  const file = clean.slice(clean.lastIndexOf('/') + 1);
-  const dot = file.indexOf('.');
-  return dot >= 0 ? file.slice(0, dot) : file;
-}
-
-/**
- * 标准 Bilibili WBI 参数签名
- */
-export function signWbi(params = {}, wbiImg = {}, nowMs = Date.now()) {
-  const raw = wbiKeyPart(wbiImg.img_url) + wbiKeyPart(wbiImg.sub_url);
-  if (raw.length < 64) {
-    throw new Error('WBI 签名密钥无效或未就绪');
-  }
-  const mixinKey = WBI_MIXIN_TAB.map((idx) => raw[idx]).join('').slice(0, 32);
-  const nextParams = { ...params, wts: Math.floor(nowMs / 1000) };
-  delete nextParams.w_rid;
-
-  const query = Object.keys(nextParams)
-    .filter((k) => nextParams[k] !== undefined && nextParams[k] !== null)
-    .sort()
-    .map((k) => {
-      const cleanedVal = String(nextParams[k]).replace(/[!'()*]/g, '');
-      return `${encodeURIComponent(k)}=${encodeURIComponent(cleanedVal)}`;
-    })
-    .join('&');
-
-  const wRid = crypto.createHash('md5').update(query + mixinKey).digest('hex');
-  return `${query}&w_rid=${wRid}`;
-}
-
-/**
- * 从 BV 号、av 号或 bilibili URL 提取视频标识及可选分 P 页码 (?p=N)
- */
-export function parseVideoIdentifier(input) {
-  const text = String(input || '').trim();
-  if (!text) return null;
-  let page = 0;
-  const pageMatch = text.match(/[?&]p=(\d{1,4})\b/i);
-  if (pageMatch) {
-    const pNum = Number(pageMatch[1]);
-    if (Number.isInteger(pNum) && pNum >= 1) page = pNum;
-  }
-  const bvMatch = text.match(BV_RE);
-  if (bvMatch) return { bvid: bvMatch[1], aid: '', ...(page ? { page } : {}) };
-  const avMatch = text.match(AV_RE);
-  if (avMatch) return { bvid: '', aid: avMatch[1], ...(page ? { page } : {}) };
-  if (/^\d{1,15}$/.test(text)) return { bvid: '', aid: text };
-  return null;
-}
-
-function atomicWriteSecretJson(filePath, data) {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  if (fs.existsSync(filePath) && fs.lstatSync(filePath).isSymbolicLink()) {
-    throw new Error('拒绝写入符号链接路径');
-  }
-  const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-  try {
-    fs.writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
-    try { fs.chmodSync(tmp, 0o600); } catch {}
-    fs.renameSync(tmp, filePath);
-  } finally {
-    try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch {}
-  }
-}
-
-function readJsonSafe(filePath, fallback = null) {
-  try {
-    if (!fs.existsSync(filePath)) return fallback;
-    return JSON.parse(fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, ''));
-  } catch {
-    return fallback;
-  }
-}
-
-/**
- * 词法级 64 位大整数无损 JSON 解析器：
- * 扫描并跳过 JSON 字符串字面量（含转义符），仅将双引号外部超过 15 位的纯整数包裹为字符串再执行 JSON.parse，
- * 彻底防止 Bilibili 接口中 19 位 msg_key / msg_seqno / rpid / subject_id 因 IEEE-754 双精度截断丢失末三位变成 000。
- */
-export function parseExactJson(rawText) {
-  const src = String(rawText ?? '');
-  let out = '';
-  let i = 0;
-  const len = src.length;
-  let inString = false;
-
-  while (i < len) {
-    const ch = src[i];
-    if (inString) {
-      out += ch;
-      if (ch === '\\' && i + 1 < len) {
-        out += src[i + 1];
-        i += 2;
-        continue;
-      }
-      if (ch === '"') inString = false;
-      i += 1;
-      continue;
-    }
-
-    if (ch === '"') {
-      inString = true;
-      out += ch;
-      i += 1;
-      continue;
-    }
-
-    if ((ch === '-' && i + 1 < len && src[i + 1] >= '0' && src[i + 1] <= '9') || (ch >= '0' && ch <= '9')) {
-      let end = i + (ch === '-' ? 1 : 0);
-      while (end < len && src[end] >= '0' && src[end] <= '9') end += 1;
-      const isFloat = end < len && (src[end] === '.' || src[end] === 'e' || src[end] === 'E');
-      if (isFloat) {
-        while (end < len && /[0-9.eE+-]/.test(src[end])) end += 1;
-        out += src.slice(i, end);
-        i = end;
-        continue;
-      }
-      const token = src.slice(i, end);
-      const digits = ch === '-' ? token.slice(1) : token;
-      if (digits.length > 16 || (digits.length === 16 && BigInt(digits) > 9007199254740991n)) {
-        out += `"${token}"`;
-      } else {
-        out += token;
-      }
-      i = end;
-      continue;
-    }
-
-    out += ch;
-    i += 1;
-  }
-
-  return JSON.parse(out);
-}
-
-async function readResponseExactJson(res) {
-  const text = await res.text();
-  return parseExactJson(text);
-}
-
-function formatSec(sec) {
-  const s = Math.max(0, Math.floor(Number(sec) || 0));
-  const m = Math.floor(s / 60);
-  const r = s % 60;
-  return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
-}
-
-function normalizeDmRow(row) {
-  const ts = Number(row?.timestamp ?? 0);
-  const sender = String(row?.sender_uid ?? '');
-  const type = Number(row?.msg_type ?? 1);
-  const seq = String(row?.msg_seqno ?? '');
-  const key = String(row?.msg_key ?? (seq || crypto.createHash('sha1').update(`${ts}:${sender}:${row?.content ?? ''}`).digest('hex')));
-  const rawContent = String(row?.content ?? '');
-
-  let withdrawnKey = '';
-  if (type === 5) {
-    try {
-      const parsed = parseExactJson(rawContent);
-      withdrawnKey = String(parsed?.msg_key ?? parsed?.msg_key_str ?? parsed ?? '');
-    } catch {
-      withdrawnKey = rawContent;
-    }
-  }
-
-  let text = rawContent;
-  let imageUrl = '';
-  let share = null;
-
-  if (type === 7) {
-    try {
-      const parsed = parseExactJson(rawContent);
-      const title = String(parsed?.title || parsed?.headline || '').trim().slice(0, 200);
-      const author = String(parsed?.author || '').trim().slice(0, 80);
-      const bvid = BV_RE.exec(String(parsed?.bvid || parsed?.url || parsed?.uri || ''))?.[1] || '';
-      share = { title, author, bvid };
-      text = `[视频分享] ${title || '未知标题'}${author ? `（UP：${author}）` : ''}${bvid ? ` ${bvid}` : ''}`;
-    } catch {
-      text = '[视频分享卡片]';
-    }
-  } else {
-    try {
-      const parsed = parseExactJson(rawContent);
-      if (type === 2 && parsed?.url) {
-        imageUrl = String(parsed.url);
-        text = '[图片]';
-      } else if (parsed && typeof parsed === 'object') {
-        text = String(parsed.content ?? parsed.text ?? rawContent);
-      }
-    } catch {}
-  }
-
-  return {
-    key,
-    seq: /^\d+$/.test(seq) ? seq : '',
-    ts,
-    timeText: ts > 0 ? new Date(ts * 1000).toLocaleString('zh-CN', { hour12: false }) : '',
-    sender,
-    type,
-    text: String(text || '').trim(),
-    imageUrl,
-    share,
-    withdrawnKey,
-  };
-}
-
-const IMAGE_MIME_MAP = {
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.gif': 'image/gif',
-  '.webp': 'image/webp',
+import { probeFfmpegExecutable } from './voice-core.js';
+import { prepareNativeVideoFile } from './native-media.js';
+import {
+  BiliAuthError,
+  BILI_NATIVE_TARGET_MAX_BYTES,
+  DEFAULT_BILI_CONFIG,
+  parseRoamShareTargets,
+  isTimeInWindow,
+  normalizeBiliMemberBindings,
+  findBiliMemberBindingByMid,
+  findBiliMemberBindingByGroupUser,
+  buildBoundGroupMemberBiliMemoryBlock,
+  normalizeBiliConfig,
+  parseBiliCookieInput,
+  signWbi,
+  parseVideoIdentifier,
+  parseExactJson,
+  detectFfmpegBinary,
+  PASSPORT_ORIGIN,
+  API_ORIGIN,
+  VC_ORIGIN,
+  QR_TTL_MS,
+  QR_POLL_INTERVAL_MS,
+  NAV_TTL_MS,
+  META_CACHE_TTL_MS,
+  BILI_WATCH_NOTE_TTL_MS,
+  BILI_VIDEO_FILE_TTL_MS,
+  BILI_VIDEO_CACHE_MAX_ENTRIES,
+  BILI_VIDEO_CACHE_MAX_BYTES,
+  BILI_WATCH_NOTE_MAX_CHARS,
+  BILI_GROUP_FULL_MAX_DURATION_SEC,
+  BILI_OWNER_FULL_MAX_DURATION_SEC,
+  BILI_GROUP_HEAD_TAIL_SEGMENT_SEC,
+  BILI_OWNER_HEAD_TAIL_SEGMENT_SEC,
+  BILI_NATIVE_RAW_DOWNLOAD_MAX_BYTES,
+  BILI_NATIVE_OWNER_RAW_MAX_BYTES,
+  BILI_NATIVE_CACHE_FILE_RE,
+  THROTTLE_GAP_MS,
+  BAN_CODES,
+  DEFAULT_UA,
+  BV_RE,
+  SAFE_MID_RE,
+  atomicWriteBinaryFile,
+  isValidMp4Buffer,
+  atomicWriteSecretJson,
+  readJsonSafe,
+  readResponseExactJson,
+  formatSec,
+  normalizeDmRow,
+  IMAGE_MIME_MAP,
+  IMAGE_SHORT_TYPE,
+  SAFE_BILI_MEDIA_HOST_RE,
+  runFfmpegArgs,
+} from './bili/helpers-and-wbi.js';
+export {
+  BiliAuthError,
+  BILI_NATIVE_TARGET_MAX_BYTES,
+  DEFAULT_BILI_CONFIG,
+  parseRoamShareTargets,
+  isTimeInWindow,
+  normalizeBiliMemberBindings,
+  findBiliMemberBindingByMid,
+  findBiliMemberBindingByGroupUser,
+  buildBoundGroupMemberBiliMemoryBlock,
+  normalizeBiliConfig,
+  parseBiliCookieInput,
+  signWbi,
+  parseVideoIdentifier,
+  parseExactJson,
+  detectFfmpegBinary,
 };
-
-const IMAGE_SHORT_TYPE = {
-  '.png': 'png',
-  '.jpg': 'jpeg',
-  '.jpeg': 'jpeg',
-  '.gif': 'gif',
-  '.webp': 'webp',
-};
-
-const SAFE_BILI_MEDIA_HOST_RE = /(?:^|\.)(?:hdslb\.com|bilivideo\.com|bilivideo\.cn|akamaized\.net|biliimg\.com)$/i;
-
-let cachedFfmpegBin = undefined;
-
-export function detectFfmpegBinary(explicitPath = '') {
-  const custom = String(explicitPath || process.env.FFMPEG_PATH || '').trim();
-  if (custom && fs.existsSync(custom)) return custom;
-  if (cachedFfmpegBin !== undefined) return cachedFfmpegBin;
-
-  const binNames = process.platform === 'win32' ? ['ffmpeg.exe', 'ffmpeg'] : ['ffmpeg'];
-  const pathDirs = String(process.env.PATH || '').split(path.delimiter).filter(Boolean);
-  for (const dir of pathDirs) {
-    for (const name of binNames) {
-      const full = path.join(dir, name);
-      try {
-        if (fs.existsSync(full) && fs.statSync(full).isFile()) {
-          cachedFfmpegBin = full;
-          return full;
-        }
-      } catch {}
-    }
-  }
-  cachedFfmpegBin = '';
-  return '';
-}
-
-function runFfmpegArgs(ffmpegBin, args, timeoutMs = 25_000) {
-  return new Promise((resolve, reject) => {
-    execFile(
-      ffmpegBin,
-      args,
-      { windowsHide: true, timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 },
-      (err, _stdout, stderr) => {
-        if (err) {
-          reject(new Error(String(stderr || err.message || 'ffmpeg execution failed').slice(0, 300)));
-          return;
-        }
-        resolve();
-      },
-    );
-  });
-}
-
 export function createBiliClient({
   dataDir = '',
   fetchImpl = globalThis.fetch,
   now = () => Date.now(),
   throttleGapMs = THROTTLE_GAP_MS,
   ffmpegPath = '',
+  getFfmpegPath = null,
+  getExtraRoots = null,
 } = {}) {
+  const resolveLiveFfmpeg = () => detectFfmpegBinary(
+    typeof getFfmpegPath === 'function' ? getFfmpegPath() : ffmpegPath,
+    { extraRoots: typeof getExtraRoots === 'function' ? getExtraRoots() : [] },
+  );
   const getStateDir = () => path.join(dataDir ? path.resolve(dataDir) : resolveDataDir(), 'state');
   const credFile = () => path.join(getStateDir(), 'bili-credentials.json');
   const buvidFile = () => path.join(getStateDir(), 'bili-buvid.json');
@@ -532,6 +109,8 @@ export function createBiliClient({
   const quotaFile = () => path.join(getStateDir(), 'bili-quota.json');
   const picCacheFile = () => path.join(getStateDir(), 'bili-pic-uploads.json');
   const roamFile = () => path.join(getStateDir(), 'bili-roam.json');
+  const videoCacheFile = () => path.join(getStateDir(), 'bili-video-cache.json');
+  const mediaCacheDir = () => path.join(getStateDir(), 'media-cache');
 
   let qrSession = null;
   let nextQrStartAt = 0;
@@ -635,6 +214,8 @@ export function createBiliClient({
     const parts = [];
     if (cred && cred.sessdata) {
       parts.push(`SESSDATA=${cred.sessdata}`, `bili_jct=${cred.bili_jct}`);
+      const accountId = cred.mid || cred.dedeUserId;
+      if (SAFE_MID_RE.test(String(accountId))) parts.push(`DedeUserID=${accountId}`);
     }
     if (bundle.buvid3) parts.push(`buvid3=${bundle.buvid3}`);
     if (bundle.buvid4) parts.push(`buvid4=${bundle.buvid4}`);
@@ -728,7 +309,7 @@ export function createBiliClient({
       return navCache.data;
     }
     const j = await apiGetJson(`${API_ORIGIN}/x/web-interface/nav`, { cred, signal });
-    if (j?.code === 0 || j?.data?.wbi_img) {
+    if (j?.code === 0 || j?.code === -101 || j?.data?.wbi_img) {
       navCache = { at: now(), mid: credMidKey, data: j };
     }
     return j;
@@ -1047,7 +628,7 @@ export function createBiliClient({
     const cred = loadStoredCred();
     const banLeftMin = banState.until > now() ? Math.ceil((banState.until - now()) / 60_000) : 0;
     const quota = getTodayQuota(dailyCommentLimit);
-    const resolvedFfmpeg = detectFfmpegBinary(ffmpegPath);
+    const resolvedFfmpeg = resolveLiveFfmpeg();
     const todayStr = new Date(now()).toLocaleDateString('sv-SE');
     const roamStore = readJsonSafe(roamFile(), { date: todayStr, count: 0, seenBvids: [] }) || {};
     const roamUsedToday = roamStore.date === todayStr ? (Number(roamStore.count) || 0) : 0;
@@ -1076,11 +657,16 @@ export function createBiliClient({
       level: cred.level || 0,
       savedAt: cred.savedAt || '',
     };
-    let onlineValid = true;
+    const cached = navCache.mid === cred.sessdata.slice(0, 12) && now() - navCache.at < NAV_TTL_MS ? navCache.data : null;
+    let onlineValid = false;
+    let expired = false;
     let onlineError = '';
 
-    if (verifyOnline || !account.mid || !account.uname) {
-      const nav = await getNav({ cred, force: verifyOnline });
+    if (verifyOnline || cached || !account.mid || !account.uname) {
+      const nav = verifyOnline || !cached
+        ? await getNav({ cred, force: verifyOnline }).catch(() => null) : cached;
+      onlineValid = nav?.code === 0 && nav?.data?.isLogin === true;
+      expired = nav?.code === -101 || (nav?.code === 0 && nav?.data?.isLogin === false);
       if (nav?.code === 0 && nav?.data?.isLogin) {
         account = {
           mid: String(nav.data.mid),
@@ -1091,11 +677,11 @@ export function createBiliClient({
           vipLabel: String(nav.data.vip_label?.text ?? ''),
           savedAt: cred.savedAt || '',
         };
-      } else if (nav?.code === -101) {
-        onlineValid = false;
+      } else if (expired) {
         onlineError = 'B站 Cookie 已过期，请重新扫码登录';
-      } else if (nav?.code && nav.code !== 0) {
-        onlineError = nav.message || `校验异常 (${nav.code})`;
+      } else {
+        onlineError = '暂时无法验证 B 站登录状态，请稍后重试';
+        if (navCache.mid === cred.sessdata.slice(0, 12)) navCache.data = null;
       }
     }
 
@@ -1106,6 +692,7 @@ export function createBiliClient({
 
     return {
       loggedIn: onlineValid && Boolean(account.mid),
+      expired,
       onlineValid,
       onlineError,
       credentials: {
@@ -1123,7 +710,7 @@ export function createBiliClient({
   }
 
   // ── 安全下载受限体积媒体流 & FFmpeg 3×3 九宫格雪碧图提取 ─────────────────
-  async function fetchSafeBiliBytes(rawUrl, { referer = 'https://www.bilibili.com/', maxBytes = 20 * 1024 * 1024, rangeBytes = 0 } = {}) {
+  async function fetchSafeBiliBytes(rawUrl, { referer = 'https://www.bilibili.com/', maxBytes = 20 * 1024 * 1024, rangeBytes = 0, timeoutMs = 25_000 } = {}) {
     const targetUrl = String(rawUrl || '').startsWith('//') ? `https:${rawUrl}` : String(rawUrl || '');
     const u = new URL(targetUrl);
     if (u.protocol !== 'https:' && u.protocol !== 'http:') {
@@ -1151,7 +738,7 @@ export function createBiliClient({
       res = await fetchImpl(currentUrl.href, {
         headers,
         redirect: 'manual',
-        signal: AbortSignal.timeout(25_000),
+        signal: AbortSignal.timeout(Math.max(10_000, Number(timeoutMs) || 25_000)),
       });
       if (res.status >= 300 && res.status < 400) {
         const loc = res.headers?.get?.('location') || '';
@@ -1201,45 +788,99 @@ export function createBiliClient({
     return { buffer: Buffer.concat(chunks), contentType };
   }
 
+  async function fetchSampledVideoBuffer({
+    bvid,
+    cid,
+    cred,
+    wbiImg,
+    referer,
+    maxBytes = 18 * 1024 * 1024,
+    qn = 16,
+    highQuality = 0,
+  }) {
+    const playQuery = signWbi(
+      { bvid, cid, qn, fnval: 1, fourk: 0, platform: 'html5', high_quality: highQuality },
+      wbiImg,
+      now(),
+    );
+    const playRes = await apiGetJson(`${API_ORIGIN}/x/player/wbi/playurl?${playQuery}`, { cred, referer });
+    const durlObj = playRes?.data?.durl?.[0] || null;
+    const rawCandidates = durlObj
+      ? [durlObj.url, ...(Array.isArray(durlObj.backup_url) ? durlObj.backup_url : [])]
+          .map((x) => String(x || '').trim())
+          .filter(Boolean)
+      : [];
+    // 优先选择主干云镜像节点（如 upos-*），将慢速易超时的省市 PCDN (*.mcdn.*) 排在后面作兜底
+    const streamUrls = [...new Set(rawCandidates)].sort((a, b) => {
+      const aMcdn = /\.mcdn\./i.test(a) ? 1 : 0;
+      const bMcdn = /\.mcdn\./i.test(b) ? 1 : 0;
+      return aMcdn - bMcdn;
+    });
+    if (playRes?.code !== 0 || streamUrls.length === 0) return Buffer.alloc(0);
+    for (const candidateUrl of streamUrls.slice(0, 3)) {
+      try {
+        const fetched = await fetchSafeBiliBytes(candidateUrl, {
+          referer,
+          maxBytes,
+          rangeBytes: maxBytes,
+        });
+        if (fetched.buffer.length > 16 * 1024) return fetched.buffer;
+      } catch {}
+    }
+    return Buffer.alloc(0);
+  }
+
   async function buildVideoVisual({ bvid, cid, durationSec, coverUrl, cred, wbiImg, referer, mode = 'grid' }) {
-    const resolvedFfmpeg = detectFfmpegBinary(ffmpegPath);
+    const resolvedFfmpeg = resolveLiveFfmpeg();
+    let prefetchedMp4 = null;
+    if (mode === 'native' && bvid && cid && wbiImg) {
+      try {
+        prefetchedMp4 = await fetchSampledVideoBuffer({
+          bvid,
+          cid,
+          cred,
+          wbiImg,
+          referer,
+          maxBytes: 64 * 1024 * 1024,
+          qn: 64,
+          highQuality: 1,
+        });
+        if (prefetchedMp4.length > 16 * 1024) {
+          const cacheDir = path.join(getStateDir(), 'media-cache');
+          const prep = await prepareNativeVideoFile({
+            buffer: prefetchedMp4,
+            cacheDir,
+            maxSeconds: 180,
+            maxBytes: BILI_NATIVE_TARGET_MAX_BYTES,
+            maxHeight: 720,
+            fps: 12,
+            ffmpegPath: resolvedFfmpeg,
+          });
+          if (prep.ok && prep.filePath) {
+            return {
+              mode: 'native',
+              filePath: prep.filePath,
+              mimeType: prep.mimeType,
+              bytes: prep.bytes,
+              transcoded: Boolean(prep.transcoded),
+              fromCache: Boolean(prep.fromCache),
+              note: prep.transcoded
+                ? `已落盘受控原生视频（≤180s / ≤720p / ${Math.round((prep.bytes || 0) / 1024)}KB），请调用 read_file 原生观看连续画面与音轨`
+                : `已落盘原视频（${Math.round((prep.bytes || 0) / 1024)}KB），请调用 read_file 原生观看连续画面与音轨`,
+            };
+          }
+        }
+      } catch {}
+      // 原生落盘失败时平滑降级为 3×3 九宫格或封面
+      mode = 'grid';
+    }
     if (mode === 'grid' && resolvedFfmpeg && bvid && cid && wbiImg) {
       let tmpDir = '';
       try {
-        const playQuery = signWbi(
-          { bvid, cid, qn: 16, fnval: 1, fourk: 0, platform: 'html5', high_quality: 0 },
-          wbiImg,
-          now(),
-        );
-        const playRes = await apiGetJson(`${API_ORIGIN}/x/player/wbi/playurl?${playQuery}`, { cred, referer });
-        const durlObj = playRes?.data?.durl?.[0] || null;
-        const rawCandidates = durlObj
-          ? [durlObj.url, ...(Array.isArray(durlObj.backup_url) ? durlObj.backup_url : [])]
-              .map((x) => String(x || '').trim())
-              .filter(Boolean)
-          : [];
-        // 优先选择主干云镜像节点（如 upos-*），将慢速易超时的省市 PCDN (*.mcdn.*) 排在后面作兜底
-        const streamUrls = [...new Set(rawCandidates)].sort((a, b) => {
-          const aMcdn = /\.mcdn\./i.test(a) ? 1 : 0;
-          const bMcdn = /\.mcdn\./i.test(b) ? 1 : 0;
-          return aMcdn - bMcdn;
-        });
-        if (playRes?.code === 0 && streamUrls.length > 0) {
-          let mp4Buf = Buffer.alloc(0);
-          for (const candidateUrl of streamUrls.slice(0, 3)) {
-            try {
-              const fetched = await fetchSafeBiliBytes(candidateUrl, {
-                referer,
-                maxBytes: 18 * 1024 * 1024,
-                rangeBytes: 18 * 1024 * 1024,
-              });
-              if (fetched.buffer.length > 16 * 1024) {
-                mp4Buf = fetched.buffer;
-                break;
-              }
-            } catch {}
-          }
-          if (mp4Buf.length > 16 * 1024) {
+        const mp4Buf = prefetchedMp4 && prefetchedMp4.length > 16 * 1024
+          ? prefetchedMp4
+          : await fetchSampledVideoBuffer({ bvid, cid, cred, wbiImg, referer });
+        if (mp4Buf.length > 16 * 1024) {
             tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hakimi-bili-grid-'));
             const inMp4 = path.join(tmpDir, 'sample.mp4');
             const outJpg = path.join(tmpDir, 'grid.jpg');
@@ -1269,7 +910,6 @@ export function createBiliClient({
                 };
               }
             }
-          }
         }
       } catch {
         // 抽帧异常时平滑回退到封面图，不影响视频阅读主流程
@@ -1305,28 +945,735 @@ export function createBiliClient({
     return null;
   }
 
-  // ── 视频阅读（元信息 + WBI 字幕 + 热评） ───────────────────────────────────
-  async function resolveShortUrlIfNeeded(rawInput) {
-    const text = String(rawInput || '').trim();
-    const m = text.match(/https?:\/\/(?:b23\.tv|bili2233\.cn)\/[A-Za-z0-9_-]+/i);
-    if (!m) return text;
+  function sortBiliStreamUrls(rawUrls = []) {
+    return [...new Set(rawUrls.map((x) => String(x || '').trim()).filter(Boolean))].sort((a, b) => {
+      const aMcdn = /\.mcdn\./i.test(a) ? 1 : 0;
+      const bMcdn = /\.mcdn\./i.test(b) ? 1 : 0;
+      return aMcdn - bMcdn;
+    });
+  }
+
+  function sanitizeSafeBiliStreamUrl(rawUrl) {
+    const targetUrl = String(rawUrl || '').startsWith('//') ? `https:${rawUrl}` : String(rawUrl || '');
     try {
-      await throttle();
-      const res = await fetchImpl(m[0], {
-        method: 'GET',
-        redirect: 'manual',
-        headers: { 'user-agent': DEFAULT_UA },
-        signal: AbortSignal.timeout(10_000),
-      });
-      const loc = res.headers?.get?.('location') || '';
-      if (loc) {
-        const u = new URL(loc, m[0]);
-        if (u.hostname === 'bilibili.com' || u.hostname.endsWith('.bilibili.com')) {
-          return u.href;
+      const u = new URL(targetUrl);
+      if (u.protocol !== 'https:' && u.protocol !== 'http:') return '';
+      if (!SAFE_BILI_MEDIA_HOST_RE.test(u.hostname)) return '';
+      u.protocol = 'https:';
+      return u.href;
+    } catch {
+      return '';
+    }
+  }
+
+  function buildBiliCacheFileName(cacheKey, clipMode = 'full') {
+    const suffix = clipMode && clipMode !== 'full' ? `:${clipMode}` : '';
+    const hash = crypto.createHash('sha1').update(`bili:${String(cacheKey)}${suffix}`).digest('hex').slice(0, 16);
+    return `bili_${hash}.mp4`;
+  }
+
+  function loadAndPruneVideoCache({
+    noteTtlMs = BILI_WATCH_NOTE_TTL_MS,
+    fileTtlMs = BILI_VIDEO_FILE_TTL_MS,
+  } = {}) {
+    const raw = readJsonSafe(videoCacheFile(), null);
+    const rawEntries = (raw && typeof raw === 'object' && raw.entries && typeof raw.entries === 'object')
+      ? raw.entries
+      : {};
+    const curNow = now();
+    const activeList = [];
+    let dirty = false;
+
+    const unlinkCachedMp4 = (fp) => {
+      if (fp && BILI_NATIVE_CACHE_FILE_RE.test(path.basename(fp))) {
+        try { if (fs.existsSync(fp)) fs.unlinkSync(fp); } catch {}
+      }
+    };
+
+    for (const [key, item] of Object.entries(rawEntries)) {
+      if (!item || typeof item !== 'object') {
+        dirty = true;
+        continue;
+      }
+      const noteExp = Number(item.noteExpiresAt || item.expiresAt)
+        || ((Number(item.lastWatchedAt || item.createdAt) || 0) + noteTtlMs);
+      if (!noteExp || noteExp <= curNow) {
+        dirty = true;
+        unlinkCachedMp4(item.filePath);
+        continue;
+      }
+      const nextItem = {
+        ...item,
+        clipMode: ['head-tail-5m', 'head-tail-15m'].includes(item.clipMode) ? item.clipMode : 'full',
+        noteExpiresAt: noteExp,
+        expiresAt: noteExp,
+      };
+      if (nextItem.filePath) {
+        const fileExp = Number(nextItem.fileExpiresAt)
+          || ((Number(nextItem.fileCreatedAt || nextItem.createdAt) || 0) + fileTtlMs);
+        if (!fileExp || fileExp <= curNow || !fs.existsSync(nextItem.filePath)) {
+          dirty = true;
+          unlinkCachedMp4(nextItem.filePath);
+          nextItem.filePath = '';
+          nextItem.bytes = 0;
+          nextItem.fileExpiresAt = 0;
+        } else {
+          nextItem.fileExpiresAt = fileExp;
         }
       }
-    } catch {}
+      activeList.push([key, nextItem]);
+    }
+
+    activeList.sort((a, b) => (Number(b[1].lastWatchedAt || b[1].createdAt || 0) - Number(a[1].lastWatchedAt || a[1].createdAt || 0)));
+
+    const keptEntries = {};
+    const keptNames = new Set();
+    let totalBytes = 0;
+    let keptCount = 0;
+    for (const [key, item] of activeList) {
+      if (keptCount >= BILI_VIDEO_CACHE_MAX_ENTRIES) {
+        dirty = true;
+        unlinkCachedMp4(item.filePath);
+        continue;
+      }
+      const fileSize = item.filePath ? (Number(item.bytes) || 0) : 0;
+      if (item.filePath && fileSize > 0 && totalBytes + fileSize > BILI_VIDEO_CACHE_MAX_BYTES) {
+        dirty = true;
+        unlinkCachedMp4(item.filePath);
+        item.filePath = '';
+        item.bytes = 0;
+        item.fileExpiresAt = 0;
+      }
+      keptEntries[key] = item;
+      if (item.filePath) {
+        keptNames.add(path.basename(item.filePath).toLowerCase());
+        totalBytes += fileSize;
+      }
+      keptCount += 1;
+    }
+
+    const dir = mediaCacheDir();
+    if (fs.existsSync(dir)) {
+      try {
+        for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+          if (!ent.isFile() || !BILI_NATIVE_CACHE_FILE_RE.test(ent.name)) continue;
+          if (!keptNames.has(ent.name.toLowerCase())) {
+            const orphanPath = path.join(dir, ent.name);
+            try {
+              const st = fs.statSync(orphanPath);
+              if (curNow - st.mtimeMs > 60_000) fs.unlinkSync(orphanPath);
+            } catch {}
+          }
+        }
+      } catch {}
+    }
+
+    if (dirty) {
+      try {
+        atomicWriteSecretJson(videoCacheFile(), { version: 2, entries: keptEntries });
+      } catch {}
+    }
+    return { entries: keptEntries };
+  }
+
+  function saveVideoCache(cacheObj) {
+    atomicWriteSecretJson(videoCacheFile(), {
+      version: 2,
+      entries: cacheObj?.entries && typeof cacheObj.entries === 'object' ? cacheObj.entries : {},
+    });
+  }
+
+  function findVideoCacheEntry(entries, { bvid = '', aid = '', page = 1 } = {}) {
+    const p = Math.max(1, Number(page) || 1);
+    const candidates = [];
+    if (bvid) candidates.push(`${bvid}:p${p}`);
+    if (aid) candidates.push(`av${aid}:p${p}`);
+    for (const k of candidates) {
+      if (entries[k]) return { key: k, entry: entries[k] };
+    }
+    for (const [k, item] of Object.entries(entries)) {
+      if (!item || typeof item !== 'object') continue;
+      if (Number(item.page || 1) !== p) continue;
+      if ((bvid && String(item.bvid || '').toLowerCase() === String(bvid).toLowerCase())
+        || (aid && String(item.aid || '') === String(aid))) {
+        return { key: k, entry: item };
+      }
+    }
+    return { key: candidates[0] || '', entry: null };
+  }
+
+  async function saveVideoWatchNote(rawInput, {
+    page = 0,
+    note = '',
+    title = '',
+    sessionKey = '',
+    noteCacheTtlMs = BILI_WATCH_NOTE_TTL_MS,
+    fileCacheTtlMs = BILI_VIDEO_FILE_TTL_MS,
+  } = {}) {
+    const cleanNote = String(note || '').replace(/\r\n/g, '\n').trim().slice(0, BILI_WATCH_NOTE_MAX_CHARS);
+    if (!cleanNote) {
+      throw new Error('看片笔记内容不能为空');
+    }
+    const resolvedText = await resolveShortUrlIfNeeded(rawInput);
+    const idObj = parseVideoIdentifier(resolvedText);
+    if (!idObj) {
+      throw new Error('未识别到有效的 B 站 BV 号或 av 号（示例：BV1xx411c7mD）');
+    }
+    const activePageNum = Number(page) > 0 ? Number(page) : (idObj.page || 1);
+    const noteTtl = Math.max(60_000, Number(noteCacheTtlMs) || BILI_WATCH_NOTE_TTL_MS);
+    const fileTtl = Math.max(60_000, Number(fileCacheTtlMs) || BILI_VIDEO_FILE_TTL_MS);
+    const cacheObj = loadAndPruneVideoCache({ noteTtlMs: noteTtl, fileTtlMs: fileTtl });
+    const found = findVideoCacheEntry(cacheObj.entries, {
+      bvid: idObj.bvid || '',
+      aid: idObj.aid || '',
+      page: activePageNum,
+    });
+    const curNow = now();
+    const noteExpiresAt = curNow + noteTtl;
+    const prev = found.entry;
+    const cacheKey = found.key || `${idObj.bvid || `av${idObj.aid}`}:p${activePageNum}`;
+    const nextEntry = {
+      ...(prev || {}),
+      key: cacheKey,
+      bvid: prev?.bvid || idObj.bvid || '',
+      aid: prev?.aid || idObj.aid || '',
+      page: activePageNum,
+      clipMode: ['head-tail-5m', 'head-tail-15m'].includes(prev?.clipMode) ? prev.clipMode : 'full',
+      title: String(prev?.title || title || ''),
+      createdAt: Number(prev?.createdAt) || curNow,
+      lastWatchedAt: Number(prev?.lastWatchedAt) || curNow,
+      watchCount: Math.max(1, Number(prev?.watchCount) || 1),
+      watchNote: cleanNote,
+      noteUpdatedAt: curNow,
+      noteExpiresAt,
+      expiresAt: noteExpiresAt,
+      watchedBySessions: {
+        ...(prev?.watchedBySessions || {}),
+        ...(sessionKey ? { [String(sessionKey)]: curNow } : {}),
+      },
+    };
+    cacheObj.entries[cacheKey] = nextEntry;
+    saveVideoCache(cacheObj);
+    return {
+      ok: true,
+      key: cacheKey,
+      bvid: nextEntry.bvid,
+      aid: nextEntry.aid,
+      page: activePageNum,
+      clipMode: nextEntry.clipMode,
+      title: nextEntry.title,
+      watchNote: cleanNote,
+      noteUpdatedAt: new Date(curNow).toISOString(),
+      noteExpiresAt: new Date(noteExpiresAt).toISOString(),
+      fileCached: Boolean(nextEntry.filePath && Number(nextEntry.fileExpiresAt) > curNow && fs.existsSync(nextEntry.filePath)),
+      ...(nextEntry.fileExpiresAt > curNow ? { fileExpiresAt: new Date(Number(nextEntry.fileExpiresAt)).toISOString() } : {}),
+    };
+  }
+
+  async function requestPlayUrl({ bvid, aid, cid, params = {}, cred, wbiImg, referer }) {
+    const base = {
+      ...(bvid ? { bvid } : { avid: aid }),
+      cid,
+      ...params,
+    };
+    const urlStr = wbiImg
+      ? `${API_ORIGIN}/x/player/wbi/playurl?${signWbi(base, wbiImg, now())}`
+      : `${API_ORIGIN}/x/player/playurl?${new URLSearchParams(base).toString()}`;
+    return apiGetJson(urlStr, { cred, referer });
+  }
+
+  function clipModeRank(mode) {
+    if (mode === 'full') return 3;
+    if (mode === 'head-tail-15m') return 2;
+    if (mode === 'head-tail-5m') return 1;
+    return 0;
+  }
+
+  async function encodeHeadTailClip({
+    ffmpegBin,
+    inputSpec,
+    httpHeaders = '',
+    tailStartSec,
+    segmentSec = BILI_GROUP_HEAD_TAIL_SEGMENT_SEC,
+    outPath,
+  }) {
+    const inputArgs = (ss) => [
+      ...(httpHeaders ? ['-headers', httpHeaders] : []),
+      '-ss', String(Math.max(0, Math.floor(ss))),
+      '-t', String(segmentSec),
+      '-i', inputSpec,
+    ];
+    const isLongTotal = segmentSec > 300;
+    const attempts = isLongTotal
+      ? [
+          { height: 360, fps: 6, crf: 32, audioBr: '40k', withAudio: true },
+          { height: 360, fps: 4, crf: 35, audioBr: '32k', withAudio: true },
+          { height: 270, fps: 3, crf: 37, audioBr: '24k', withAudio: true },
+          { height: 360, fps: 5, crf: 33, audioBr: '', withAudio: false },
+          { height: 270, fps: 3, crf: 37, audioBr: '', withAudio: false },
+        ]
+      : [
+          { height: 480, fps: 8, crf: 30, audioBr: '48k', withAudio: true },
+          { height: 360, fps: 6, crf: 33, audioBr: '40k', withAudio: true },
+          { height: 270, fps: 4, crf: 37, audioBr: '24k', withAudio: true },
+          { height: 480, fps: 8, crf: 30, audioBr: '', withAudio: false },
+          { height: 270, fps: 3, crf: 37, audioBr: '', withAudio: false },
+        ];
+    const encTimeoutMs = isLongTotal ? 180_000 : 120_000;
+    for (const cfg of attempts) {
+      const filterComplex = cfg.withAudio
+        ? `[0:v]scale=-2:'min(${cfg.height},ih)',fps=${cfg.fps},setpts=PTS-STARTPTS[v0];[0:a]asetpts=PTS-STARTPTS[a0];[1:v]scale=-2:'min(${cfg.height},ih)',fps=${cfg.fps},setpts=PTS-STARTPTS[v1];[1:a]asetpts=PTS-STARTPTS[a1];[v0][a0][v1][a1]concat=n=2:v=1:a=1[v][a]`
+        : `[0:v]scale=-2:'min(${cfg.height},ih)',fps=${cfg.fps},setpts=PTS-STARTPTS[v0];[1:v]scale=-2:'min(${cfg.height},ih)',fps=${cfg.fps},setpts=PTS-STARTPTS[v1];[v0][v1]concat=n=2:v=1:a=0[v]`;
+      const args = [
+        '-hide_banner', '-loglevel', 'error', '-y',
+        ...inputArgs(0),
+        ...inputArgs(tailStartSec),
+        '-filter_complex', filterComplex,
+        '-map', '[v]',
+        ...(cfg.withAudio ? ['-map', '[a]'] : []),
+        '-c:v', 'libx264',
+        '-preset', 'veryfast',
+        '-crf', String(cfg.crf),
+        '-pix_fmt', 'yuv420p',
+        ...(cfg.withAudio ? ['-c:a', 'aac', '-ac', '1', '-b:a', cfg.audioBr] : ['-an']),
+        '-movflags', '+faststart',
+        outPath,
+      ];
+      try {
+        await runFfmpegArgs(ffmpegBin, args, encTimeoutMs);
+        if (fs.existsSync(outPath)) {
+          const buf = fs.readFileSync(outPath);
+          if (isValidMp4Buffer(buf) && buf.length <= BILI_NATIVE_TARGET_MAX_BYTES) {
+            return { ok: true, buffer: buf };
+          }
+        }
+      } catch {}
+    }
+    return { ok: false, buffer: null };
+  }
+
+  async function downloadBiliNativeVideo({
+    bvid,
+    aid,
+    cid,
+    durationSec,
+    cred,
+    wbiImg,
+    referer,
+    cacheKey,
+    isOwner = false,
+    groupFullMaxSec = BILI_GROUP_FULL_MAX_DURATION_SEC,
+    ownerFullMaxSec = BILI_OWNER_FULL_MAX_DURATION_SEC,
+    groupHeadTailSec = BILI_GROUP_HEAD_TAIL_SEGMENT_SEC,
+    ownerHeadTailSec = BILI_OWNER_HEAD_TAIL_SEGMENT_SEC,
+  }) {
+    const fullLimitSec = isOwner ? ownerFullMaxSec : groupFullMaxSec;
+    const needHeadTail = durationSec > fullLimitSec;
+    const clipMode = needHeadTail ? (isOwner ? 'head-tail-15m' : 'head-tail-5m') : 'full';
+    const segSec = Math.max(
+      1,
+      Number(isOwner ? ownerHeadTailSec : groupHeadTailSec)
+        || (isOwner ? BILI_OWNER_HEAD_TAIL_SEGMENT_SEC : BILI_GROUP_HEAD_TAIL_SEGMENT_SEC),
+    );
+    const tailStartSec = needHeadTail
+      ? Math.max(segSec, Math.floor(durationSec - segSec))
+      : 0;
+    const rawMaxBytes = isOwner ? BILI_NATIVE_OWNER_RAW_MAX_BYTES : BILI_NATIVE_RAW_DOWNLOAD_MAX_BYTES;
+    const resolvedFfmpeg = resolveLiveFfmpeg();
+
+    if (needHeadTail && !resolvedFfmpeg) {
+      return {
+        ok: false,
+        clipMode,
+        reason: `视频时长 ${formatSec(durationSec)} 超过${isOwner ? '主人 30 分钟' : '群友 10 分钟'}完整点播上限，需 FFmpeg 截取头尾各 ${isOwner ? '15' : '5'} 分钟，但未检测到 ffmpeg`,
+      };
+    }
+
+    let rawMp4 = null;
+    let sourceTag = '';
+    let remoteStreamCandidate = '';
+
+    const progressiveQns = durationSec > 600
+      ? [32, 16, 64]
+      : [64, 32, 16];
+    for (const qn of progressiveQns) {
+      try {
+        const playRes = await requestPlayUrl({
+          bvid,
+          aid,
+          cid,
+          cred,
+          wbiImg,
+          referer,
+          params: { qn, fnval: 1, fourk: 0, platform: 'html5', high_quality: qn >= 32 ? 1 : 0 },
+        });
+        if (playRes?.code !== 0 || playRes?.data?.is_preview) continue;
+        const durlObj = Array.isArray(playRes?.data?.durl) && playRes.data.durl.length === 1
+          ? playRes.data.durl[0]
+          : null;
+        if (!durlObj) continue;
+        const streamUrls = sortBiliStreamUrls([
+          durlObj.url,
+          ...(Array.isArray(durlObj.backup_url) ? durlObj.backup_url : []),
+        ]);
+        if (!remoteStreamCandidate) {
+          for (const u of streamUrls) {
+            const safeU = sanitizeSafeBiliStreamUrl(u);
+            if (safeU) {
+              remoteStreamCandidate = safeU;
+              break;
+            }
+          }
+        }
+        if (Number(durlObj.size) > rawMaxBytes) continue;
+        for (const candidateUrl of streamUrls.slice(0, 3)) {
+          try {
+            const fetched = await fetchSafeBiliBytes(candidateUrl, {
+              referer,
+              maxBytes: rawMaxBytes + 1,
+              timeoutMs: 60_000,
+            });
+            if (fetched.buffer.length <= rawMaxBytes && isValidMp4Buffer(fetched.buffer)) {
+              rawMp4 = fetched.buffer;
+              sourceTag = `progressive-qn${qn}`; 
+              break;
+            }
+          } catch {}
+        }
+        if (rawMp4) break;
+      } catch {}
+    }
+
+    if (!rawMp4 && needHeadTail && resolvedFfmpeg && remoteStreamCandidate) {
+      let tmpDir = '';
+      try {
+        tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hakimi-bili-ht-'));
+        const outPath = path.join(tmpDir, 'head_tail.mp4');
+        const httpHeaders = `Referer: ${referer}\r\nUser-Agent: ${DEFAULT_UA}\r\n`;
+        const ht = await encodeHeadTailClip({
+          ffmpegBin: resolvedFfmpeg,
+          inputSpec: remoteStreamCandidate,
+          httpHeaders,
+          tailStartSec,
+          segmentSec: segSec,
+          outPath,
+        });
+        if (ht.ok && ht.buffer) {
+          const filePath = path.resolve(mediaCacheDir(), buildBiliCacheFileName(cacheKey, clipMode));
+          atomicWriteBinaryFile(filePath, ht.buffer);
+          return {
+            ok: true,
+            filePath,
+            mimeType: 'video/mp4',
+            bytes: ht.buffer.length,
+            transcoded: true,
+            source: isOwner ? 'remote-head-tail-15m' : 'remote-head-tail-5m',
+            clipMode,
+            fullLimitSec,
+            headSec: segSec,
+            tailStartSec,
+            tailSec: Math.min(segSec, Math.max(0, durationSec - tailStartSec)),
+          };
+        }
+      } catch {
+      } finally {
+        if (tmpDir) {
+          try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+        }
+      }
+    }
+
+    if (!rawMp4 && resolvedFfmpeg) {
+      let tmpDir = '';
+      try {
+        const dashRes = await requestPlayUrl({
+          bvid,
+          aid,
+          cid,
+          cred,
+          wbiImg,
+          referer,
+          params: { qn: durationSec > 600 ? 32 : 64, fnval: 16, fourk: 0 },
+        });
+        const dash = dashRes?.code === 0 && !dashRes?.data?.is_preview ? dashRes?.data?.dash : null;
+        const videos = Array.isArray(dash?.video) ? dash.video : [];
+        const audios = Array.isArray(dash?.audio) ? dash.audio : [];
+        const estBytes = (t) => Number(t?.size) || Math.round(((Number(t?.bandwidth) || 0) * Math.max(10, durationSec || 60)) / 8);
+        const maxH = durationSec > 600 ? 480 : 720;
+        const targetH = durationSec > 600 ? 480 : 720;
+        const videoTrackCap = Math.max(45 * 1024 * 1024, rawMaxBytes - 20 * 1024 * 1024);
+        const pickVideo = videos
+          .filter((v) => (!v.height || Number(v.height) <= maxH) && estBytes(v) <= videoTrackCap)
+          .sort((a, b) => {
+            const aAvc = /^avc/i.test(String(a.codecs || '')) ? 0 : 1;
+            const bAvc = /^avc/i.test(String(b.codecs || '')) ? 0 : 1;
+            if (aAvc !== bAvc) return aAvc - bAvc;
+            return Math.abs((Number(a.height) || 0) - targetH) - Math.abs((Number(b.height) || 0) - targetH)
+              || estBytes(a) - estBytes(b);
+          })[0] || videos.sort((a, b) => estBytes(a) - estBytes(b))[0];
+        const pickAudio = audios
+          .filter((a) => estBytes(a) <= 20 * 1024 * 1024)
+          .sort((a, b) => (Number(a.bandwidth) || 0) - (Number(b.bandwidth) || 0))[0] || null;
+
+        const downloadTrack = async (track, maxBytes) => {
+          if (!track) return null;
+          const urls = sortBiliStreamUrls([
+            track.baseUrl || track.base_url || track.url,
+            ...(Array.isArray(track.backupUrl) ? track.backupUrl : []),
+            ...(Array.isArray(track.backup_url) ? track.backup_url : []),
+          ]);
+          for (const u of urls.slice(0, 3)) {
+            try {
+              const fetched = await fetchSafeBiliBytes(u, { referer, maxBytes: maxBytes + 1, timeoutMs: 60_000 });
+              if (fetched.buffer.length <= maxBytes && isValidMp4Buffer(fetched.buffer)) {
+                return fetched.buffer;
+              }
+            } catch {}
+          }
+          return null;
+        };
+
+        if (pickVideo) {
+          const [vBuf, aBuf] = await Promise.all([
+            downloadTrack(pickVideo, videoTrackCap),
+            pickAudio ? downloadTrack(pickAudio, 20 * 1024 * 1024) : Promise.resolve(null),
+          ]);
+          if (vBuf) {
+            tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hakimi-bili-mux-'));
+            const vPath = path.join(tmpDir, 'v.m4s');
+            const outPath = path.join(tmpDir, 'mux.mp4');
+            fs.writeFileSync(vPath, vBuf);
+            const args = ['-hide_banner', '-loglevel', 'error', '-y', '-i', vPath];
+            if (aBuf) {
+              const aPath = path.join(tmpDir, 'a.m4s');
+              fs.writeFileSync(aPath, aBuf);
+              args.push('-i', aPath);
+            }
+            args.push('-c', 'copy', '-movflags', '+faststart', outPath);
+            await runFfmpegArgs(resolvedFfmpeg, args, 45_000);
+            if (fs.existsSync(outPath)) {
+              const muxBuf = fs.readFileSync(outPath);
+              if (isValidMp4Buffer(muxBuf)) {
+                rawMp4 = muxBuf;
+                sourceTag = aBuf ? 'dash-mux' : 'dash-video-only';
+              }
+            }
+          }
+        }
+      } catch {
+      } finally {
+        if (tmpDir) {
+          try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+        }
+      }
+    }
+
+    if (!rawMp4) {
+      return {
+        ok: false,
+        clipMode,
+        reason: '未能拉取可播放的 B 站视频流（可能是大会员/版权受限或节点超时）',
+      };
+    }
+
+    let finalBuf = rawMp4;
+    let transcoded = false;
+
+    if (needHeadTail) {
+      let tmpDir = '';
+      try {
+        tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hakimi-bili-ht-'));
+        const inPath = path.join(tmpDir, 'in.mp4');
+        const outPath = path.join(tmpDir, 'head_tail.mp4');
+        fs.writeFileSync(inPath, finalBuf);
+        const ht = await encodeHeadTailClip({
+          ffmpegBin: resolvedFfmpeg,
+          inputSpec: inPath,
+          tailStartSec,
+          segmentSec: segSec,
+          outPath,
+        });
+        if (!ht.ok || !ht.buffer) {
+          return {
+            ok: false,
+            clipMode,
+            reason: `超长视频头尾各 ${isOwner ? '15' : '5'} 分钟拼接失败，已自动降级为字幕/热评/画面预览模式`,
+          };
+        }
+        finalBuf = ht.buffer;
+        transcoded = true;
+      } catch (err) {
+        return { ok: false, clipMode, reason: `头尾截取拼接失败：${err?.message || err}` };
+      } finally {
+        if (tmpDir) {
+          try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+        }
+      }
+    } else if (finalBuf.length > BILI_NATIVE_TARGET_MAX_BYTES) {
+      if (!resolvedFfmpeg) {
+        return {
+          ok: false,
+          clipMode,
+          reason: `视频体积 (${Math.round(finalBuf.length / 1024 / 1024)}MB) 超过原生直看上限 (${Math.round(BILI_NATIVE_TARGET_MAX_BYTES / 1024 / 1024)}MB) 且未检测到 ffmpeg 压缩`,
+        };
+      }
+      let tmpDir = '';
+      try {
+        tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hakimi-bili-cmp-'));
+        const inPath = path.join(tmpDir, 'in.mp4');
+        const outPath = path.join(tmpDir, 'out.mp4');
+        fs.writeFileSync(inPath, finalBuf);
+        const passes = durationSec > 900
+          ? [
+              { height: 360, fps: 6, crf: 32, audioBr: '40k' },
+              { height: 360, fps: 4, crf: 35, audioBr: '32k' },
+              { height: 270, fps: 3, crf: 37, audioBr: '24k' },
+            ]
+          : [
+              { height: 480, fps: 8, crf: 30, audioBr: '48k' },
+              { height: 360, fps: 6, crf: 34, audioBr: '40k' },
+              { height: 270, fps: 4, crf: 37, audioBr: '24k' },
+            ];
+        let compressed = null;
+        for (const p of passes) {
+          await runFfmpegArgs(resolvedFfmpeg, [
+            '-hide_banner',
+            '-loglevel', 'error',
+            '-y',
+            '-i', inPath,
+            '-vf', `scale=-2:'min(${p.height},ih)',fps=${p.fps}`,
+            '-c:v', 'libx264',
+            '-preset', 'veryfast',
+            '-crf', String(p.crf),
+            '-pix_fmt', 'yuv420p',
+            '-c:a', 'aac',
+            '-ac', '1',
+            '-b:a', p.audioBr,
+            '-movflags', '+faststart',
+            outPath,
+          ], 120_000);
+          if (fs.existsSync(outPath)) {
+            const cmpBuf = fs.readFileSync(outPath);
+            if (isValidMp4Buffer(cmpBuf) && cmpBuf.length <= BILI_NATIVE_TARGET_MAX_BYTES) {
+              compressed = cmpBuf;
+              break;
+            }
+          }
+        }
+        if (!compressed) {
+          return {
+            ok: false,
+            clipMode,
+            reason: '视频压缩后仍超出 14MB 体积上限，已自动降级为字幕/热评/画面预览模式',
+          };
+        }
+        finalBuf = compressed;
+        transcoded = true;
+      } catch (err) {
+        return { ok: false, clipMode, reason: `本地视频压缩失败：${err?.message || err}` };
+      } finally {
+        if (tmpDir) {
+          try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+        }
+      }
+    }
+
+    const filePath = path.resolve(mediaCacheDir(), buildBiliCacheFileName(cacheKey, clipMode));
+    atomicWriteBinaryFile(filePath, finalBuf);
+    return {
+      ok: true,
+      filePath,
+      mimeType: 'video/mp4',
+      bytes: finalBuf.length,
+      transcoded,
+      source: sourceTag,
+      clipMode,
+      fullLimitSec,
+      ...(needHeadTail
+        ? {
+            headSec: segSec,
+            tailStartSec,
+            tailSec: Math.min(segSec, Math.max(0, durationSec - tailStartSec)),
+          }
+        : {}),
+    };
+  }
+
+  // ── 视频阅读（元信息 + WBI 字幕 + 热评 + 1天视频 / 3天看片笔记缓存） ─────────
+  async function resolveShortUrlIfNeeded(rawInput) {
+    let text = String(rawInput || '').trim();
+    for (let hop = 0; hop < 3; hop += 1) {
+      const m = text.match(/https?:\/\/(?:b23\.tv|bili2233\.cn)\/[A-Za-z0-9_-]+/i);
+      if (!m) return text;
+      try {
+        await throttle();
+        const res = await fetchImpl(m[0], {
+          method: 'GET',
+          redirect: 'manual',
+          headers: { 'user-agent': DEFAULT_UA },
+          signal: AbortSignal.timeout(10_000),
+        });
+        const loc = res.headers?.get?.('location') || '';
+        if (!loc) return text;
+        const u = new URL(loc, m[0]);
+        const host = u.hostname.toLowerCase();
+        if (host === 'bilibili.com' || host.endsWith('.bilibili.com')) {
+          return u.href;
+        }
+        if (host === 'b23.tv' || host === 'bili2233.cn') {
+          text = u.href;
+          continue;
+        }
+        return text;
+      } catch {
+        return text;
+      }
+    }
     return text;
+  }
+
+  const cacheDmPictures = messages => cachePictures(getStateDir(), [...messages].reverse());
+  const pageSize = n => Math.max(1, Math.min(30, Math.floor(Number(n) || 10)));
+
+  async function readComments(type, oid, { limit, query, picturesOnly, cacheImages, cred, referer } = {}) {
+    if (![1, 11, 12, 17].includes(Number(type)) || !/^[1-9]\d{0,23}$/.test(oid)) throw new Error('动态评论类型或 ID 无效');
+    const wanted = pageSize(limit);
+    // /x/v2/reply accepts at most 20 per page. Keep ps stable across pages.
+    const ps = query || picturesOnly ? 20 : Math.min(20, wanted);
+    const url = API_ORIGIN + '/x/v2/reply?type=' + Number(type) + '&oid=' + oid + '&sort=2&ps=' + ps;
+    const res = await apiGetJson(url + '&pn=1', { cred, referer });
+    if (res?.code !== 0 || !res.data) throw new Error('B 站评论读取失败');
+    const options = { query, picturesOnly, limit: wanted };
+    let commentsPartial = false;
+    let comments = selectComments(res.data, options);
+    const rows = res.data.replies || [];
+    const total = res.data.page?.count;
+    if (comments.length < wanted && rows.length === ps && (total == null || Number(total) > ps)) {
+      const next = await apiGetJson(url + '&pn=2', { cred, referer }).catch(() => null);
+      if (next?.code === 0 && next.data) {
+        // Share the ID set across pinned and repeated replies on both pages.
+        comments = selectComments({ ...res.data, replies: rows.concat(next.data.replies || []) }, options);
+      } else {
+        commentsPartial = true;
+      }
+    }
+    const pics = comments.flatMap(c => c.pictures || []);
+    if (cacheImages) await cachePictures(getStateDir(), pics);
+    return { comments, ...(commentsPartial && { commentsPartial: true }), ...(pics.some(p => p.localImagePath) && { commentImageHint: '用 read_file(Path=localImagePath) 查看缓存的评论配图' }) };
+  }
+
+  async function getUserDynamics(mid, { limit, cacheImages } = {}) {
+    if (!/^[1-9]\d{0,19}$/.test(mid)) throw new Error('B 站 UID 无效');
+    const cred = loadStoredCred();
+    const nav = await getNav({ cred });
+    if (!nav?.data?.wbi_img) throw new Error('无法获取 B 站动态 WBI 签名密钥');
+    const query = signWbi({ host_mid: mid, features: 'itemOpusStyle' }, nav.data.wbi_img, now());
+    const res = await apiGetJson(API_ORIGIN + '/x/polymer/web-dynamic/v1/feed/space?' + query,
+      { cred, referer: 'https://space.bilibili.com/' + mid + '/dynamic' });
+    if (res?.code !== 0 || !Array.isArray(res.data?.items)) throw new Error('B 站动态读取失败');
+    const dynamics = res.data.items.slice(0, pageSize(limit)).map(dynamicSummary);
+    if (cacheImages) await cachePictures(getStateDir(), dynamics.flatMap(d => d.pictures));
+    return { dynamics };
   }
 
   async function readVideo(rawInput, {
@@ -1335,7 +1682,17 @@ export function createBiliClient({
     includeComments = true,
     visual = 'none',
     maxSubtitleLines = 120,
-    maxComments = 10,
+    maxComments = 10, commentQuery, picturesOnly, cacheImages,
+    forceRewatch = false,
+    isOwner = false,
+    sessionKey = '',
+    videoCacheTtlMs = 0,
+    noteCacheTtlMs = BILI_WATCH_NOTE_TTL_MS,
+    fileCacheTtlMs = BILI_VIDEO_FILE_TTL_MS,
+    groupFullMaxSec = BILI_GROUP_FULL_MAX_DURATION_SEC,
+    ownerFullMaxSec = BILI_OWNER_FULL_MAX_DURATION_SEC,
+    groupHeadTailSec = BILI_GROUP_HEAD_TAIL_SEGMENT_SEC,
+    ownerHeadTailSec = BILI_OWNER_HEAD_TAIL_SEGMENT_SEC,
   } = {}) {
     const resolvedText = await resolveShortUrlIfNeeded(rawInput);
     const idObj = parseVideoIdentifier(resolvedText);
@@ -1454,33 +1811,200 @@ export function createBiliClient({
 
     if (includeComments && aid) {
       try {
-        const ps = Math.min(30, Math.max(1, Number(maxComments) || 10));
-        const repRes = await apiGetJson(`${API_ORIGIN}/x/v2/reply?type=1&oid=${encodeURIComponent(aid)}&sort=2&ps=${ps}&pn=1`, {
-          cred,
-          referer,
-        });
-        if (repRes?.code === 0 && repRes?.data) {
-          const mapComment = (r, tag = '') => ({
-            rpid: String(r?.rpid_str ?? r?.rpid ?? ''),
-            mid: String(r?.member?.mid ?? ''),
-            uname: String(r?.member?.uname ?? ''),
-            like: Number(r?.like ?? 0),
-            rcount: Number(r?.rcount ?? 0),
-            message: String(r?.content?.message ?? '').replace(/\s+/g, ' ').trim().slice(0, 300),
-            ...(tag ? { tag } : {}),
-          });
-          const tops = [
-            ...(Array.isArray(repRes.data.top_replies) ? repRes.data.top_replies.map((r) => mapComment(r, '置顶')) : []),
-            ...(repRes.data.upper?.top ? [mapComment(repRes.data.upper.top, 'UP置顶')] : []),
-          ];
-          const normal = Array.isArray(repRes.data.replies) ? repRes.data.replies.map((r) => mapComment(r)) : [];
-          summary.comments = [...tops, ...normal].slice(0, ps);
-        }
+        Object.assign(summary, await readComments(1, aid, {
+          limit: maxComments, query: commentQuery, picturesOnly, cacheImages, cred, referer,
+        }));
       } catch {}
     }
 
     const normVisual = String(visual || 'none').toLowerCase();
-    if (normVisual === 'grid' || (normVisual === 'auto' && !summary.subtitle)) {
+    const noteTtl = Math.max(60_000, Number(videoCacheTtlMs || noteCacheTtlMs) || BILI_WATCH_NOTE_TTL_MS);
+    const fileTtl = Math.max(60_000, Number(fileCacheTtlMs) || BILI_VIDEO_FILE_TTL_MS);
+    const fullLimitSec = isOwner ? ownerFullMaxSec : groupFullMaxSec;
+    const requestedClipMode = summary.durationSec > fullLimitSec
+      ? (isOwner ? 'head-tail-15m' : 'head-tail-5m')
+      : 'full';
+    const cacheObj = loadAndPruneVideoCache({ noteTtlMs: noteTtl, fileTtlMs: fileTtl });
+    const foundCache = findVideoCacheEntry(cacheObj.entries, { bvid, aid, page: activePageNum });
+    const cacheKey = foundCache.key || `${bvid || `av${aid}`}:p${activePageNum}`;
+    const existing = foundCache.entry;
+    const curNow = now();
+    const isFreshWatched = Boolean(existing && Number(existing.noteExpiresAt || existing.expiresAt) > curNow && Number(existing.watchCount || 0) >= 1);
+    const cacheSatisfiesClip = Boolean(
+      isFreshWatched
+      && clipModeRank(existing.clipMode || 'full') >= clipModeRank(requestedClipMode),
+    );
+    let existingFileSize = 0;
+    if (existing?.filePath && Number(existing.fileExpiresAt) > curNow && fs.existsSync(existing.filePath)) {
+      try { existingFileSize = fs.statSync(existing.filePath).size; } catch { existingFileSize = 0; }
+    }
+    const hasFreshFile = Boolean(
+      existing
+      && existingFileSize > 0
+      && existingFileSize <= BILI_NATIVE_TARGET_MAX_BYTES
+      && clipModeRank(existing.clipMode || 'full') >= clipModeRank(requestedClipMode),
+    );
+    if (isFreshWatched && existing?.watchNote) {
+      summary.watchNote = String(existing.watchNote);
+    }
+
+    if (normVisual === 'native') {
+      if (cacheSatisfiesClip && !forceRewatch) {
+        const noteExp = Number(existing.noteExpiresAt || existing.expiresAt);
+        const fileExp = hasFreshFile ? Number(existing.fileExpiresAt) : 0;
+        summary.video = {
+          ok: true,
+          mode: 'cached-watched',
+          clipMode: existing.clipMode || 'full',
+          alreadyWatched: true,
+          cached: true,
+          fileCached: hasFreshFile,
+          watchCount: Number(existing.watchCount) || 1,
+          watchedAt: new Date(Number(existing.lastWatchedAt || existing.createdAt || curNow)).toISOString(),
+          noteExpiresAt: new Date(noteExp).toISOString(),
+          expiresAt: new Date(noteExp).toISOString(),
+          ...(fileExp ? { fileExpiresAt: new Date(fileExp).toISOString() } : {}),
+          bytes: hasFreshFile ? (Number(existing.bytes) || 0) : 0,
+          watchNote: String(existing.watchNote || ''),
+          noteUpdatedAt: existing.noteUpdatedAt ? new Date(Number(existing.noteUpdatedAt)).toISOString() : '',
+          note: existing.watchNote
+            ? '命中3天看片笔记缓存：该视频近期已看过，直接参考 watchNote 看片笔记与下方元信息/热评互动即可，无需重复调用 read_file 观看'
+            : '命中3天观看记录缓存：该视频近期已看过，无需重复调用 read_file 观看；仅当明确要求重看画面细节时传 forceRewatch=true',
+        };
+        summary.visual = null;
+      } else if (cacheSatisfiesClip && forceRewatch && hasFreshFile) {
+        const st = fs.statSync(existing.filePath);
+        const nextNoteExp = curNow + noteTtl;
+        existing.watchCount = (Number(existing.watchCount) || 1) + 1;
+        existing.lastWatchedAt = curNow;
+        existing.noteExpiresAt = nextNoteExp;
+        existing.expiresAt = nextNoteExp;
+        if (sessionKey) {
+          existing.watchedBySessions = { ...(existing.watchedBySessions || {}), [String(sessionKey)]: curNow };
+        }
+        saveVideoCache(cacheObj);
+        summary.video = {
+          ok: true,
+          mode: 'native',
+          clipMode: existing.clipMode || 'full',
+          filePath: existing.filePath,
+          mimeType: 'video/mp4',
+          bytes: st.size,
+          cached: true,
+          fileCached: true,
+          alreadyWatched: true,
+          rewatching: true,
+          watchCount: existing.watchCount,
+          watchNote: String(existing.watchNote || ''),
+          fileExpiresAt: new Date(Number(existing.fileExpiresAt)).toISOString(),
+          noteExpiresAt: new Date(nextNoteExp).toISOString(),
+          expiresAt: new Date(nextNoteExp).toISOString(),
+          note: '命中1天本地视频缓存（免重复下载），可直接调用 read_file 原生重看',
+        };
+        summary.visual = null;
+      } else {
+        const dl = await downloadBiliNativeVideo({
+          bvid,
+          aid,
+          cid,
+          durationSec: summary.durationSec,
+          cred,
+          wbiImg,
+          referer,
+          cacheKey,
+          isOwner,
+          groupFullMaxSec,
+          ownerFullMaxSec,
+          groupHeadTailSec,
+          ownerHeadTailSec,
+        });
+        if (dl.ok && dl.filePath) {
+          const noteExpiresAt = curNow + noteTtl;
+          const fileExpiresAt = curNow + fileTtl;
+          const nextWatchCount = (Number(existing?.watchCount) || 0) + 1;
+          const prevFilePath = existing?.filePath && existing.filePath !== dl.filePath ? existing.filePath : '';
+          if (prevFilePath && BILI_NATIVE_CACHE_FILE_RE.test(path.basename(prevFilePath))) {
+            try { if (fs.existsSync(prevFilePath)) fs.unlinkSync(prevFilePath); } catch {}
+          }
+          cacheObj.entries[cacheKey] = {
+            key: cacheKey,
+            bvid,
+            aid,
+            cid,
+            page: activePageNum,
+            clipMode: dl.clipMode || requestedClipMode,
+            title: summary.title,
+            ownerName: summary.owner.name,
+            durationSec: summary.durationSec,
+            filePath: dl.filePath,
+            mimeType: dl.mimeType,
+            bytes: dl.bytes,
+            source: dl.source,
+            transcoded: Boolean(dl.transcoded),
+            createdAt: Number(existing?.createdAt) || curNow,
+            fileCreatedAt: curNow,
+            fileExpiresAt,
+            lastWatchedAt: curNow,
+            noteExpiresAt,
+            expiresAt: noteExpiresAt,
+            watchCount: nextWatchCount,
+            watchNote: String(existing?.watchNote || ''),
+            noteUpdatedAt: Number(existing?.noteUpdatedAt) || 0,
+            watchedBySessions: {
+              ...(existing?.watchedBySessions || {}),
+              ...(sessionKey ? { [String(sessionKey)]: curNow } : {}),
+            },
+          };
+          saveVideoCache(cacheObj);
+          const isHeadTail = dl.clipMode === 'head-tail-5m' || dl.clipMode === 'head-tail-15m';
+          const segMinLabel = dl.clipMode === 'head-tail-15m' ? '15' : '5';
+          const clipDesc = isHeadTail
+            ? `原片 ${summary.durationText} 超出${isOwner ? '主人 30 分钟' : '群友 10 分钟'}完整点播上限，已自动拼接头 ${segMinLabel} 分钟（00:00–${formatSec(dl.headSec)}）与尾 ${segMinLabel} 分钟（${formatSec(dl.tailStartSec)}–${summary.durationText}）`
+            : `完整视频 ${summary.durationText}（未裁切）`;
+          summary.video = {
+            ok: true,
+            mode: 'native',
+            clipMode: dl.clipMode || requestedClipMode,
+            fullLimitSec: dl.fullLimitSec || fullLimitSec,
+            ...(isHeadTail
+              ? { headSec: dl.headSec, tailStartSec: dl.tailStartSec, tailSec: dl.tailSec }
+              : {}),
+            filePath: dl.filePath,
+            mimeType: dl.mimeType,
+            bytes: dl.bytes,
+            cached: false,
+            fileCached: true,
+            alreadyWatched: Boolean(isFreshWatched),
+            ...(isFreshWatched && forceRewatch ? { rewatching: true } : {}),
+            transcoded: Boolean(dl.transcoded),
+            source: dl.source,
+            watchNote: String(existing?.watchNote || ''),
+            fileExpiresAt: new Date(fileExpiresAt).toISOString(),
+            noteExpiresAt: new Date(noteExpiresAt).toISOString(),
+            expiresAt: new Date(noteExpiresAt).toISOString(),
+            note: `${clipDesc}已解析到本地（视频缓存1天），请调用 read_file 原生观看画面与声音，并在看完后保存3天看片笔记以免重复观看`,
+          };
+          summary.visual = null;
+        } else {
+          summary.video = {
+            ok: false,
+            mode: 'fallback',
+            clipMode: dl.clipMode || requestedClipMode,
+            reason: dl.reason || '未能拉取本地视频流，已自动降级为画面预览模式',
+          };
+          summary.visual = await buildVideoVisual({
+            bvid,
+            cid,
+            durationSec: summary.durationSec,
+            coverUrl,
+            cred,
+            wbiImg,
+            referer,
+            mode: summary.subtitle ? 'cover' : 'grid',
+          });
+        }
+      }
+    } else if (normVisual === 'grid' || (normVisual === 'auto' && !summary.subtitle)) {
       summary.visual = await buildVideoVisual({
         bvid,
         cid,
@@ -1670,15 +2194,16 @@ export function createBiliClient({
   }
 
   async function uploadImage(filePath) {
-    const abs = path.resolve(String(filePath || '').trim());
-    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
+    const remote = Buffer.isBuffer(filePath);
+    const abs = remote ? '' : path.resolve(String(filePath || '').trim());
+    if (!remote && (!fs.existsSync(abs) || !fs.statSync(abs).isFile())) {
       throw new Error(`图片文件不存在：${abs}`);
     }
-    const ext = path.extname(abs).toLowerCase();
+    const ext = remote ? '.' + sniffImage(filePath)?.format : path.extname(abs).toLowerCase();
     if (!IMAGE_MIME_MAP[ext]) {
       throw new Error('仅支持上传 PNG / JPG / GIF / WEBP 图片');
     }
-    const buf = fs.readFileSync(abs);
+    const buf = remote ? filePath : fs.readFileSync(abs);
     if (!buf.length || buf.length > 15 * 1024 * 1024) {
       throw new Error('图片文件为空或超过 15MB 限制');
     }
@@ -1696,7 +2221,7 @@ export function createBiliClient({
     const headers = await buildHeaders(cred, 'https://t.bilibili.com/');
     const fd = new FormData();
     fd.append('csrf', cred.bili_jct);
-    fd.append('file_up', new Blob([buf], { type: IMAGE_MIME_MAP[ext] }), path.basename(abs));
+    fd.append('file_up', new Blob([buf], { type: IMAGE_MIME_MAP[ext] }), remote ? 'sticker' + ext : path.basename(abs));
     fd.append('category', 'daily');
     fd.append('biz', 'new_dyn');
 
@@ -1749,7 +2274,7 @@ export function createBiliClient({
     }
 
     const msgText = String(text || '').trim();
-    const imgPath = String(imagePath || '').trim();
+    const imgPath = Buffer.isBuffer(imagePath) ? imagePath : String(imagePath || '').trim();
     if (!msgText && !imgPath) {
       throw new Error('私信文字与图片不能同时为空');
     }
@@ -1896,7 +2421,7 @@ export function createBiliClient({
     if (resolvedRoot) params.root = resolvedRoot;
     if (resolvedParent) params.parent = resolvedParent;
 
-    const imgPath = String(imagePath || '').trim();
+    const imgPath = Buffer.isBuffer(imagePath) ? imagePath : String(imagePath || '').trim();
     if (imgPath) {
       const pic = await uploadImage(imgPath);
       params.pictures = JSON.stringify([
@@ -2145,7 +2670,7 @@ export function createBiliClient({
     logout,
     getStatus,
     checkRelation,
-    readVideo,
+    readVideo, getUserDynamics, readComments, cacheDmPictures,
     searchVideos,
     getInbox,
     getDmHistory,
@@ -2157,5 +2682,7 @@ export function createBiliClient({
     pollNewEvents,
     runSilentRoamPick,
     fetchSafeBiliBytes,
+    saveVideoWatchNote,
+    getVideoCache: (opts) => loadAndPruneVideoCache(opts),
   };
 }

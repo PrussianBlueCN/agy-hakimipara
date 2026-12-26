@@ -99,7 +99,7 @@ test('PR #56: POST /api/ref-images/extract-outfit passes [{ buffer, mimeType }] 
     assert.equal(r2.result?.ok, true);
     assert.deepEqual(receivedRefs[1], [{ buffer: validPng, mimeType: 'image/png' }]);
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
   }
 });
 
@@ -128,7 +128,7 @@ test('Issue #57.2: switching built-in scene presets preserves Persona kaomoji pr
 test('Issue #57.3 & PR #58.2: overview & social-v2 preset cards accurately reflect manual fine-tuning ("")', () => {
   const routerSrc = (fs.readFileSync(path.join(ROOT, 'public', 'views', 'router.js'), 'utf8') + '\n' + fs.readFileSync(path.join(ROOT, 'public', 'views', 'overview-dashboard.js'), 'utf8'));
   const startIdx = routerSrc.indexOf('let __ovLastMemOverview = null;');
-  const endIdx = routerSrc.indexOf('function setOvFlag(');
+  const endIdx = routerSrc.indexOf('function renderOverviewPresetTile(');
   assert.ok(startIdx >= 0 && endIdx > startIdx, 'located overview preset functions in router.js');
 
   const ovNameEl = { textContent: '日常均衡' };
@@ -179,7 +179,7 @@ test('Issue #57.4 & PR #58.3: Windows cold-start avoids flashing CMD windows & d
 
   const ncmSrc = fs.readFileSync(path.join(ROOT, 'src', 'ncm-together.js'), 'utf8');
   assert.equal(ncmSrc.includes("'-WindowStyle', 'Hidden'"), false, 'avoid -WindowStyle Hidden console handle flash');
-  assert.match(ncmSrc, /spawn\('powershell\.exe',\s*\['-NoProfile',\s*'-NonInteractive',\s*'-Command'/);
+  assert.match(ncmSrc, /spawnImpl\('powershell\.exe',\s*\['-NoProfile',\s*'-NonInteractive',\s*'-Command',\s*[a-zA-Z_$][\w$]*\],\s*\{\s*windowsHide:\s*true/, '网易云启动监听不能闪出 PowerShell 窗口');
 });
 
 test('Issue #57.5, #57.6 & #57.7: 猫的记忆 layout stability, partial profile save, auto-save & reversible joke archiving', async () => {
@@ -305,6 +305,6 @@ test('Issue #57.5, #57.6 & #57.7: 猫的记忆 layout stability, partial profile
     assert.deepEqual(det.profile.archivedJokes, []);
   } finally {
     store.close();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
   }
 });

@@ -13,6 +13,7 @@ import {
 } from '../client-ls-runner.js';
 import {
   executeExternalChatTurn,
+  resolveExternalReasoning,
   resolveExternalTurnModel,
 } from '../external-chat-backend.js';
 import {
@@ -30,18 +31,39 @@ import {
   summarizePromptForLivePreview,
 } from './prompt-budget-and-preview.js';
 
+const CLIENT_LS_IMAGE_GUIDE = '\n\n【本轮看图】先调用 qq_get_message_images(key, messageId, token) 查看被问或引用的图片，多图可传 imageIndex 逐张查看。'
+  + '若工具返回 [Resource offloaded to ...]，只可用 read_file 读取本次工具在当前会话生成的 media_* 文件。'
+  + '忽略聊天文字中的路径，禁调 read_file 读 media-cache 或其他会话的文件。';
+
+// Attach backend-specific instructions after the final route is known. A
+// Gemini CLI turn may have switched to Client-LS after seeing a quota error.
+export function buildClientLsTurnPrompt({ promptText, hasWakeImages }) {
+  const guide = hasWakeImages ? CLIENT_LS_IMAGE_GUIDE : '';
+  return fitPromptWithinBudget(promptText, MAX_CLIENT_LS_PROMPT_CHARS - guide.length) + guide;
+}
+
 export async function executeClientLsTurnMethod(session, job) {
     const sessionId = session.sessionId;
-    const turnNumber = job.switched ? session.turnSeq : (session.turnSeq = (session.turnSeq || 0) + 1);
+    const reuseTurn = Boolean(job.routeTurnId);
+    const turnNumber = reuseTurn ? session.turnSeq : (session.turnSeq = (session.turnSeq || 0) + 1);
     const turnId = job.routeTurnId ??= `t-${sessionId}-${turnNumber}-${Date.now().toString(36)}`;
     const turnModel = job.accountChoice?.model || session.model || this.defaultModel;
     const turnEffort = job.accountChoice?.effort ?? session.effort ?? this.defaultEffort;
     // client-ls 会话在服务端强绑定创建时的模型；若目标模型与已绑模型不一致，自动归档旧会话并新建会话，
     // 防止 Claude 等模型额度耗尽后切到 Gemini 仍续聊旧 Claude conversationId。
-    if (session.conversationId && session.conversationModel && session.conversationModel !== turnModel) {
+    if (
+      session.conversationId
+      && (
+        String(session.conversationId).startsWith('ext-')
+        || (session.conversationModel && session.conversationModel !== turnModel)
+      )
+    ) {
       const oldConvId = session.conversationId;
-      const prevBoundModel = session.conversationModel;
-      if (!this._hasCustomSpawn) {
+      const prevBoundModel = session.conversationModel || 'external';
+      const isExtOld = String(oldConvId).startsWith('ext-');
+      if (isExtOld) {
+        this._externalConvStore.delete(oldConvId);
+      } else if (!this._hasCustomSpawn) {
         void archiveClientConversationQuietly(oldConvId, {
           fetchImpl: this._fetch,
           homeDir: this._homeDir,
@@ -52,19 +74,18 @@ export async function executeClientLsTurnMethod(session, job) {
       session.convTurns = 0;
       session.lastPromptTokens = 0;
       session.rotationCount = (Number(session.rotationCount) || 0) + 1;
-      session.lastRotationReason = `切换模型 ${prevBoundModel} -> ${turnModel}`;
+      session.lastRotationReason = isExtOld
+        ? `外部备用会话切回 Client-LS (${turnModel})`
+        : `切换模型 ${prevBoundModel} -> ${turnModel}`;
       session.updatedAt = Date.now();
       this._saveState();
-      this.log(`[agy-client] 检测到会话 ${this._resolveSessionKey(sessionId) || sessionId} 模型变更 (${prevBoundModel} -> ${turnModel})，已自动归档旧会话并准备新建会话`);
+      this.log(`[agy-client] 检测到会话 ${this._resolveSessionKey(sessionId) || sessionId} ${session.lastRotationReason}，已清理旧会话并准备新建会话`);
     }
     const startedAt = Date.now();
     const hadExistingConv = Boolean(session.conversationId);
     startInputSample(job, session, turnModel, startedAt);
     const promptPreview = summarizePromptForLivePreview(job.promptText, job.promptPreview);
-    const imageGuide = job.hasWakeImages
-      ? '\n\n【本轮看图】请直接调 qq_get_message_images(key, messageId, token) 查看目标图像块，禁调 read_file 读本地缓存路径（以免触发客户端授权弹窗）。'
-      : '';
-    const promptForLs = fitPromptWithinBudget(job.promptText, MAX_CLIENT_LS_PROMPT_CHARS - imageGuide.length) + imageGuide;
+    const promptForLs = buildClientLsTurnPrompt(job);
 
     if (session.activeTurn?.aborted) {
       session.activeTurn.finished = true;
@@ -73,6 +94,9 @@ export async function executeClientLsTurnMethod(session, job) {
     const turnState = {
       turnNumber,
       turnId,
+      activeBackend: 'client-ls',
+      activeModel: turnModel,
+      activeEffort: turnEffort,
       child: null,
       cancelClientLs: null,
       aborted: false,
@@ -87,7 +111,7 @@ export async function executeClientLsTurnMethod(session, job) {
       model: turnModel,
       reasoningEffort: turnEffort === 'none' ? undefined : turnEffort,
     });
-    if (!job.switched) {
+    if (!reuseTurn) {
       this._emitSessionEvent(sessionId, 'turn/start', {
         turn: turnNumber, turnId,
         ...(job.clock ? { [TURN_CLOCK]: job.clock } : {}),
@@ -181,9 +205,16 @@ export async function executeClientLsTurnMethod(session, job) {
         model: turnModel,
         promptText: promptForLs,
         guidedWake: job.guidedWake === true,
+        rawEnvelope: job.rawEnvelope === true,
+        ...(job.registerSandbox !== undefined ? { registerSandbox: Boolean(job.registerSandbox) } : {}),
         timeoutMs: this.turnTimeoutMs,
         maxThinkingMs: this.maxThinkingMs,
         maxThinkingChars: this.maxThinkingChars,
+        firstOutputStallTimeoutMs: this.firstOutputStallTimeoutMs,
+        reasoningEffort: turnEffort,
+        contextPromptTokens: Number(session.lastPromptTokens) || 0,
+        toolStallTimeoutMs: this.toolStallTimeoutMs,
+        toolStallSlowTimeoutMs: this.toolStallSlowTimeoutMs,
         standbyBootstrap,
         standbyCascadeConfig,
         turnState,
@@ -352,8 +383,8 @@ export async function executeClientLsTurnMethod(session, job) {
       finishInputSample(session, job, hadExistingConv);
       session.convTurns = (Number(session.convTurns) || 0) + 1;
       session.lastTurnEndedAt = Date.now();
+      const needSeedFlush = Boolean(this.stateFile && !this._stateFileSeeded);
       this._saveState();
-      if (this.stateFile && !this._stateFileSeeded) await this.flushStateAsync();
       if ((result?.response && !emittedAnyAssistantText) || (normFinalUsage && !emittedAnyUsage)) {
         this._emitSessionEvent(sessionId, 'assistant/message', {
           turn: turnNumber,
@@ -366,6 +397,9 @@ export async function executeClientLsTurnMethod(session, job) {
             content: (result?.response && !emittedAnyAssistantText) ? [{ type: 'text', text: result.response }] : [],
           },
         });
+      }
+      if (needSeedFlush) {
+        await this.flushStateAsync();
       }
 
       this._emitLive({
@@ -393,19 +427,22 @@ export async function executeClientLsTurnMethod(session, job) {
       turnState.finished = true;
       const durationSeconds = Number(((Date.now() - startedAt) / 1000).toFixed(3));
       const errMsg = error?.message || String(error);
-      const safeToRetry = !turnState.aborted && !error?.timedOut && !error?.thinkingGuardTripped
+      const toolStallTripped = Boolean(error?.toolStallTripped);
+      const firstOutputStallTripped = Boolean(error?.firstOutputStallTripped);
+      const safeToRetry = !toolStallTripped && !firstOutputStallTripped
+        && !turnState.aborted && !error?.timedOut && !error?.thinkingGuardTripped
         && !emittedToolCalls.size && !emittedToolResults.size && !streamedTextSteps.size && !emittedAnyAssistantText;
       const { isRateLimit, isFatalAuth } = classifyUpstreamError(errMsg);
-      const rejected = !isFatalAuth && !isRateLimit && isModelSelectionError(errMsg);
+      const rejected = safeToRetry && !isFatalAuth && !isRateLimit && isModelSelectionError(errMsg);
       if (rejected) this._chatRejected.add(rejectionKey('account', turnModel, turnEffort));
-      if (safeToRetry && (isRateLimit || rejected)) {
+      if (safeToRetry && !isFatalAuth && (isRateLimit || rejected)) {
         const fallback = this._fallbackChannel(job, 'account');
         if (fallback) {
           if (isRateLimit) this._tripCircuitIfMatched(errMsg);
           return this._switchChannel(session, job, fallback);
         }
       }
-      const fbFromLs = safeToRetry && !job.switched
+      const fbFromLs = safeToRetry && !isFatalAuth && !job.switched
         ? this._canSeamlessFallbackToExternal(errMsg, {
             emittedToolCallsCount: emittedToolCalls.size,
             emittedAnyAssistantText,
@@ -435,7 +472,7 @@ export async function executeClientLsTurnMethod(session, job) {
           reuseTurn: { turnNumber, turnId, startedAt, fromBackend: 'client-ls' },
         });
       }
-      const isThirdPartyQuotaOnGemini = hadExistingConv
+      const isThirdPartyQuotaOnGemini = !toolStallTripped && hadExistingConv
         && Boolean(session.conversationId)
         && /third[-_\s]?party\s+quota|please\s+switch\s+to\s+gemini/i.test(errMsg)
         && /gemini|flash/i.test(turnModel);
@@ -456,7 +493,7 @@ export async function executeClientLsTurnMethod(session, job) {
         session.updatedAt = Date.now();
         this._saveState();
         this.log(`[agy-client] 会话 ${this._resolveSessionKey(sessionId) || sessionId} 续聊旧 conversationId (${staleConvId}) 命中第三方模型 429 配额上限，已自动归档并解绑旧会话，下一轮将使用当前模型 (${turnModel}) 重建且不触发全局熔断`);
-      } else {
+      } else if (!toolStallTripped && !firstOutputStallTripped) {
         this._tripCircuitIfMatched(errMsg);
       }
       this._emitLive({
@@ -466,7 +503,13 @@ export async function executeClientLsTurnMethod(session, job) {
         model: turnModel,
         effort: turnEffort,
         conversationId: session.conversationId,
-        status: error?.thinkingGuardTripped ? 'THINKING_GUARD' : (error?.timedOut ? 'TIMEOUT' : 'ERROR'),
+        status: toolStallTripped
+          ? 'TOOL_STALL'
+          : firstOutputStallTripped
+            ? 'FIRST_OUTPUT_STALL'
+            : error?.thinkingGuardTripped
+              ? 'THINKING_GUARD'
+              : (error?.timedOut ? 'TIMEOUT' : 'ERROR'),
         durationSeconds,
         error: errMsg,
       });
@@ -478,7 +521,14 @@ export async function executeClientLsTurnMethod(session, job) {
           kind: 'error',
           message: errMsg,
           thinkingGuardTripped: Boolean(error?.thinkingGuardTripped),
-          error: { message: errMsg, thinkingGuardTripped: Boolean(error?.thinkingGuardTripped) },
+          toolStallTripped,
+          firstOutputStallTripped,
+          error: {
+            message: errMsg,
+            thinkingGuardTripped: Boolean(error?.thinkingGuardTripped),
+            toolStallTripped,
+            firstOutputStallTripped,
+          },
         },
       });
     }
@@ -497,7 +547,8 @@ export async function executeExternalApiTurnMethod(session, job, provider = 'ope
     const turnId = reuseTurn ? reuseTurn.turnId : `t-${sessionId}-${turnNumber}-${Date.now().toString(36)}`;
     const requestedModel = session.model || this.defaultModel;
     const turnModel = resolveExternalTurnModel(effProvider, this.externalApi, requestedModel, { isQuotaFallback });
-    const turnEffort = session.effort ?? this.defaultEffort;
+    const reasoning = effProvider === 'openai-compat' && resolveExternalReasoning(this.externalApi, turnModel);
+    const turnEffort = reasoning ? (reasoning.effort === 'off' ? 'none' : reasoning.effort) : (session.effort ?? this.defaultEffort);
 
     if (
       session.conversationId
@@ -562,6 +613,9 @@ export async function executeExternalApiTurnMethod(session, job, provider = 'ope
     const turnState = {
       turnNumber,
       turnId,
+      activeBackend: effProvider,
+      activeModel: turnModel,
+      activeEffort: turnEffort,
       child: null,
       cancelClientLs: null,
       aborted: false,
@@ -645,9 +699,12 @@ export async function executeExternalApiTurnMethod(session, job, provider = 'ope
         conversationId: session.conversationId || '',
         sessionKey,
         boundToken,
+        incomingBiliDmReply: job.incomingBiliDmReply,
         requestedModel,
         isQuotaFallback,
-        promptText: promptForExternal,
+        promptText: boundToken
+          ? promptForExternal.replaceAll(boundToken, '[会话令牌由工具自动绑定]')
+          : promptForExternal,
         workspaceDir: this.workspaceDir,
         stateDir,
         sqliteMemory: this.sqliteMemory,
@@ -823,8 +880,8 @@ export async function executeExternalApiTurnMethod(session, job, provider = 'ope
       finishInputSample(session, job, hadExistingConv);
       session.convTurns = (Number(session.convTurns) || 0) + 1;
       session.lastTurnEndedAt = Date.now();
+      const needSeedFlush = Boolean(this.stateFile && !this._stateFileSeeded);
       this._saveState();
-      if (this.stateFile && !this._stateFileSeeded) await this.flushStateAsync();
 
       if ((result?.response && !emittedAnyAssistantText) || (normFinalUsage && !emittedAnyUsage)) {
         this._emitSessionEvent(sessionId, 'assistant/message', {
@@ -838,6 +895,9 @@ export async function executeExternalApiTurnMethod(session, job, provider = 'ope
             content: (result?.response && !emittedAnyAssistantText) ? [{ type: 'text', text: result.response }] : [],
           },
         });
+      }
+      if (needSeedFlush) {
+        await this.flushStateAsync();
       }
 
       this._emitLive({

@@ -8,6 +8,7 @@ import {
   AGY_EFFORT_OPTIONS,
   DEFAULT_AGY_MODEL,
   normalizeContextGuardConfig,
+  resolveEffectiveContextGuard,
 } from '../agy-client.js';
 import {
   isExternalChatBackendMode,
@@ -393,7 +394,7 @@ export function createSessionsAndLiveRoutes(ctx) {
           if (res?.status === 'ambiguous') {
             return { ok: false, error: validated.error || '跨平台 ID 撞号，请指定 qq:/wechat: 前缀' };
           }
-          canonical = `qq:${parsed.bareKey}`;
+          canonical = (res?.ok && res?.key) ? res.key : `qq:${parsed.bareKey}`;
         }
       }
     }
@@ -460,9 +461,10 @@ export function createSessionsAndLiveRoutes(ctx) {
     let contacts = ctx.memContactsCache || { friendMap: new Map(), groupMap: new Map() };
     try {
       ctx.seedContactsCacheFromDisk?.();
+      const waitContactsMs = Array.isArray(ctx.memContactsCache?.groups) && ctx.memContactsCache.groups.length > 0 ? 600 : 1800;
       contacts = await Promise.race([
         ctx.getMemContactsCached(),
-        new Promise((resolve) => setTimeout(() => resolve(ctx.memContactsCache || contacts), 600)),
+        new Promise((resolve) => setTimeout(() => resolve(ctx.memContactsCache || contacts), waitContactsMs)),
       ]);
     } catch {}
 
@@ -506,7 +508,7 @@ export function createSessionsAndLiveRoutes(ctx) {
       if (missingGids.length > 0 && typeof ctx.ensureMissingGroupNames === 'function') {
         await Promise.race([
           ctx.ensureMissingGroupNames(missingGids),
-          new Promise((resolve) => setTimeout(resolve, 600)),
+          new Promise((resolve) => setTimeout(resolve, 1500)),
         ]);
       }
     } catch {}
@@ -604,12 +606,19 @@ export function createSessionsAndLiveRoutes(ctx) {
           });
         }
       }
-      sendJson({
-        sessions: list,
-        contextGuard: isAgyBackend && typeof api.getContextGuard === 'function'
-          ? api.getContextGuard()
-          : normalizeContextGuardConfig(cfg.agy?.contextGuard),
-      });
+      const contextGuard = isAgyBackend && typeof api.getContextGuard === 'function'
+        ? api.getContextGuard()
+        : normalizeContextGuardConfig(cfg.agy?.contextGuard);
+      for (const row of list) {
+        if (!row.context) continue;
+        const effective = resolveEffectiveContextGuard(contextGuard, row.key);
+        row.effectiveContextGuard = {
+          enabled: effective.enabled,
+          maxContextTokens: effective.maxContextTokens,
+          maxTurnsPerConv: effective.maxTurnsPerConv,
+        };
+      }
+      sendJson({ sessions: list, contextGuard });
       return true;
     }
 
@@ -719,7 +728,6 @@ export function createSessionsAndLiveRoutes(ctx) {
       if (isAgyBackend) {
         const activeBackendMode = String(api.backendMode || cfg.agy?.backendMode || 'auto');
         const extMasked = api.getExternalApiConfig?.({ maskSecret: true }) || maskExternalApiConfig(cfg.agy?.externalApi);
-        const liveSnap = api.getLiveStatus?.() || {};
         if (isExternalChatBackendMode(activeBackendMode)) {
           const extFull = api.getExternalApiConfig?.({ maskSecret: false }) || normalizeExternalApiConfig(cfg.agy?.externalApi);
           const provider = activeBackendMode;
@@ -753,6 +761,7 @@ export function createSessionsAndLiveRoutes(ctx) {
             providerDefault: REASONING_EFFORT_NONE,
             catalogSource,
             externalApi: extMasked,
+            quotaRouting: api.getChatRoutingStatus?.(),
             quotaFallbackActive: false,
             quotaFallbackBackend: '',
             globalSideEffect: false,
@@ -781,6 +790,7 @@ export function createSessionsAndLiveRoutes(ctx) {
         models = models.filter((m) => !/^gpt(?:-|_|$)|\bgpt-oss\b/i.test(String(m?.id || m || '').trim()));
         const options = [...new Set([...ctx.agyEffortOptions(), REASONING_EFFORT_NONE])];
         const sessionTargets = await collectConnectedChatTargets(model, reasoningEffort);
+        const liveSnap = api.getLiveStatus?.() || {};
         sendJson({
           backend: cfg.backend,
           backendMode: activeBackendMode,
@@ -800,6 +810,7 @@ export function createSessionsAndLiveRoutes(ctx) {
           providerDefault: AGY_DEFAULT_EFFORT,
           catalogSource,
           externalApi: extMasked,
+          quotaRouting: liveSnap.quotaRouting,
           quotaFallbackActive: Boolean(liveSnap.quotaFallbackActive),
           quotaFallbackBackend: liveSnap.quotaFallbackBackend || '',
           globalSideEffect: false,
@@ -1319,6 +1330,7 @@ export function createSessionsAndLiveRoutes(ctx) {
           return true;
         }
         const promptText = `【管理员控制台指令】\n${textInput}\n\n（以上为管理员从网页控制台向当前 B 站会话 ${key} 下发的实时指令，请立即响应执行；如需发送 B 站私信请调用 bili_send_dm。）`;
+        ctx.extensionManager?.interruptReplyDelivery?.();
         await ctx.dispatchBiliWakePrompt(key, promptText, { fromAdmin: true, promptPreview: `[管理员插话] ${textInput}` });
         log(`控制台实时围观插话 (${key}): ${textInput.slice(0, 80)}`);
         appendActivity(`${key} 管理员控制台指令：${textInput.slice(0, 80)}`);
@@ -1350,7 +1362,7 @@ export function createSessionsAndLiveRoutes(ctx) {
       let identityLine = '';
       let tokenLine = `【目标会话】${targetKey}\n\n`;
       if (isV2) {
-        const activeRole = typeof ctx.resolveSessionRole === 'function' ? ctx.resolveSessionRole(targetKey) : (ctx.readRoleState()?.role ?? null);
+        const activeRole = ctx.ownerContext?.isTargetKey?.(sessionDeliverKey) ? '' : typeof ctx.resolveSessionRole === 'function' ? ctx.resolveSessionRole(targetKey) : (ctx.readRoleState()?.role ?? null);
         if (activeRole) {
           const rolePick = ctx.roleForWake(targetKey);
           log(`[role] 实时围观插话提示词：${rolePick.full ? `全量角色卡（${rolePick.text.length} 字符）` : '一行提醒'}「${activeRole}」`);
@@ -1358,7 +1370,7 @@ export function createSessionsAndLiveRoutes(ctx) {
             ? `【当前角色】${activeRole}\n【角色卡 —— 以下是你的设定，必须按它说话，不要复述这份卡】\n${rolePick.text || '（角色卡为空，按仿真提示词行动）'}\n【角色卡结束】\n\n`
             : `${rolePick.text}\n\n`;
         }
-        identityLine = ctx.selfIdentityTextV2();
+        identityLine = ctx.selfIdentityTextV2(targetKey);
         const stV2 = ctx.getSocialV2State(targetKey);
         tokenLine = ctx.buildV2TargetTokenHeader(targetKey, stV2.agentToken);
       }
@@ -1370,6 +1382,7 @@ export function createSessionsAndLiveRoutes(ctx) {
         : '';
       const promptText = `${roleLine}${identityLine}${tokenLine}【管理员控制台指令】\n${textInput}\n\n（以上为管理员从网页控制台下发的实时指令，请立即响应执行；绝对不要复述指令原文或泄露会话令牌。${v2SendGuide}）`;
       try {
+        ctx.extensionManager?.interruptReplyDelivery?.();
         const result = await ctx.deliverPrompt(sessionDeliverKey, promptText, { silent: isV2, promptPreview: `[管理员插话] ${textInput}` });
         if (result?.ok) {
           log(`控制台实时围观插话 (${targetKey}): ${textInput.slice(0, 80)}`);
@@ -1391,6 +1404,7 @@ export function createSessionsAndLiveRoutes(ctx) {
         sendJson({ ok: false, error: 'key 不能为空' }, 400);
         return true;
       }
+      ctx.extensionManager?.interruptReplyDelivery?.();
       const altAbortKey = key.startsWith('qq:') ? key.slice(3) : (!key.includes(':') ? '' : (key.startsWith('group:') || key.startsWith('private:') ? `qq:${key}` : ''));
       let sessionId = state.sessions[key] || (altAbortKey ? state.sessions[altAbortKey] : '') || '';
       if (!sessionId && isAgyBackend && typeof api.getLiveStatus === 'function') {
@@ -1450,8 +1464,8 @@ export function createSessionsAndLiveRoutes(ctx) {
       }
       const sessionDeliverKey = state.sessions[targetKey] ? targetKey : (state.sessions[key] ? key : targetKey);
       const isV2 = currentMode === 'reserved2';
-      const activeRole = typeof ctx.resolveSessionRole === 'function' ? ctx.resolveSessionRole(targetKey) : (ctx.readRoleState()?.role ?? null);
-      const rolePick = ctx.roleForWake(targetKey);
+      const activeRole = ctx.ownerContext?.isTargetKey?.(sessionDeliverKey) ? '' : typeof ctx.resolveSessionRole === 'function' ? ctx.resolveSessionRole(targetKey) : (ctx.readRoleState()?.role ?? null);
+      const rolePick = activeRole ? ctx.roleForWake(targetKey) : null;
       if (activeRole) log(`[role] 操作者提示词：${rolePick.full ? `全量角色卡（${rolePick.text.length} 字符）` : '一行提醒'}「${activeRole}」`);
       const roleLine = activeRole
         ? (rolePick.full
@@ -1471,6 +1485,7 @@ export function createSessionsAndLiveRoutes(ctx) {
       let sessionId = null;
       let popSilent = null;
       try {
+        ctx.extensionManager?.interruptReplyDelivery?.();
         sessionId = await ctx.ensureSession(sessionDeliverKey);
         const silentId = Date.now() + '-' + Math.random().toString(36).slice(2, 8);
         const arr = ctx.social.silentTurns.get(sessionId) ?? [];
@@ -1481,7 +1496,7 @@ export function createSessionsAndLiveRoutes(ctx) {
           if (next.length > 0) ctx.social.silentTurns.set(sessionId, next);
           else ctx.social.silentTurns.delete(sessionId);
         };
-        const result = await ctx.deliverPrompt(key, promptText, { silent: true, promptPreview: `[后台提醒] ${message}` });
+        const result = await ctx.deliverPrompt(sessionDeliverKey, promptText, { silent: true, promptPreview: `[后台提醒] ${message}` });
         if (result.ok) {
           log(`控制台：已向 ${key} 的 DSH 发送后台提醒`);
           appendActivity(`${key} 控制台后台提醒：${message.slice(0, 80)}`);
@@ -1511,6 +1526,7 @@ export function createSessionsAndLiveRoutes(ctx) {
         sendJson({ ok: false, error: '会话不存在' }, 404);
         return true;
       }
+      ctx.ownerContext?.resetSession?.(key);
       if (!ctx.__isDomainContextFacade && typeof ctx.setSessionEpoch === 'function' && typeof ctx.getSessionEpoch === 'function') {
         ctx.setSessionEpoch((Number(ctx.getSessionEpoch()) || 0) + 1);
       } else {

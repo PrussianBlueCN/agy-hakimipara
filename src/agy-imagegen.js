@@ -14,7 +14,15 @@ const settings = JSON.stringify({ permissions: {
 } });
 
 function unavailable(reason) {
-  return Object.assign(new Error('AGY ' + reason), { code: 'agy_unavailable' });
+  return Object.assign(new Error('AGY ' + reason), { code: 'agy_unavailable', retryable: false });
+}
+
+// The CLI can lose its acknowledgement after the service has accepted the image.
+// Only known availability failures permit the next provider to run.
+function unknownOutcome(reason) {
+  return Object.assign(new Error('AGY ' + reason + '，结果未确认，请勿重新提交或切换引擎。'), {
+    code: 'outcome_unknown', retryable: false,
+  });
 }
 
 // Ignore paths in model text. Accept only a fresh artifact in this invocation's CLI session.
@@ -77,7 +85,6 @@ export async function generateImageWithAgy({
     const diagnostic = [stderr, result?.response, JSON.stringify(result?.error), JSON.stringify(failures)].join('\n');
     if (isImageModeration(diagnostic)) throw moderationError('AGY');
     if (['ENOENT', 'EACCES'].includes(error?.code)) throw unavailable('CLI 无法启动');
-    if (error?.killed && error.signal === 'SIGKILL' && !result) throw unavailable('生图超时');
     if (result?.status === 'SUCCESS' && result.conversation_id === id) {
       const image = getArtifact(botAgyHome.effectiveHome || os.homedir(), id, started);
       if (image) {
@@ -89,15 +96,20 @@ export async function generateImageWithAgy({
     }
     // No automatic resubmission for a refusal or an unexplained missing image.
     if (/拒绝生成|无法协助|不允许生成|cannot (?:assist|comply)|can't (?:assist|comply)/i.test(diagnostic)) {
-      throw new Error('AGY 拒绝生成图片，已停止，不要重试或切换引擎。');
+      throw Object.assign(new Error('AGY 拒绝生成图片，已停止，不要重试或切换引擎。'), {
+        code: 'generation_refused', retryable: false,
+      });
+    }
+    if (error?.killed || error?.signal || /HTTP\s*50[024]|ECONNRESET|ETIMEDOUT|EPIPE|deadline exceeded|timed?\s*out|超时/i.test(diagnostic)) {
+      throw unknownOutcome('生图超时或连接中断');
     }
     if (/RESOURCE_?EXHAUSTED|quota exceeded|rate limit|too many requests|HTTP\s*429|额度不足|限流/i.test(diagnostic)) {
       throw unavailable('限流或额度不足');
     }
-    if (/HTTP\s*50[0234]|\bUNAVAILABLE\b|ECONNRESET|ETIMEDOUT|ENOTFOUND|deadline exceeded|timed out|not logged in|agy login|服务不可用|连接超时/i.test(diagnostic)) {
+    if (/HTTP\s*503|\bUNAVAILABLE\b|ECONNREFUSED|ENOTFOUND|not logged in|agy login|服务不可用/i.test(diagnostic)) {
       throw unavailable('服务暂不可用');
     }
-    throw new Error('AGY 未返回可验证的图片，未自动重试。');
+    throw unknownOutcome('未返回可验证的图片');
   } finally {
     fs.rmSync(cwd, { recursive: true, force: true });
   }

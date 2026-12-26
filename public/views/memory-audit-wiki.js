@@ -226,8 +226,19 @@ function renderFactRowHtml(f, { allowArchive = true } = {}) {
   const impOpts = [5, 4, 3, 2, 1].map((n) => `<option value="${n}"${Number(f.importance) === n ? ' selected' : ''}>★${n}</option>`).join('');
   const isEpisodic = String(f.kind || '').toLowerCase() === 'episodic';
   const isNoInject = Boolean(f.noInject || f.no_inject);
+  const reviewOnly = (f.kind === 'habit' && f.category === '候选习惯') || String(f.fact_key || '').startsWith('habit-candidate.');
   const kindPill = `<span class="mem-kind-pill${isEpisodic ? ' is-episodic' : ''}">${isEpisodic ? '短期事件' : '长期特征'}</span>`;
-  const noInjectPill = isNoInject
+  const canApprove = reviewOnly && !f.topic_blocked && f.visibility === 'dm' && /提到「[\p{L}\p{N}]{2,16}」/u.test(f.content);
+  const sentAt = Number(f.topic_sent_at);
+  const canEcho = reviewOnly && !f.topic_blocked && f.visibility === 'dm' && /短句末尾使用「[咯喽啦哒]」/.test(f.content);
+  const echoAt = Number(f.topic_echo_at);
+  const topicHistory = f.topic_approved && sentAt > 0 ? [
+    '上次提起 ' + formatMemTime(sentAt),
+    echoAt > sentAt ? '本人再次提到 ' + formatMemTime(echoAt) : '尚无同词回应',
+    Date.now() < sentAt + 2 * 3600_000 ? '两小时内暂缓重复'
+      : echoAt > sentAt && Date.now() - echoAt < 7 * 86400_000 ? '七天内优先考虑' : '常规排序',
+  ].join(' · ') : '';
+  const noInjectPill = reviewOnly ? `<span class="mem-kind-pill">${f.topic_blocked ? '用户已纠正' : f.ending_approved ? '已允许句尾联想' : f.topic_approved ? '已允许本私聊话题' : '仅审阅'}</span>` : isNoInject
     ? '<span class="mem-kind-pill apple-badge-indigo" title="永久保留、永不自动清理，且绝不自动注入对话上下文（0 Token）">📌 永久不注入</span>'
     : '';
   return `<div class="mem-fact-item" data-fact-id="${f.id}">
@@ -235,14 +246,20 @@ function renderFactRowHtml(f, { allowArchive = true } = {}) {
       <div style="flex:1;min-width:0">
         <div><span class="mem-cat-pill">${esc(f.category || '其他')}</span>${kindPill}${noInjectPill}${f.visibility === 'dm' ? '<span class="mem-remark-badge">私聊</span> ' : ''}${esc(f.content)}</div>
         ${f.quote ? `<details class="meta"><summary>查看来源原话</summary>${esc(f.quote)}</details>` : ''}
+        ${topicHistory ? `<div class="meta">${esc(topicHistory)}</div>` : ''}
         <div class="meta">★${f.importance || 3} · 印证 ×${f.hits || 1}${f.fact_key ? ` · 键:${esc(f.fact_key)}` : ''}${f.event_date ? ` · 日期:${esc(f.event_date)}` : ''} · 更新 ${formatMemTime(f.updated_at)}</div>
       </div>
       <div class="row" style="gap:4px;flex-shrink:0">
+        ${reviewOnly ? '' : `
         <button type="button" class="small" data-fact-noinject="${f.id}" data-noinject="${isNoInject ? '1' : '0'}" title="${isNoInject ? '恢复允许按相关度自动注入上下文' : '设为永久记忆卡：永不清理且绝不自动注入（0 Token）'}">${isNoInject ? '📤 恢复注入' : '📌 不注入'}</button>
-        <button type="button" class="small" data-fact-meta-toggle="${f.id}">元信息</button>
+        <button type="button" class="small" data-fact-meta-toggle="${f.id}">元信息</button>` }
+        ${canApprove ? `<button type="button" class="small" data-topic-id="${f.id}" data-enabled="${f.topic_approved ? '0' : '1'}" title="仅主人私聊主动搭话可使用主题词，不发送原话，不改变唤醒频率">${f.topic_approved ? '撤销话题' : '允许主动话题'}</button>` : ''}
+        ${canEcho ? `<button type="button" class="small" data-habit-id="${f.id}" data-review="${f.ending_approved ? 'revoke_ending' : 'allow_ending'}">${f.ending_approved ? '撤销句尾联想' : '允许句尾联想'}</button>` : ''}
+        ${topicHistory ? `<button type="button" class="small" data-habit-id="${f.id}" data-review="reset_feedback" title="保留话题授权，清除这项反馈及临时排序">清除反馈</button>` : ''}
         ${allowArchive ? `<button type="button" class="small is-subtle-danger" data-fact-archive="${f.id}">归档</button>` : ''}
       </div>
     </div>
+    ${reviewOnly ? '' : `
     <div class="mem-fact-meta-box" data-fact-meta-box="${f.id}" hidden>
       <select data-fedit-cat="${f.id}" aria-label="分类">${catOpts}</select>
       <select data-fedit-kind="${f.id}" aria-label="时效类型">
@@ -255,12 +272,13 @@ function renderFactRowHtml(f, { allowArchive = true } = {}) {
       <input type="text" data-fedit-content="${f.id}" value="${esc(f.content)}" style="grid-column:span 2">
       <label style="display:inline-flex;align-items:center;gap:4px;font-size:12px;cursor:pointer;grid-column:span 2"><input type="checkbox" data-fedit-noinject="${f.id}"${isNoInject ? ' checked' : ''} style="width:auto"> 📌 永久不注入（仅按需检索可见，0 自动注入且永不清理）</label>
       <button type="button" class="small primary" data-fact-save="${f.id}">保存条目</button>
-    </div>
+    </div>`}
   </div>`;
 }
 
 function bindFactRowActions(root, onReload) {
   if (!root) return;
+  const invokeReload = (info) => onReload?.(info);
   root.querySelectorAll('[data-fact-noinject]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const fid = Number(btn.dataset.factNoinject);
@@ -270,12 +288,12 @@ function bindFactRowActions(root, onReload) {
         const r = await api('/api/memory-v2/fact-update', 'POST', { id: fid, noInject: nextNoInject });
         if (r?.ok) {
           showConsoleToast(nextNoInject ? '📌 已设为永久记忆卡（0 自动注入且永不清理）' : '📤 已恢复自动按需注入');
-          onReload?.();
+          invokeReload({ action: 'noinject', id: fid, noInject: nextNoInject, rowEl: btn.closest?.('.mem-fact-item'), response: r });
         } else {
           showConsoleToast('⚠️ 操作失败');
         }
       } finally {
-        btn.disabled = false;
+        if (btn.isConnected) btn.disabled = false;
       }
     });
   });
@@ -288,8 +306,7 @@ function bindFactRowActions(root, onReload) {
   root.querySelectorAll('[data-fact-save]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const fid = Number(btn.dataset.factSave);
-      const r = await api('/api/memory-v2/fact-update', 'POST', {
-        id: fid,
+      const patch = {
         category: root.querySelector(`[data-fedit-cat="${fid}"]`)?.value,
         kind: root.querySelector(`[data-fedit-kind="${fid}"]`)?.value || 'fact',
         importance: Number(root.querySelector(`[data-fedit-imp="${fid}"]`)?.value) || 3,
@@ -297,51 +314,120 @@ function bindFactRowActions(root, onReload) {
         eventDate: root.querySelector(`[data-fedit-date="${fid}"]`)?.value?.trim() || '',
         content: root.querySelector(`[data-fedit-content="${fid}"]`)?.value?.trim() || '',
         noInject: Boolean(root.querySelector(`[data-fedit-noinject="${fid}"]`)?.checked),
-      });
+      };
+      const r = await api('/api/memory-v2/fact-update', 'POST', { id: fid, ...patch });
       if (r?.ok) {
         showConsoleToast('✅ 已更新记忆条目');
-        onReload?.();
+        invokeReload({ action: 'update', id: fid, patch, rowEl: btn.closest?.('.mem-fact-item'), response: r });
       } else {
         showConsoleToast('⚠️ 更新失败：请检查内容长度 (4~500 字)');
       }
     });
   });
-  root.querySelectorAll('[data-fact-archive]').forEach((btn) => {
+  root.querySelectorAll('[data-habit-id]').forEach((btn) => {
     btn.addEventListener('click', async () => {
-      await api('/api/memory-v2/fact-archive', 'POST', { id: Number(btn.dataset.factArchive) });
-      showConsoleToast('📦 已归档，可在「关系与归档 / 历史归档」中恢复');
-      onReload?.();
-    });
-  });
-  root.querySelectorAll('[data-fact-undo-supersede]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
+      if (btn.disabled) return;
+      const id = Number(btn.dataset.habitId);
+      const action = btn.dataset.review;
       btn.disabled = true;
       try {
-        const r = await api('/api/memory-v2/fact-undo-supersede', 'POST', { id: Number(btn.dataset.factUndoSupersede) });
-        if (r?.ok) {
-          const succTip = r.archivedSuccessorId ? `，并归档新条目 #${r.archivedSuccessorId}` : '';
-          showConsoleToast(`⏪ 已撤销取代：恢复旧记忆 #${r.restoredId || btn.dataset.factUndoSupersede}${succTip}`);
-          onReload?.();
-        } else {
-          showConsoleToast('⚠️ 撤销取代失败：' + (r?.reason || '未知原因'));
-        }
+        const result = await api('/api/memory-v2/habit-review', 'POST', { id, action });
+        if (!result?.ok) throw new Error();
+        invokeReload({ action: 'habit', review: action, id, rowEl: btn.closest('.mem-fact-item') });
+        showConsoleToast(action === 'reset_feedback' ? '已清除本项反馈' : '句尾联想设置已更新');
+      } catch {
+        showConsoleToast('更新失败，请刷新并核对来源经历');
+      } finally { btn.disabled = false; }
+    });
+  });
+  root.querySelectorAll('[data-topic-id]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      if (btn.disabled) return;
+      const id = Number(btn.dataset.topicId);
+      const enabled = btn.dataset.enabled === '1';
+      btn.disabled = true;
+      try {
+        const result = await api('/api/memory-v2/topic-approval', 'POST', { id, enabled });
+        if (!result?.ok) throw new Error();
+        invokeReload({ action: 'topic', id, enabled, rowEl: btn.closest('.mem-fact-item') });
+        showConsoleToast(enabled ? '已允许本私聊使用主题词' : '已撤销主动话题');
+      } catch {
+        showConsoleToast('话题更新失败，请刷新后重试');
       } finally {
         btn.disabled = false;
       }
     });
   });
+  root.querySelectorAll('[data-fact-archive]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      if (btn.disabled) return;
+      const fid = Number(btn.dataset.factArchive);
+      btn.disabled = true;
+      try {
+        const r = await api('/api/memory-v2/fact-archive', 'POST', { id: fid });
+        if (r?.ok === false) {
+          showConsoleToast('⚠️ 归档失败');
+          return;
+        }
+        showConsoleToast('📦 已归档，可在「关系与归档 / 历史归档」中恢复');
+        invokeReload({ action: 'archive', id: fid, rowEl: btn.closest?.('.mem-fact-item'), response: r });
+      } finally {
+        if (btn.isConnected) btn.disabled = false;
+      }
+    });
+  });
+  root.querySelectorAll('[data-fact-undo-supersede]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const fid = Number(btn.dataset.factUndoSupersede);
+      btn.disabled = true;
+      try {
+        const r = await api('/api/memory-v2/fact-undo-supersede', 'POST', { id: fid });
+        if (r?.ok) {
+          const succTip = r.archivedSuccessorId ? `，并归档新条目 #${r.archivedSuccessorId}` : '';
+          showConsoleToast(`⏪ 已撤销取代：恢复旧记忆 #${r.restoredId || fid}${succTip}`);
+          invokeReload({ action: 'undo-supersede', id: fid, rowEl: btn.closest?.('.mem-fact-item'), response: r });
+        } else {
+          showConsoleToast('⚠️ 撤销取代失败：' + (r?.reason || '未知原因'));
+        }
+      } finally {
+        if (btn.isConnected) btn.disabled = false;
+      }
+    });
+  });
   root.querySelectorAll('[data-fact-restore]').forEach((btn) => {
     btn.addEventListener('click', async () => {
-      await api('/api/memory-v2/fact-restore', 'POST', { id: Number(btn.dataset.factRestore) });
-      showConsoleToast('↺ 已恢复记忆条目');
-      onReload?.();
+      if (btn.disabled) return;
+      const fid = Number(btn.dataset.factRestore);
+      btn.disabled = true;
+      try {
+        const r = await api('/api/memory-v2/fact-restore', 'POST', { id: fid });
+        if (r?.ok === false) {
+          showConsoleToast('⚠️ 恢复失败');
+          return;
+        }
+        showConsoleToast('↺ 已恢复记忆条目');
+        invokeReload({ action: 'restore', id: fid, rowEl: btn.closest?.('.mem-fact-item'), response: r });
+      } finally {
+        if (btn.isConnected) btn.disabled = false;
+      }
     });
   });
   root.querySelectorAll('[data-mem-del-fact]').forEach((btn) => {
     btn.addEventListener('click', async () => {
-      await api('/api/memory-v2/fact-delete', 'POST', { id: Number(btn.dataset.memDelFact) });
-      showConsoleToast('🗑 已永久删除');
-      onReload?.();
+      if (btn.disabled) return;
+      const fid = Number(btn.dataset.memDelFact);
+      btn.disabled = true;
+      try {
+        const r = await api('/api/memory-v2/fact-delete', 'POST', { id: fid });
+        if (r?.ok === false) {
+          showConsoleToast('⚠️ 删除失败');
+          return;
+        }
+        showConsoleToast('🗑 已永久删除');
+        invokeReload({ action: 'delete', id: fid, rowEl: btn.closest?.('.mem-fact-item'), response: r });
+      } finally {
+        if (btn.isConnected) btn.disabled = false;
+      }
     });
   });
 }
@@ -400,7 +486,7 @@ function renderArchivedFactRowHtml(f) {
   const undoBtn = supId > 0
     ? `<button type="button" class="small primary" data-fact-undo-supersede="${f.id}" title="恢复此旧记忆，并自动归档取代它的新记忆 #${supId}">⏪ 撤销取代</button>`
     : '';
-  return `<div class="mem-fact-item"><div class="mem-fact-main"><div style="flex:1;min-width:0"><div><span class="mem-cat-pill">${esc(f.category || '其他')}</span>${supBadge}${esc(f.content)}</div><div class="meta">#${f.id} 已归档${keyMeta} · 更新于 ${formatMemTime(f.updated_at)}</div></div><div class="row" style="gap:4px;flex-shrink:0">${undoBtn}<button type="button" class="small" data-fact-restore="${f.id}">↺ 恢复</button><button type="button" class="small is-subtle-danger" data-mem-del-fact="${f.id}">彻底删除</button></div></div></div>`;
+  return `<div class="mem-fact-item" data-fact-id="${f.id}"><div class="mem-fact-main"><div style="flex:1;min-width:0"><div><span class="mem-cat-pill">${esc(f.category || '其他')}</span>${supBadge}${esc(f.content)}</div><div class="meta">#${f.id} 已归档${keyMeta} · 更新于 ${formatMemTime(f.updated_at)}</div></div><div class="row" style="gap:4px;flex-shrink:0">${undoBtn}<button type="button" class="small" data-fact-restore="${f.id}">↺ 恢复</button><button type="button" class="small is-subtle-danger" data-mem-del-fact="${f.id}">彻底删除</button></div></div></div>`;
 }
 
 function renderJokeRowsHtml(jokes = []) {
@@ -424,12 +510,13 @@ async function persistDraftJokesAndRefresh(prof, nextJokes, toastText, nextArchi
   const payload = {
     groupId: prof.groupId,
     userId: prof.userId,
+    autoSave: true,
     jokes: cleanJokes,
   };
   if (hasArchivedPatch) payload.archivedJokes = cleanArchived;
   const r = await api('/api/memory-v2/profile', 'POST', payload);
   if (!r?.ok) {
-    showConsoleToast('⚠️ 共同梗保存失败');
+    showConsoleToast(r?.error || '⚠️ 共同梗保存失败');
     return false;
   }
   memUiState.draftJokes = [...cleanJokes];
@@ -454,9 +541,11 @@ async function persistDraftJokesAndRefresh(prof, nextJokes, toastText, nextArchi
     }
   }
   const listEl = document.getElementById('memJokesList');
-  if (listEl) listEl.innerHTML = renderJokeRowsHtml(cleanJokes);
   const archListEl = document.getElementById('memArchivedJokesList');
-  if (archListEl && hasArchivedPatch) archListEl.innerHTML = renderArchivedJokeRowsHtml(cleanArchived);
+  withPreservedScroll([listEl, archListEl], () => {
+    if (listEl) listEl.innerHTML = renderJokeRowsHtml(cleanJokes);
+    if (archListEl && hasArchivedPatch) archListEl.innerHTML = renderArchivedJokeRowsHtml(cleanArchived);
+  });
   const archSecTitle = document.getElementById('memArchJokeSecTitle');
   if (archSecTitle && hasArchivedPatch) archSecTitle.textContent = `🤣 已归档共同梗（${cleanArchived.length} 个）`;
   const archTabBtn = document.querySelector('#memDetailPane [data-mem-inner="archive"]');
@@ -523,7 +612,7 @@ async function loadMemGroupTab() {
 }
 
 let episodeReq = 0;
-async function loadEpisodes(scope, offset = 0, query = '') {
+async function loadEpisodes(scope, offset = 0, query = '', { keepPosition = false } = {}) {
   const seq = ++episodeReq;
   const pane = document.getElementById('groupEpisodes');
   if (!pane) return;
@@ -531,8 +620,10 @@ async function loadEpisodes(scope, offset = 0, query = '') {
   if (pane.hidden) return;
   const el = id => document.getElementById('episode' + id);
   const rows = el('Rows'), stats = el('Stats');
-  rows.replaceChildren();
-  stats.textContent = '正在整理本群记录…';
+  if (!keepPosition) {
+    rows.replaceChildren();
+    stats.textContent = '正在整理本群记录…';
+  }
   el('Query').value = query;
   el('Search').onclick = () => loadEpisodes(scope, 0, el('Query').value);
   el('Query').onkeydown = e => { if (e.key === 'Enter' && !e.isComposing) el('Search').click(); };
@@ -551,7 +642,10 @@ async function loadEpisodes(scope, offset = 0, query = '') {
     el('Next').disabled = !r.more;
     el('Prev').onclick = () => loadEpisodes(scope, Math.max(0,offset-20), query);
     el('Next').onclick = () => loadEpisodes(scope, offset+20, query);
-    if (!r.items.length) rows.textContent = '没有符合条件的回忆';
+    const frag = document.createDocumentFragment();
+    if (!r.items.length) {
+      frag.append(document.createTextNode('没有符合条件的回忆'));
+    }
     for (const ep of r.items) {
       const card = document.createElement('article');
       card.className = 'mem-fact-item';
@@ -574,7 +668,7 @@ async function loadEpisodes(scope, offset = 0, query = '') {
               if (!ret.ok) throw Error(ret.error);
               if (action === 'source') {
                 detail.textContent = ret.items.map(x=>'#'+x.id+' '+new Date(x.at).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'})+' '+x.who+' · '+x.text).join('\n') || '原文已裁剪或含敏感内容';
-              } else await loadEpisodes(scope,offset,query);
+              } else await loadEpisodes(scope,offset,query,{ keepPosition: true });
             } catch(e) { detail.textContent = e.message; }
             finally { button.disabled=false; }
           };
@@ -587,9 +681,12 @@ async function loadEpisodes(scope, offset = 0, query = '') {
         };
         actions.append(button);
       }
-      rows.append(card);
+      frag.append(card);
     }
-    if (typeof animateMemPane === 'function') animateMemPane(rows,false);
+    withPreservedScroll(rows, () => {
+      rows.replaceChildren(frag);
+    });
+    if (!keepPosition && typeof animateMemPane === 'function') animateMemPane(rows,false);
   } catch(e) { if (seq === episodeReq) stats.textContent = e.message; }
 }
 
@@ -642,25 +739,55 @@ function renderMemFactsList() {
   if (memUiState.factsCat) {
     facts = facts.filter((f) => (f.category || '其他') === memUiState.factsCat);
   }
-  factList.innerHTML = facts.length
-    ? facts.map((f) => renderFactRowHtml(f)).join('')
-    : '<div class="mem-empty-hint">该作用域暂无匹配事实条目，可在上方写入或取消筛选查看。</div>';
-  bindFactRowActions(factList, () => {
+  const onGroupFactAction = (info) => {
+    const detNow = memUiState.groupDetail;
+    const fid = Number(info?.id) || 0;
+    if (detNow && fid > 0 && info?.action) {
+      const curFacts = Array.isArray(detNow.facts) ? detNow.facts : [];
+      const curArch = Array.isArray(detNow.archivedFacts) ? detNow.archivedFacts : [];
+      if (info.action === 'archive') {
+        const hit = curFacts.find((x) => Number(x.id) === fid);
+        detNow.facts = curFacts.filter((x) => Number(x.id) !== fid);
+        if (hit) detNow.archivedFacts = [{ ...hit, archived: 1, updated_at: Date.now() }, ...curArch.filter((x) => Number(x.id) !== fid)];
+        renderMemFactsList();
+        void refreshSqliteMemoryOverview({ skipDetailRender: true });
+        return;
+      }
+      if (info.action === 'restore') {
+        const hit = curArch.find((x) => Number(x.id) === fid);
+        detNow.archivedFacts = curArch.filter((x) => Number(x.id) !== fid);
+        if (hit) detNow.facts = [{ ...hit, archived: 0, superseded_by: 0, updated_at: Date.now() }, ...curFacts.filter((x) => Number(x.id) !== fid)];
+        renderMemFactsList();
+        void refreshSqliteMemoryOverview({ skipDetailRender: true });
+        return;
+      }
+      if (info.action === 'delete') {
+        detNow.facts = curFacts.filter((x) => Number(x.id) !== fid);
+        detNow.archivedFacts = curArch.filter((x) => Number(x.id) !== fid);
+        renderMemFactsList();
+        void refreshSqliteMemoryOverview({ skipDetailRender: true });
+        return;
+      }
+    }
     void loadMemGroupTab();
-    void refreshSqliteMemoryOverview();
-  });
+    void refreshSqliteMemoryOverview({ skipDetailRender: true });
+  };
+  withPreservedScroll([factList, archList], () => {
+    factList.innerHTML = facts.length
+      ? facts.map((f) => renderFactRowHtml(f)).join('')
+      : '<div class="mem-empty-hint">该作用域暂无匹配事实条目，可在上方写入或取消筛选查看。</div>';
+    bindFactRowActions(factList, onGroupFactAction);
+    if (typeof window.scanAuroraSelects === 'function') window.scanAuroraSelects(factList);
 
-  if (archList) {
-    const arch = Array.isArray(det?.archivedFacts) ? det.archivedFacts : [];
-    if (archCnt) archCnt.textContent = `${arch.length} 条`;
-    archList.innerHTML = arch.length
-      ? arch.map((f) => renderArchivedFactRowHtml(f)).join('')
-      : '<div class="meta">该作用域暂无历史归档记录。</div>';
-    bindFactRowActions(archList, () => {
-      void loadMemGroupTab();
-      void refreshSqliteMemoryOverview();
-    });
-  }
+    if (archList) {
+      const arch = Array.isArray(det?.archivedFacts) ? det.archivedFacts : [];
+      if (archCnt) archCnt.textContent = `${arch.length} 条`;
+      archList.innerHTML = arch.length
+        ? arch.map((f) => renderArchivedFactRowHtml(f)).join('')
+        : '<div class="meta">该作用域暂无历史归档记录。</div>';
+      bindFactRowActions(archList, onGroupFactAction);
+    }
+  });
 }
 
 async function loadMemConflictsTab() {
@@ -677,32 +804,34 @@ async function loadMemConflictsTab() {
       listEl.innerHTML = '<div class="mem-empty-hint">✅ 当前暂无待裁决的记忆冲突。</div>';
       return;
     }
-    listEl.innerHTML = items.map((c) => {
-      const L = c.leftFact;
-      const R = c.rightFact;
-      return `<div class="mem-conflict-card">
-        <div class="mem-card-head">
-          <div><b>[${esc(c.scope)}]</b> ${esc(c.reason)} ${c.factKey ? `<span class="mem-cat-pill">键:${esc(c.factKey)}</span>` : ''}</div>
-          <span class="meta">发现于 ${formatMemTime(c.createdAt)}</span>
-        </div>
-        <div class="mem-conflict-grid">
-          <div class="mem-conflict-side">
-            <div class="meta">左侧条目 #${L?.id || '?'} · ★${L?.importance || 3} · 印证×${L?.hits || 1}</div>
-            <div style="margin-top:4px">${esc(L?.content || '（已删除）')}</div>
+    withPreservedScroll(listEl, () => {
+      listEl.innerHTML = items.map((c) => {
+        const L = c.leftFact;
+        const R = c.rightFact;
+        return `<div class="mem-conflict-card">
+          <div class="mem-card-head">
+            <div><b>[${esc(c.scope)}]</b> ${esc(c.reason)} ${c.factKey ? `<span class="mem-cat-pill">键:${esc(c.factKey)}</span>` : ''}</div>
+            <span class="meta">发现于 ${formatMemTime(c.createdAt)}</span>
           </div>
-          <div class="mem-conflict-side">
-            <div class="meta">右侧条目 #${R?.id || '?'} · ★${R?.importance || 3} · 印证×${R?.hits || 1}</div>
-            <div style="margin-top:4px">${esc(R?.content || '（已删除）')}</div>
+          <div class="mem-conflict-grid">
+            <div class="mem-conflict-side">
+              <div class="meta">左侧条目 #${L?.id || '?'} · ★${L?.importance || 3} · 印证×${L?.hits || 1}</div>
+              <div style="margin-top:4px">${esc(L?.content || '（已删除）')}</div>
+            </div>
+            <div class="mem-conflict-side">
+              <div class="meta">右侧条目 #${R?.id || '?'} · ★${R?.importance || 3} · 印证×${R?.hits || 1}</div>
+              <div style="margin-top:4px">${esc(R?.content || '（已删除）')}</div>
+            </div>
           </div>
-        </div>
-        <div class="row" style="justify-content:flex-end;gap:8px;flex-wrap:wrap">
-          <button type="button" class="small" data-conf-id="${c.id}" data-conf-res="keep_left">保留左侧</button>
-          <button type="button" class="small" data-conf-id="${c.id}" data-conf-res="keep_right">保留右侧</button>
-          <button type="button" class="small primary" data-conf-id="${c.id}" data-conf-res="keep_both">两者并存</button>
-          <button type="button" class="small is-subtle-danger" data-conf-id="${c.id}" data-conf-res="archive_both">全部归档</button>
-        </div>
-      </div>`;
-    }).join('');
+          <div class="row" style="justify-content:flex-end;gap:8px;flex-wrap:wrap">
+            <button type="button" class="small" data-conf-id="${c.id}" data-conf-res="keep_left">保留左侧</button>
+            <button type="button" class="small" data-conf-id="${c.id}" data-conf-res="keep_right">保留右侧</button>
+            <button type="button" class="small primary" data-conf-id="${c.id}" data-conf-res="keep_both">两者并存</button>
+            <button type="button" class="small is-subtle-danger" data-conf-id="${c.id}" data-conf-res="archive_both">全部归档</button>
+          </div>
+        </div>`;
+      }).join('');
+    });
     listEl.querySelectorAll('[data-conf-id]').forEach((btn) => {
       btn.addEventListener('click', async () => {
         const res = await api('/api/memory-v2/conflict-resolve', 'POST', {
@@ -886,7 +1015,14 @@ document.getElementById('memV2FlushBtn')?.addEventListener('click', async () => 
   try {
     const r = await api('/api/memory-v2/flush', 'POST', {});
     if (r?.ok) {
-      showConsoleToast(`⚡ 消化积压完成：更新画像 ${r.sleep?.updatedProfiles || 0} 位，新发现冲突 ${r.newConflicts || 0} 条`);
+      const deepCnt = Number(r.deepConsolidated) || 0;
+      const pendingCnt = Number(r.deepPendingProfiles) || 0;
+      const deepNote = r.deepChecked === false
+        ? '（语义模型未就绪，本次仅执行基础规则整理）'
+        : (deepCnt > 0
+          ? `（AI 深度画像 ${deepCnt} 位${pendingCnt > 0 ? `，另有 ${pendingCnt} 位待继续消化` : ''}）`
+          : (pendingCnt > 0 ? `（本轮未新增 AI 深度画像，仍有 ${pendingCnt} 位待继续消化）` : ''));
+      showConsoleToast(`⚡ 消化积压完成：更新画像 ${r.sleep?.updatedProfiles || 0} 位${deepNote}，新发现冲突 ${r.newConflicts || 0} 条`);
       void refreshSqliteMemoryOverview();
     }
   } finally {
@@ -991,11 +1127,12 @@ document.getElementById('semAuxEmbedBackend')?.addEventListener('change', syncSe
 function collectSemanticAuxFormPayload() {
   const kOpenai = document.getElementById('semAuxOpenaiKey')?.value?.trim() || '';
   const kEmbed = document.getElementById('semAuxEmbedKey')?.value?.trim() || '';
+  const embedEnabled = Boolean(document.getElementById('semAuxEmbedEnabled')?.checked);
   return {
-    enabled: Boolean(document.getElementById('semAuxEnabled')?.checked),
+    enabled: Boolean(document.getElementById('semAuxEnabled')?.checked || embedEnabled),
     llmSilenceJudgeEnabled: Boolean(document.getElementById('semAuxSilenceLlm')?.checked),
     sleepLlmEnabled: Boolean(document.getElementById('semAuxSleepLlm')?.checked),
-    embeddingEnabled: Boolean(document.getElementById('semAuxEmbedEnabled')?.checked),
+    embeddingEnabled: embedEnabled,
     backend: document.getElementById('semAuxBackend')?.value || 'antigravity',
     antigravityModel: document.getElementById('semAuxAgyModel')?.value?.trim() || 'gemini-4-hydrogen-low',
     openaiBaseUrl: document.getElementById('semAuxOpenaiUrl')?.value?.trim() || '',
@@ -1035,7 +1172,8 @@ document.getElementById('semAuxTestBtn')?.addEventListener('click', async functi
   const msg = document.getElementById('semAuxStatusMsg');
   if (msg) { msg.textContent = '正在按当前表单配置测试模型与 Embedding 连通性…'; msg.className = 'meta'; }
   try {
-    const r = await api('/api/semantic-aux/test', 'POST', collectSemanticAuxFormPayload());
+    // 此页只验证表单中的主通道，完整备用链在小模型中枢测速。
+    const r = await api('/api/semantic-aux/test', 'POST', { ...collectSemanticAuxFormPayload(), openaiFallbacks: [] });
     const chatPart = r?.chat?.ok ? `对话连通(${r.chat.model}, ${r.chat.latencyMs}ms)` : `对话失败(${r?.chat?.error || 'err'})`;
     const embPart = r?.embedding
       ? (r.embedding.ok ? ` · 向量连通(${r.embedding.dim}维, ${r.embedding.latencyMs}ms)` : ` · 向量失败(${r.embedding.error})`)
@@ -1208,7 +1346,7 @@ async function loadMemWikiTab({ rebuild = false } = {}) {
       const active = p.wikiKey === memWikiSelectedKey;
       const badge = p.kind === 'group' ? '群组' : (p.kind === 'diary' ? '📔 日记' : '人物');
       const tStr = p.updatedAt ? new Date(p.updatedAt).toLocaleDateString('zh-CN') : '';
-      return `<button type="button" class="mem-member-item${active ? ' is-active' : ''}" data-wiki-key="${esc(p.wikiKey)}" style="text-align:left;width:100%">`
+      return `<button type="button" class="mem-member-item${active ? ' is-active is-selected' : ''}" data-wiki-key="${esc(p.wikiKey)}" style="text-align:left;width:100%">`
         + `<div style="flex:1;min-width:0">`
         + `<div style="display:flex;justify-content:space-between;gap:6px;align-items:center"><strong>${esc(p.title || p.wikiKey)}</strong><span class="pill" style="font-size:11px">${badge}</span></div>`
         + `<div class="meta" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(p.scope || '')} · ${Number(p.factCount) || 0} 条事实 · ${esc(tStr)}</div>`
@@ -1217,7 +1355,11 @@ async function loadMemWikiTab({ rebuild = false } = {}) {
     listEl.querySelectorAll('[data-wiki-key]').forEach((btn) => {
       btn.addEventListener('click', () => {
         memWikiSelectedKey = btn.dataset.wikiKey;
-        listEl.querySelectorAll('[data-wiki-key]').forEach((b) => b.classList.toggle('is-active', b.dataset.wikiKey === memWikiSelectedKey));
+        listEl.querySelectorAll('[data-wiki-key]').forEach((b) => {
+          const on = b.dataset.wikiKey === memWikiSelectedKey;
+          b.classList.toggle('is-active', on);
+          b.classList.toggle('is-selected', on);
+        });
         const chosen = memWikiPagesCache.find((x) => x.wikiKey === memWikiSelectedKey) || null;
         renderMemWikiDetail(chosen);
       });
@@ -1262,23 +1404,25 @@ async function loadMemDlqTab() {
       listEl.innerHTML = `<div class="mem-empty-hint">当前筛选状态（${esc(status)}）下没有死信记录，记忆提炼链路健康无积压。</div>`;
       return;
     }
-    listEl.innerHTML = items.map((it) => {
-      const cTime = it.createdAt ? new Date(it.createdAt).toLocaleString('zh-CN', { hour12: false }) : '--';
-      const evCount = Array.isArray(it.payload?.events) ? it.payload.events.length : 0;
-      const pillCls = it.status === 'replayed' ? 'g' : (it.status === 'pending' ? 'b' : 'r');
-      const canReplay = it.status === 'pending' || it.status === 'failed';
-      const canDiscard = it.status === 'pending' || it.status === 'failed';
-      return `<div style="padding:10px 12px;border-radius:10px;border:1px solid rgba(148,163,184,0.2);background:rgba(148,163,184,0.06);margin-bottom:8px">`
-        + `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">`
-        + `<div><strong>#${Number(it.id) || 0}</strong> <code>${esc(it.taskType || '')}</code> · 作用域 <code>${esc(it.scope || 'global')}</code>${evCount ? ` · 含 ${evCount} 条事件上下文` : ''} <span class="pill ${pillCls}">${esc(it.status)}</span></div>`
-        + `<div class="row" style="gap:6px;align-items:center">`
-        + `<span class="meta">重试 ${Number(it.retryCount) || 0}/${Number(it.maxRetries) || 3} · ${esc(cTime)}</span>`
-        + (canReplay ? `<button type="button" class="small primary" data-dlq-replay="${Number(it.id)}">▶ 重放</button>` : '')
-        + (canDiscard ? `<button type="button" class="small" data-dlq-discard="${Number(it.id)}">丢弃</button>` : '')
-        + `</div></div>`
-        + (it.errorMessage ? `<div class="meta err" style="margin-top:5px">失败原因：${esc(it.errorMessage)}</div>` : '')
-        + `</div>`;
-    }).join('');
+    withPreservedScroll(listEl, () => {
+      listEl.innerHTML = items.map((it) => {
+        const cTime = it.createdAt ? new Date(it.createdAt).toLocaleString('zh-CN', { hour12: false }) : '--';
+        const evCount = Array.isArray(it.payload?.events) ? it.payload.events.length : 0;
+        const pillCls = it.status === 'replayed' ? 'g' : (it.status === 'pending' ? 'b' : 'r');
+        const canReplay = it.status === 'pending' || it.status === 'failed';
+        const canDiscard = it.status === 'pending' || it.status === 'failed';
+        return `<div style="padding:10px 12px;border-radius:10px;border:1px solid rgba(148,163,184,0.2);background:rgba(148,163,184,0.06);margin-bottom:8px">`
+          + `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">`
+          + `<div><strong>#${Number(it.id) || 0}</strong> <code>${esc(it.taskType || '')}</code> · 作用域 <code>${esc(it.scope || 'global')}</code>${evCount ? ` · 含 ${evCount} 条事件上下文` : ''} <span class="pill ${pillCls}">${esc(it.status)}</span></div>`
+          + `<div class="row" style="gap:6px;align-items:center">`
+          + `<span class="meta">重试 ${Number(it.retryCount) || 0}/${Number(it.maxRetries) || 3} · ${esc(cTime)}</span>`
+          + (canReplay ? `<button type="button" class="small primary" data-dlq-replay="${Number(it.id)}">▶ 重放</button>` : '')
+          + (canDiscard ? `<button type="button" class="small" data-dlq-discard="${Number(it.id)}">丢弃</button>` : '')
+          + `</div></div>`
+          + (it.errorMessage ? `<div class="meta err" style="margin-top:5px">失败原因：${esc(it.errorMessage)}</div>` : '')
+          + `</div>`;
+      }).join('');
+    });
 
     listEl.querySelectorAll('[data-dlq-replay]').forEach((btn) => {
       btn.addEventListener('click', async () => {
@@ -1375,34 +1519,104 @@ function renderMemIdentityLinksPanel(data = memIdentityLinksCache) {
     listEl.innerHTML = '<div class="mem-empty-hint">暂无自定义跨平台好友绑定。填写好友的 QQ 号与微信会话 ID（或微信备注）即可合并其好感度、人物画像与长期记忆。</div>';
     return;
   }
-  listEl.innerHTML = links.map((item) => {
-    const res = resolvedMap.get(item.id);
-    const resolvedUid = res?.wechat || res?.wechatUid || '';
-    const wxInfo = resolvedUid && resolvedUid !== item.wechat
-      ? `${esc(item.wechat)} (已解析 ${esc(resolvedUid)})`
-      : (resolvedUid ? esc(item.wechat) : `${esc(item.wechat)} (待首次微信会话自动解析)`);
-    const titleLabel = item.label ? `<b>${esc(item.label)}</b> · ` : '';
-    return `<div class="row" data-id-link-row="${esc(item.id)}" style="justify-content:space-between;align-items:center;padding:8px 10px;border-radius:10px;background:var(--surface-2,rgba(128,128,128,0.08));gap:10px;flex-wrap:wrap;font-size:12px">`
-      + `<div style="min-width:200px;flex:1">${titleLabel}QQ <code>${esc(item.qq)}</code> &lt;-&gt; 微信 <code>${wxInfo}</code></div>`
-      + `<div class="row" style="gap:6px;flex:0 0 auto">`
-      + `<button type="button" class="small" data-id-link-edit="${esc(item.id)}">填入编辑</button>`
-      + `<button type="button" class="small is-subtle-danger" data-id-link-del="${esc(item.id)}">解除绑定</button>`
-      + `</div>`
-      + `</div>`;
-  }).join('');
+  withPreservedScroll(listEl, () => {
+    listEl.innerHTML = links.map((item) => {
+      const res = resolvedMap.get(item.id);
+      const resolvedUid = res?.wechat || res?.wechatUid || '';
+      const wxInfo = resolvedUid && resolvedUid !== item.wechat
+        ? `${esc(item.wechat)} (已解析 ${esc(resolvedUid)})`
+        : (resolvedUid ? esc(item.wechat) : `${esc(item.wechat)} (待首次微信会话自动解析)`);
+      const titleLabel = item.label ? `<b>${esc(item.label)}</b> · ` : '';
+      return `<div class="row" data-id-link-row="${esc(item.id)}" style="justify-content:space-between;align-items:center;padding:8px 10px;border-radius:10px;background:var(--surface-2,rgba(128,128,128,0.08));gap:10px;flex-wrap:wrap;font-size:12px">`
+        + `<div style="min-width:200px;flex:1">${titleLabel}QQ <code>${esc(item.qq)}</code> &lt;-&gt; 微信 <code>${wxInfo}</code></div>`
+        + `<div class="row" style="gap:6px;flex:0 0 auto">`
+        + `<button type="button" class="small" data-id-link-edit="${esc(item.id)}">填入编辑</button>`
+        + `<button type="button" class="small is-subtle-danger" data-id-link-del="${esc(item.id)}">解除绑定</button>`
+        + `</div>`
+        + `</div>`;
+    }).join('');
+  });
 }
+
+function renderMemIdentityContactDatalists(availableContacts) {
+  const qqDl = document.getElementById('memIdLinkQqDatalist');
+  const wxDl = document.getElementById('memIdLinkWxDatalist');
+  const qqList = Array.isArray(availableContacts?.qq) ? availableContacts.qq : [];
+  const wxList = Array.isArray(availableContacts?.wechat) ? availableContacts.wechat : [];
+  if (qqDl) {
+    qqDl.innerHTML = qqList
+      .map((c) => `<option value="${esc(c.id)}">${esc(c.name)} (${esc(c.id)})</option>`)
+      .join('');
+  }
+  if (wxDl) {
+    wxDl.innerHTML = wxList
+      .map((c) => `<option value="${esc(c.id)}">${esc(c.name)} (${esc(c.id)})</option>`)
+      .join('');
+  }
+}
+
+let memIdentityLinksReqSeq = 0;
+let memIdentityLinksLastAutoLabel = '';
 
 async function loadMemIdentityLinksPanel() {
-  if (!document.getElementById('memIdLinkList')) return;
+  const listEl = document.getElementById('memIdLinkList');
+  if (!listEl) return;
+  const bannerEl = document.getElementById('memIdLinksOwnerBanner');
+  const reqSeq = ++memIdentityLinksReqSeq;
   try {
     const r = await api('/api/memory-v2/identity-links');
-    if (!r?.ok) return;
+    if (reqSeq !== memIdentityLinksReqSeq) {
+      // 旧 GET 的绑定列表可能已过期，但联系人候选若尚未填充仍可安全补入
+      if (r?.ok && r.availableContacts && !memIdentityLinksCache?.availableContacts) {
+        memIdentityLinksCache = { ...(memIdentityLinksCache || {}), availableContacts: r.availableContacts };
+        renderMemIdentityContactDatalists(r.availableContacts);
+      }
+      return;
+    }
+    if (!r?.ok) {
+      if (bannerEl) bannerEl.textContent = `读取跨平台绑定关系失败：${r?.error || '请稍后重试'}`;
+      return;
+    }
     memIdentityLinksCache = r;
     renderMemIdentityLinksPanel(r);
-  } catch {}
+    renderMemIdentityContactDatalists(r.availableContacts);
+  } catch (err) {
+    if (reqSeq !== memIdentityLinksReqSeq) return;
+    if (bannerEl) bannerEl.textContent = `读取跨平台绑定关系失败：${err?.message ?? err}`;
+  }
 }
 
-document.getElementById('memIdLinkAddBtn')?.addEventListener('click', async () => {
+document.getElementById('memIdentityLinksDetails')?.addEventListener('toggle', (ev) => {
+  if (ev.currentTarget?.open) void loadMemIdentityLinksPanel();
+});
+if (document.getElementById('memIdentityLinksDetails')?.open) {
+  void loadMemIdentityLinksPanel();
+}
+
+document.getElementById('memIdLinkLabelInput')?.addEventListener('input', () => {
+  memIdentityLinksLastAutoLabel = '';
+});
+
+for (const [inpId, plat] of [['memIdLinkQqInput', 'qq'], ['memIdLinkWxInput', 'wechat']]) {
+  document.getElementById(inpId)?.addEventListener('change', (ev) => {
+    const lblEl = document.getElementById('memIdLinkLabelInput');
+    if (!lblEl) return;
+    const curLbl = lblEl.value.trim();
+    if (curLbl && curLbl !== memIdentityLinksLastAutoLabel) return;
+    const val = String(ev.target?.value || '').trim();
+    if (!val) return;
+    const list = memIdentityLinksCache?.availableContacts?.[plat] || [];
+    const hit = list.find((c) => String(c.id) === val);
+    const nextLabel = String(hit?.remark || hit?.nick || '').trim();
+    if (nextLabel) {
+      lblEl.value = nextLabel;
+      memIdentityLinksLastAutoLabel = nextLabel;
+    }
+  });
+}
+
+document.getElementById('memIdLinkAddBtn')?.addEventListener('click', async (ev) => {
+  const btnEl = ev.currentTarget;
   const qqEl = document.getElementById('memIdLinkQqInput');
   const wxEl = document.getElementById('memIdLinkWxInput');
   const lblEl = document.getElementById('memIdLinkLabelInput');
@@ -1414,21 +1628,32 @@ document.getElementById('memIdLinkAddBtn')?.addEventListener('click', async () =
     if (msgEl) msgEl.textContent = '请同时填写 QQ 号与微信会话 ID / 备注';
     return;
   }
+  const opSeq = ++memIdentityLinksReqSeq;
+  if (btnEl) btnEl.disabled = true;
   try {
     const r = await api('/api/memory-v2/identity-links', 'POST', {
       action: 'upsert',
       item: { qq, wechat, label, enabled: true },
     });
     if (!r?.ok) throw new Error(r?.error || '保存失败');
-    memIdentityLinksCache = r;
-    renderMemIdentityLinksPanel(r);
-    if (qqEl) qqEl.value = '';
-    if (wxEl) wxEl.value = '';
-    if (lblEl) lblEl.value = '';
-    if (msgEl) msgEl.textContent = '已保存跨平台绑定并完成好感度双向同步';
+    if (opSeq === memIdentityLinksReqSeq) {
+      memIdentityLinksCache = {
+        ...r,
+        availableContacts: r.availableContacts || memIdentityLinksCache?.availableContacts,
+      };
+      renderMemIdentityLinksPanel(memIdentityLinksCache);
+      if (qqEl) qqEl.value = '';
+      if (wxEl) wxEl.value = '';
+      if (lblEl) lblEl.value = '';
+      memIdentityLinksLastAutoLabel = '';
+      if (msgEl) msgEl.textContent = '已保存跨平台绑定并完成好感度双向同步';
+      if (!memIdentityLinksCache?.availableContacts) void loadMemIdentityLinksPanel();
+    }
     void refreshSqliteMemoryOverview();
   } catch (err) {
     if (msgEl) msgEl.textContent = '保存失败：' + (err?.message ?? err);
+  } finally {
+    if (btnEl) btnEl.disabled = false;
   }
 });
 
@@ -1444,6 +1669,7 @@ document.getElementById('memIdLinkList')?.addEventListener('click', async (ev) =
       if (qqEl) qqEl.value = found.qq || '';
       if (wxEl) wxEl.value = found.wechat || '';
       if (lblEl) lblEl.value = found.label || '';
+      memIdentityLinksLastAutoLabel = '';
     }
     return;
   }
@@ -1451,17 +1677,266 @@ document.getElementById('memIdLinkList')?.addEventListener('click', async (ev) =
   if (delBtn) {
     const id = delBtn.getAttribute('data-id-link-del');
     const msgEl = document.getElementById('memIdLinkStatusMsg');
+    const opSeq = ++memIdentityLinksReqSeq;
+    delBtn.disabled = true;
     try {
       const r = await api('/api/memory-v2/identity-links', 'POST', { action: 'delete', id });
       if (!r?.ok) throw new Error(r?.error || '解除失败');
-      memIdentityLinksCache = r;
-      renderMemIdentityLinksPanel(r);
-      if (msgEl) msgEl.textContent = '已解除该跨平台绑定';
+      if (opSeq === memIdentityLinksReqSeq) {
+        memIdentityLinksCache = {
+          ...r,
+          availableContacts: r.availableContacts || memIdentityLinksCache?.availableContacts,
+        };
+        renderMemIdentityLinksPanel(memIdentityLinksCache);
+        if (msgEl) msgEl.textContent = '已解除该跨平台绑定';
+        if (!memIdentityLinksCache?.availableContacts) void loadMemIdentityLinksPanel();
+      }
       void refreshSqliteMemoryOverview();
     } catch (err) {
       if (msgEl) msgEl.textContent = '解除失败：' + (err?.message ?? err);
+    } finally {
+      delBtn.disabled = false;
     }
   }
+});
+
+let memLinkedGroupsCache = { linkedGroups: [], availableGroups: [] };
+
+function parseMemLgAliasesText(rawText) {
+  return String(rawText || '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => {
+      const [qq = '', wx = '', ...rest] = line.split(/[，,]/);
+      return {
+        qqUserId: qq.trim(),
+        wxUserId: wx.trim(),
+        note: rest.join(',').trim(),
+      };
+    })
+    .filter((a) => a.qqUserId || a.wxUserId);
+}
+
+function formatMemLgAliasesText(list) {
+  if (!Array.isArray(list) || !list.length) return '';
+  return list.map((a) => [a.qqUserId || '', a.wxUserId || '', a.note || ''].join(',')).join('\n');
+}
+
+function resetMemLinkedGroupsForm() {
+  const setVal = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
+  const setChk = (id, v) => { const el = document.getElementById(id); if (el) el.checked = v; };
+  setVal('memLgEditId', '');
+  setVal('memLgSourceInput', '');
+  setVal('memLgTargetInput', '');
+  setVal('memLgDirectionSelect', 'both');
+  setVal('memLgLabelInput', '');
+  setVal('memLgMaxFactsInput', '3');
+  setVal('memLgMaxCharsInput', '240');
+  setVal('memLgCooldownInput', '30');
+  setChk('memLgShareSlangChk', true);
+  setChk('memLgIncludeRecentChk', false);
+  setChk('memLgInheritLinksChk', true);
+  setVal('memLgNotePrioritySelect', 'manual_only');
+  setVal('memLgAliasesInput', '');
+  const saveBtn = document.getElementById('memLgSaveBtn');
+  if (saveBtn) saveBtn.textContent = '保存联动规则';
+  const rstBtn = document.getElementById('memLgResetBtn');
+  if (rstBtn) rstBtn.hidden = true;
+}
+
+function renderMemLinkedGroupsPanel(data) {
+  const listEl = document.getElementById('memLgList');
+  if (!listEl) return;
+  const rules = Array.isArray(data?.linkedGroups) ? data.linkedGroups : [];
+  const avail = Array.isArray(data?.availableGroups) ? data.availableGroups : [];
+  const unresolved = Array.isArray(data?.unresolved) ? data.unresolved : [];
+  const candidates = Array.isArray(data?.candidateMatches) ? data.candidateMatches : [];
+  const groupLabelMap = new Map(avail.map((g) => [g.scope, g.label]));
+  const candBar = document.getElementById('memLgCandidatesBar');
+  if (candBar) {
+    if (candidates.length) {
+      candBar.hidden = false;
+      candBar.innerHTML = '💡 发现双端同名好友候选（点击一键填入别名框）：' + candidates.slice(0, 6).map((c) => `<button type="button" class="small" style="margin:2px 4px" data-lg-cand-qq="${esc(c.qqUserId)}" data-lg-cand-wx="${esc(c.wxUserId)}" data-lg-cand-name="${esc(c.displayName)}">${esc(c.displayName)} (QQ:${esc(c.qqUserId)})</button>`).join('');
+    } else {
+      candBar.hidden = true;
+      candBar.innerHTML = '';
+    }
+  }
+
+  const dl = document.getElementById('memLgGroupScopeDatalist');
+  if (dl) {
+    dl.innerHTML = avail.map((g) => `<option value="${esc(g.scope)}">${esc(g.label || g.scope)}</option>`).join('');
+  }
+  const sumMeta = document.getElementById('memLinkedGroupsSummaryMeta');
+  if (sumMeta) {
+    const activeCnt = rules.filter((r) => r.enabled !== false).length;
+    sumMeta.textContent = rules.length
+      ? `已配置 ${rules.length} 组（启用 ${activeCnt} 组）· 受控互通公开事实与黑话`
+      : '按方向、条数与字符预算受控互通群聊事实与黑话';
+  }
+  if (!rules.length) {
+    listEl.innerHTML = '<div class="meta">当前尚未配置跨平台联动群规则。填写上方两个群聊作用域即可开启群间记忆共享。</div>';
+    return;
+  }
+  const dirArrow = (d) => (d === 'source_to_target' ? '→ (单向)' : (d === 'target_to_source' ? '← (单向)' : '↔ (双向)'));
+  listEl.innerHTML = rules.map((item) => {
+    const srcText = groupLabelMap.get(item.sourceScope) || item.sourceScope;
+    const dstText = groupLabelMap.get(item.targetScope) || item.targetScope;
+    const badge = item.label ? `<span class="pill" style="margin-right:6px">${esc(item.label)}</span>` : '';
+    const stateBadge = item.enabled !== false
+      ? '<span class="pill" style="margin-right:6px">已启用</span>'
+      : '<span class="pill" style="margin-right:6px;opacity:.65">已暂停</span>';
+    const aliasCnt = Array.isArray(item.memberAliases) ? item.memberAliases.length : 0;
+    const ruleUnres = unresolved.filter((u) => u.ruleId === item.id);
+    const flags = [
+      `最多 ${item.maxPeerFacts ?? 3} 条 / ${item.maxPeerChars ?? 240} 字`,
+      `冷却 ${item.peerRepeatCooldownMin ?? 30}m`,
+      item.shareSlang !== false ? '黑话互通' : '不传黑话',
+      item.includePeerRecent ? '含近期原话' : '',
+      item.inheritIdentityLinks !== false ? '继承同人绑定' : '',
+      aliasCnt ? `成员别名 ${aliasCnt} 项` : '',
+      ruleUnres.length ? `⚠️ 待解析微信ID(${ruleUnres.map((u) => u.wxUserId).join('/')})` : '',
+    ].filter(Boolean).join(' · ');
+    return `<div class="row" style="justify-content:space-between;align-items:center;padding:8px 10px;border-radius:10px;background:var(--surface-2,rgba(127,127,127,.08));gap:8px;flex-wrap:wrap;${item.enabled === false ? 'opacity:.72' : ''}">`
+      + `<div style="min-width:220px;flex:1">`
+      + `<div>${stateBadge}${badge}<code>${esc(srcText)}</code> <b>${dirArrow(item.direction)}</b> <code>${esc(dstText)}</code></div>`
+      + `<div class="meta" style="margin-top:3px">${esc(flags)}</div>`
+      + `</div>`
+      + `<div class="row" style="gap:6px;flex:0 0 auto">`
+      + `<button type="button" class="small" data-lg-toggle="${esc(item.id)}">${item.enabled === false ? '启用' : '暂停'}</button>`
+      + `<button type="button" class="small" data-lg-edit="${esc(item.id)}">编辑</button>`
+      + `<button type="button" class="small is-subtle-danger" data-lg-del="${esc(item.id)}">删除</button>`
+      + `</div>`
+      + `</div>`;
+  }).join('');
+}
+
+async function loadMemLinkedGroupsPanel() {
+  if (!document.getElementById('memLgList')) return;
+  try {
+    const r = await api('/api/memory-v2/linked-groups');
+    if (!r?.ok) return;
+    memLinkedGroupsCache = r;
+    renderMemLinkedGroupsPanel(r);
+  } catch {}
+}
+
+document.getElementById('memLinkedGroupsDetails')?.addEventListener('toggle', (ev) => {
+  if (ev.currentTarget?.open) void loadMemLinkedGroupsPanel();
+});
+
+document.getElementById('memLgResetBtn')?.addEventListener('click', () => {
+  resetMemLinkedGroupsForm();
+  const msgEl = document.getElementById('memLgStatusMsg');
+  if (msgEl) msgEl.textContent = '';
+});
+
+document.getElementById('memLgSaveBtn')?.addEventListener('click', async () => {
+  const msgEl = document.getElementById('memLgStatusMsg');
+  const editId = String(document.getElementById('memLgEditId')?.value || '').trim();
+  const sourceScope = String(document.getElementById('memLgSourceInput')?.value || '').trim();
+  const targetScope = String(document.getElementById('memLgTargetInput')?.value || '').trim();
+  if (!sourceScope || !targetScope) {
+    if (msgEl) msgEl.textContent = '请同时填写源群与目标群作用域';
+    return;
+  }
+  const existing = editId ? (memLinkedGroupsCache.linkedGroups || []).find((x) => x.id === editId) : null;
+  const item = {
+    ...(editId ? { id: editId } : {}),
+    enabled: existing ? existing.enabled !== false : true,
+    label: String(document.getElementById('memLgLabelInput')?.value || '').trim(),
+    sourceScope,
+    targetScope,
+    direction: String(document.getElementById('memLgDirectionSelect')?.value || 'both'),
+    maxPeerFacts: Number(document.getElementById('memLgMaxFactsInput')?.value) || 3,
+    maxPeerChars: Number(document.getElementById('memLgMaxCharsInput')?.value) || 240,
+    peerRepeatCooldownMin: Number(document.getElementById('memLgCooldownInput')?.value ?? 30),
+    shareSlang: document.getElementById('memLgShareSlangChk')?.checked !== false,
+    includePeerRecent: Boolean(document.getElementById('memLgIncludeRecentChk')?.checked),
+    inheritIdentityLinks: document.getElementById('memLgInheritLinksChk')?.checked !== false,
+    aliasNotePriority: String(document.getElementById('memLgNotePrioritySelect')?.value || 'manual_only'),
+    memberAliases: parseMemLgAliasesText(document.getElementById('memLgAliasesInput')?.value || ''),
+  };
+  try {
+    const r = await api('/api/memory-v2/linked-groups', 'POST', { action: 'upsert', item });
+    if (!r?.ok) throw new Error(r?.error || '保存失败');
+    memLinkedGroupsCache = r;
+    renderMemLinkedGroupsPanel(r);
+    resetMemLinkedGroupsForm();
+    if (msgEl) msgEl.textContent = '✅ 联动群记忆共享规则已保存并热生效';
+  } catch (err) {
+    if (msgEl) msgEl.textContent = '保存失败：' + (err?.message ?? err);
+  }
+});
+
+document.getElementById('memLgList')?.addEventListener('click', async (ev) => {
+  const msgEl = document.getElementById('memLgStatusMsg');
+  const toggleBtn = ev.target.closest('[data-lg-toggle]');
+  if (toggleBtn) {
+    const id = toggleBtn.getAttribute('data-lg-toggle');
+    try {
+      const r = await api('/api/memory-v2/linked-groups', 'POST', { action: 'toggle', id });
+      if (!r?.ok) throw new Error(r?.error || '切换失败');
+      memLinkedGroupsCache = r;
+      renderMemLinkedGroupsPanel(r);
+      if (msgEl) msgEl.textContent = '已更新联动规则启用状态';
+    } catch (err) {
+      if (msgEl) msgEl.textContent = '切换失败：' + (err?.message ?? err);
+    }
+    return;
+  }
+  const editBtn = ev.target.closest('[data-lg-edit]');
+  if (editBtn) {
+    const id = editBtn.getAttribute('data-lg-edit');
+    const found = (memLinkedGroupsCache.linkedGroups || []).find((x) => x.id === id);
+    if (found) {
+      const setVal = (eid, v) => { const el = document.getElementById(eid); if (el) el.value = String(v ?? ''); };
+      const setChk = (eid, v) => { const el = document.getElementById(eid); if (el) el.checked = Boolean(v); };
+      setVal('memLgEditId', found.id);
+      setVal('memLgSourceInput', found.sourceScope);
+      setVal('memLgTargetInput', found.targetScope);
+      setVal('memLgDirectionSelect', found.direction || 'both');
+      setVal('memLgLabelInput', found.label || '');
+      setVal('memLgMaxFactsInput', found.maxPeerFacts ?? 3);
+      setVal('memLgMaxCharsInput', found.maxPeerChars ?? 240);
+      setVal('memLgCooldownInput', found.peerRepeatCooldownMin ?? 30);
+      setChk('memLgShareSlangChk', found.shareSlang !== false);
+      setChk('memLgIncludeRecentChk', Boolean(found.includePeerRecent));
+      setChk('memLgInheritLinksChk', found.inheritIdentityLinks !== false);
+      setVal('memLgNotePrioritySelect', found.aliasNotePriority || 'manual_only');
+      setVal('memLgAliasesInput', formatMemLgAliasesText(found.memberAliases));
+      const saveBtn = document.getElementById('memLgSaveBtn');
+      if (saveBtn) saveBtn.textContent = '更新联动规则';
+      const rstBtn = document.getElementById('memLgResetBtn');
+      if (rstBtn) rstBtn.hidden = false;
+      if (msgEl) msgEl.textContent = '正在编辑规则：' + (found.label || `${found.sourceScope} ↔ ${found.targetScope}`);
+    }
+    return;
+  }
+  const delBtn = ev.target.closest('[data-lg-del]');
+  if (delBtn) {
+    const id = delBtn.getAttribute('data-lg-del');
+    try {
+      const r = await api('/api/memory-v2/linked-groups', 'POST', { action: 'delete', id });
+      if (!r?.ok) throw new Error(r?.error || '删除失败');
+      memLinkedGroupsCache = r;
+      renderMemLinkedGroupsPanel(r);
+      if (String(document.getElementById('memLgEditId')?.value || '') === id) resetMemLinkedGroupsForm();
+      if (msgEl) msgEl.textContent = '已删除该联动群规则';
+    } catch (err) {
+      if (msgEl) msgEl.textContent = '删除失败：' + (err?.message ?? err);
+    }
+  }
+});
+
+document.getElementById('memLgCandidatesBar')?.addEventListener('click', (ev) => {
+  const btn = ev.target.closest('[data-lg-cand-qq]');
+  if (!btn) return;
+  const ta = document.getElementById('memLgAliasesInput');
+  if (!ta) return;
+  const line = `${btn.getAttribute('data-lg-cand-qq')},${btn.getAttribute('data-lg-cand-wx')},${btn.getAttribute('data-lg-cand-name')}`;
+  ta.value = ta.value.trim() ? `${ta.value.trim()}\n${line}` : line;
 });
 
 // ── 猫的记忆 v20：天文农历与重要日子 / 未了约定账本 / 猫猫自述设定 / 跨天关联词图 ──
@@ -1550,71 +2025,71 @@ async function loadMemV20Tab() {
     const daysPill = document.getElementById('memV20DaysCountPill');
     if (daysPill) daysPill.textContent = `${days.length} 项`;
     const daysList = document.getElementById('memV20DaysList');
-    if (daysList) {
-      daysList.innerHTML = days.length
-        ? days.map((d) => {
-            const urgentCls = d.daysUntil === 0 ? 'pill g' : (d.daysUntil <= 3 ? 'pill y' : 'pill');
-            const cdBadge = d.daysUntil === 0 ? '就在今天' : `${d.daysUntil} 天后`;
-            return `<div class="v20-row-item">`
-              + `<div style="flex:1;min-width:180px">`
-              + `<div><span class="${urgentCls}" style="margin-right:6px">${esc(cdBadge)}</span><strong>${esc(d.title)}</strong> <span class="meta">(${esc(d.dateLabel)})</span></div>`
-              + `<div class="meta">${esc(d.countdownText)} · <code>${esc(d.scope || 'global')}</code></div>`
-              + `</div>`
-              + `<button type="button" class="small is-subtle-danger" data-v20-day-del="${Number(d.id)}">移除</button>`
-              + `</div>`;
-          }).join('')
-        : '<span class="meta">暂无已登记生日或纪念日。聊天自然提及或上方手动登记后自动追踪公历/农历倒计时。</span>';
-    }
-
     const promPill = document.getElementById('memV20PromisesCountPill');
     if (promPill) {
       promPill.textContent = `${openPromCnt} 项待办`;
       promPill.className = openPromCnt > 0 ? 'pill y' : 'pill g';
     }
     const promList = document.getElementById('memV20PromisesList');
-    if (promList) {
-      promList.innerHTML = promises.length
-        ? promises.map((p) => {
-            const isOpen = p.status === 'open';
-            const actorTag = p.actor === 'bot' ? '<span class="pill b">猫猫答应</span>' : '<span class="pill">对方约好</span>';
-            const stTag = isOpen
-              ? (Number(p.due_at) > 0 && Number(p.due_at) <= Date.now()
-                  ? '<span class="pill y">已到点待兑现</span>'
-                  : '<span class="pill g">进行中</span>')
-              : (p.status === 'done' ? '<span class="pill">已核销</span>' : '<span class="pill">已取消</span>');
-            const dueTxt = Number(p.due_at) > 0
-              ? ` · 约定时间 ${new Date(Number(p.due_at)).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false })}`
-              : '';
-            const btns = isOpen
-              ? `<div class="row" style="gap:4px"><button type="button" class="small primary" data-v20-promise-act="complete" data-v20-promise-id="${Number(p.id)}">核销</button><button type="button" class="small is-subtle-danger" data-v20-promise-act="cancel" data-v20-promise-id="${Number(p.id)}">取消</button></div>`
-              : '';
-            return `<div class="v20-row-item">`
-              + `<div style="flex:1;min-width:180px">`
-              + `<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">${actorTag}${stTag}<span>${esc(p.content)}</span></div>`
-              + `<div class="meta"><code>${esc(p.scope || 'global')}</code>${esc(dueTxt)}</div>`
-              + `</div>${btns}</div>`;
-          }).join('')
-        : '<span class="meta">暂无约定记录。日常聊到「明早叫我」「回头给你发」会自动登记。</span>';
-    }
-
     const sfPill = document.getElementById('memV20SelfFactsCountPill');
     if (sfPill) sfPill.textContent = `${selfFacts.length} 条`;
     const sfList = document.getElementById('memV20SelfFactsList');
-    if (sfList) {
-      sfList.innerHTML = selfFacts.length
-        ? selfFacts.map((sf) => {
-            const catLbl = SELF_FACT_CAT_LABELS[sf.category] || sf.category || '设定';
-            const wasBadge = sf.was_value ? ` <span class="pill y">曾说：${esc(sf.was_value)}</span>` : '';
-            return `<div class="v20-row-item">`
-              + `<div style="flex:1;min-width:180px">`
-              + `<div><span class="pill b" style="margin-right:6px">${esc(catLbl)}</span><strong>${esc(sf.statement || sf.value)}</strong>${wasBadge}</div>`
-              + `<div class="meta">印证 ×${Number(sf.hits) || 1} · <code>${esc(sf.scope || 'global')}</code></div>`
-              + `</div>`
-              + `<button type="button" class="small is-subtle-danger" data-v20-selffact-del="${Number(sf.id)}">移除</button>`
-              + `</div>`;
-          }).join('')
-        : '<span class="meta">暂无猫猫口头自述补充设定。猫猫在聊天中自称喜欢/讨厌/习惯的事会自动记录防吃书。</span>';
-    }
+    withPreservedScroll([daysList, promList, sfList], () => {
+      if (daysList) {
+        daysList.innerHTML = days.length
+          ? days.map((d) => {
+              const urgentCls = d.daysUntil === 0 ? 'pill g' : (d.daysUntil <= 3 ? 'pill y' : 'pill');
+              const cdBadge = d.daysUntil === 0 ? '就在今天' : `${d.daysUntil} 天后`;
+              return `<div class="v20-row-item">`
+                + `<div style="flex:1;min-width:180px">`
+                + `<div><span class="${urgentCls}" style="margin-right:6px">${esc(cdBadge)}</span><strong>${esc(d.title)}</strong> <span class="meta">(${esc(d.dateLabel)})</span></div>`
+                + `<div class="meta">${esc(d.countdownText)} · <code>${esc(d.scope || 'global')}</code></div>`
+                + `</div>`
+                + `<button type="button" class="small is-subtle-danger" data-v20-day-del="${Number(d.id)}">移除</button>`
+                + `</div>`;
+            }).join('')
+          : '<span class="meta">暂无已登记生日或纪念日。聊天自然提及或上方手动登记后自动追踪公历/农历倒计时。</span>';
+      }
+      if (promList) {
+        promList.innerHTML = promises.length
+          ? promises.map((p) => {
+              const isOpen = p.status === 'open';
+              const actorTag = p.actor === 'bot' ? '<span class="pill b">猫猫答应</span>' : '<span class="pill">对方约好</span>';
+              const stTag = isOpen
+                ? (Number(p.due_at) > 0 && Number(p.due_at) <= Date.now()
+                    ? '<span class="pill y">已到点待兑现</span>'
+                    : '<span class="pill g">进行中</span>')
+                : (p.status === 'done' ? '<span class="pill">已核销</span>' : '<span class="pill">已取消</span>');
+              const dueTxt = Number(p.due_at) > 0
+                ? ` · 约定时间 ${new Date(Number(p.due_at)).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false })}`
+                : '';
+              const btns = isOpen
+                ? `<div class="row" style="gap:4px"><button type="button" class="small primary" data-v20-promise-act="complete" data-v20-promise-id="${Number(p.id)}">核销</button><button type="button" class="small is-subtle-danger" data-v20-promise-act="cancel" data-v20-promise-id="${Number(p.id)}">取消</button></div>`
+                : '';
+              return `<div class="v20-row-item">`
+                + `<div style="flex:1;min-width:180px">`
+                + `<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">${actorTag}${stTag}<span>${esc(p.content)}</span></div>`
+                + `<div class="meta"><code>${esc(p.scope || 'global')}</code>${esc(dueTxt)}</div>`
+                + `</div>${btns}</div>`;
+            }).join('')
+          : '<span class="meta">暂无约定记录。日常聊到「明早叫我」「回头给你发」会自动登记。</span>';
+      }
+      if (sfList) {
+        sfList.innerHTML = selfFacts.length
+          ? selfFacts.map((sf) => {
+              const catLbl = SELF_FACT_CAT_LABELS[sf.category] || sf.category || '设定';
+              const wasBadge = sf.was_value ? ` <span class="pill y">曾说：${esc(sf.was_value)}</span>` : '';
+              return `<div class="v20-row-item">`
+                + `<div style="flex:1;min-width:180px">`
+                + `<div><span class="pill b" style="margin-right:6px">${esc(catLbl)}</span><strong>${esc(sf.statement || sf.value)}</strong>${wasBadge}</div>`
+                + `<div class="meta">印证 ×${Number(sf.hits) || 1} · <code>${esc(sf.scope || 'global')}</code></div>`
+                + `</div>`
+                + `<button type="button" class="small is-subtle-danger" data-v20-selffact-del="${Number(sf.id)}">移除</button>`
+                + `</div>`;
+            }).join('')
+          : '<span class="meta">暂无猫猫口头自述补充设定。猫猫在聊天中自称喜欢/讨厌/习惯的事会自动记录防吃书。</span>';
+      }
+    });
 
     renderMemV20WordGraph(r.wordGraph);
   } catch {}

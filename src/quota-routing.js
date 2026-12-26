@@ -159,15 +159,15 @@ export class QuotaRouting {
         return env;
       },
       redact(text) { return key ? text.replaceAll(key, '[REDACTED]') : text; },
-      fail: (reason, time = Date.now(), invalid = false) => {
+      fail: (reason, time = Date.now(), invalid = false, unavailable = false) => {
         if (channel !== 'api' || generation !== this.#generation) return;
         this.#roll(time);
-        const daily = /per[ _-]?day|daily|\brpd\b|\btpd\b|每日|每天/i.test(reason);
+        const daily = !unavailable && /per[ _-]?day|daily|\brpd\b|\btpd\b|每日|每天/i.test(reason);
         const retry = Number(reason.match(/retry(?: in|Delay["': ]+| after)\s*(\d+(?:\.\d+)?)s/i)?.[1]);
         const until = daily && !invalid ? nextPacificMidnight(time) :
           time + (invalid ? 180000 : Math.max(60000, Math.min(3600000, Math.ceil(retry || 0) * 1000)));
         if (until >= this.#stats.until) {
-          this.#stats.reason = invalid ? 'auth' : daily ? 'daily' : 'rate';
+          this.#stats.reason = invalid ? 'auth' : unavailable ? 'unavailable' : daily ? 'daily' : 'rate';
           this.#stats.until = until;
           this.#log('[quota] Gemini API 暂停，原因 ' + this.#stats.reason + '，恢复时间 ' + new Date(until).toISOString());
           this.#save();

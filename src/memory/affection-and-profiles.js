@@ -1,3 +1,4 @@
+import { noteProfileTextEdit } from './erasure-guards.js';
 /**
  * 猫的记忆 — 群友立体画像与多维好感度关系引擎子模块 (src/memory/affection-and-profiles.js)
  *
@@ -37,12 +38,14 @@ export function createAffectionAndProfileMethods({
   getIdentityCluster,
   buildClusterWhereSql,
   syncUserAffectionRows,
+  markProfileDeleted = () => 0,
   writeAudit,
 }) {
   function upsertProfile({
     groupId = '',
     userId = '',
-    nickname = '',
+    nickname = undefined,
+    nicknameLocked = undefined,
     summary = undefined,
     tags = null,
     aliases = null,
@@ -94,50 +97,93 @@ export function createAffectionAndProfileMethods({
     const cleanDmNick = dmNickname !== undefined ? sanitizeDisplayName(dmNickname, 40) : null;
     const cleanDmRel = dmRelation !== undefined ? String(dmRelation || '').trim().slice(0, 60) : null;
     const cleanDmSum = dmSummary !== undefined ? String(dmSummary || '').trim().slice(0, 240) : null;
+    const AUTO_RULE_SUM_RE = /^(?:私聊好友|私聊常联系好友|私聊认识的好友|高频互动活跃群友|熟识群友|群里冒泡群友|群聊成员)(?:（群内常称[^）]*）)?（累计 \d+ 条发言/;
+    const resolveEditedSource = (provided, nextVal, prevVal, prevSrc, autoRe = null) => {
+      if (!provided) return String(prevSrc || '');
+      if (!nextVal) return '';
+      if (nextVal === String(prevVal || '').trim()) return String(prevSrc || '');
+      if (autoRe && autoRe.test(nextVal)) return 'rule';
+      return 'manual';
+    };
 
     const cur = db.prepareCached(`SELECT * FROM member_profiles WHERE group_id = ? AND user_id = ?`).get(gid, uid);
+    const privGid = isWechatGroupId(gid) ? 'wechat:private' : 'private';
+    const privCur = gid !== privGid && (cleanDmNick !== null || cleanDmRel !== null || cleanDmSum !== null)
+      ? db.prepareCached(`SELECT * FROM member_profiles WHERE group_id = ? AND user_id = ?`).get(privGid, uid)
+      : null;
     if (!cur) {
       const initAff = affinity !== undefined ? roundAffectionScore(affinity) : 0;
       const initLock = affinityLocked ? 1 : 0;
       const initNote = affinityNote !== undefined ? String(affinityNote || '').trim().slice(0, 120) : '';
+      const initSumSrc = resolveEditedSource(summary !== undefined, cleanSum, '', '', AUTO_RULE_SUM_RE);
+      const initRelSrc = resolveEditedSource(cleanRel !== null, cleanRel || '', '', '');
+      const initDmSumSrc = cleanDmSum !== null
+        ? resolveEditedSource(true, cleanDmSum, privCur?.dm_summary || '', privCur?.dm_summary_source || '', AUTO_RULE_SUM_RE)
+        : '';
+      const initDmRelSrc = cleanDmRel !== null
+        ? resolveEditedSource(true, cleanDmRel, privCur?.dm_relation || '', privCur?.dm_relation_source || '')
+        : '';
+      const initNickLock = (typeof nicknameLocked === 'boolean')
+        ? (nicknameLocked ? 1 : 0)
+        : (cleanName ? 1 : 0);
       db.prepareCached(`
         INSERT INTO member_profiles(
-          group_id, user_id, nickname, summary, tags_json,
-          aliases_json, relation, dm_nickname, dm_relation, dm_summary, jokes_json, archived_jokes_json,
+          group_id, user_id, nickname, nickname_locked, summary, summary_source, tags_json,
+          aliases_json, relation, relation_source, dm_nickname, dm_relation, dm_relation_source, dm_summary, dm_summary_source, jokes_json, archived_jokes_json,
           msg_count, interaction_count, affinity, affinity_locked, affinity_note, affinity_updated_at,
           last_seen_at, updated_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?)
       `).run(
-        gid, uid, cleanName, cleanSum, tagsJson,
-        aliasesJson, cleanRel || '', cleanDmNick || '', cleanDmRel || '', cleanDmSum || '', jokesJson, archivedJokesJson,
+        gid, uid, cleanName, initNickLock, cleanSum, initSumSrc, tagsJson,
+        aliasesJson, cleanRel || '', initRelSrc, cleanDmNick || '', cleanDmRel || '', initDmRelSrc, cleanDmSum || '', initDmSumSrc, jokesJson, archivedJokesJson,
         initAff, initLock, initNote, affinity !== undefined ? nowMs : 0,
         nowMs, nowMs,
       );
     } else {
+      const hasNickField = nickname !== undefined;
+      const nextNick = hasNickField ? cleanName : (cur.nickname || '');
+      const nextNickLock = (typeof nicknameLocked === 'boolean')
+        ? (nicknameLocked ? 1 : 0)
+        : (hasNickField
+          ? (cleanName ? (cleanName !== (cur.nickname || '') ? 1 : Number(cur.nickname_locked || 0)) : 0)
+          : Number(cur.nickname_locked || 0));
       const nextSum = summary !== undefined ? cleanSum : cur.summary;
+      const nextSumSrc = resolveEditedSource(summary !== undefined, nextSum, cur.summary, cur.summary_source, AUTO_RULE_SUM_RE);
       const nextTags = tags !== null ? tagsJson : cur.tags_json;
       const nextAliases = aliases !== null ? aliasesJson : (cur.aliases_json || '[]');
       const nextJokes = jokes !== null ? jokesJson : (cur.jokes_json || '[]');
       const nextArchivedJokes = archivedJokes !== null ? archivedJokesJson : (cur.archived_jokes_json || '[]');
       const nextRel = cleanRel !== null ? cleanRel : (cur.relation || '');
+      const nextRelSrc = resolveEditedSource(cleanRel !== null, nextRel, cur.relation, cur.relation_source);
       const nextDmNick = cleanDmNick !== null ? cleanDmNick : (cur.dm_nickname || '');
       const nextDmRel = cleanDmRel !== null ? cleanDmRel : (cur.dm_relation || '');
+      const baseDmRel = (cleanDmRel !== null && privCur) ? privCur.dm_relation : cur.dm_relation;
+      const baseDmRelSrc = (cleanDmRel !== null && privCur) ? privCur.dm_relation_source : cur.dm_relation_source;
+      const nextDmRelSrc = resolveEditedSource(cleanDmRel !== null, nextDmRel, baseDmRel, baseDmRelSrc);
       const nextDmSum = cleanDmSum !== null ? cleanDmSum : (cur.dm_summary || '');
+      const baseDmSum = (cleanDmSum !== null && privCur) ? privCur.dm_summary : cur.dm_summary;
+      const baseDmSumSrc = (cleanDmSum !== null && privCur) ? privCur.dm_summary_source : cur.dm_summary_source;
+      const nextDmSumSrc = resolveEditedSource(cleanDmSum !== null, nextDmSum, baseDmSum, baseDmSumSrc, AUTO_RULE_SUM_RE);
       const nextAff = affinity !== undefined ? roundAffectionScore(affinity) : roundAffectionScore(cur.affinity);
       const nextLock = affinityLocked !== undefined ? (affinityLocked ? 1 : 0) : Number(cur.affinity_locked || 0);
       const nextNote = affinityNote !== undefined ? String(affinityNote || '').trim().slice(0, 120) : (cur.affinity_note || '');
       const nextAffTs = (affinity !== undefined || affinityLocked !== undefined) ? nowMs : (Number(cur.affinity_updated_at) || 0);
       db.prepareCached(`
         UPDATE member_profiles SET
-          nickname = CASE WHEN ? <> '' THEN ? ELSE nickname END,
+          nickname = ?,
+          nickname_locked = ?,
           summary = ?,
+          summary_source = ?,
           tags_json = ?,
           aliases_json = ?,
           relation = ?,
+          relation_source = ?,
           dm_nickname = ?,
           dm_relation = ?,
+          dm_relation_source = ?,
           dm_summary = ?,
+          dm_summary_source = ?,
           jokes_json = ?,
           archived_jokes_json = ?,
           affinity = ?,
@@ -147,59 +193,159 @@ export function createAffectionAndProfileMethods({
           updated_at = ?
         WHERE group_id = ? AND user_id = ?
       `).run(
-        cleanName, cleanName, nextSum, nextTags,
-        nextAliases, nextRel, nextDmNick, nextDmRel, nextDmSum, nextJokes, nextArchivedJokes,
+        nextNick, nextNickLock, nextSum, nextSumSrc, nextTags,
+        nextAliases, nextRel, nextRelSrc, nextDmNick, nextDmRel, nextDmRelSrc, nextDmSum, nextDmSumSrc, nextJokes, nextArchivedJokes,
         nextAff, nextLock, nextNote, nextAffTs,
         nowMs, gid, uid,
       );
     }
     // 私聊专属字段（dm_*）同步维护到对应平台的 private 权威行（QQ -> private，微信 -> wechat:private），防止跨平台串线
-    const privGid = isWechatGroupId(gid) ? 'wechat:private' : 'private';
     if (gid !== privGid && (cleanDmNick !== null || cleanDmRel !== null || cleanDmSum !== null)) {
-      const privCur = db.prepareCached(`SELECT * FROM member_profiles WHERE group_id = ? AND user_id = ?`).get(privGid, uid);
       if (!privCur) {
         if (cleanDmNick || cleanDmRel || cleanDmSum) {
+          const pDmRelSrc = resolveEditedSource(cleanDmRel !== null, cleanDmRel || '', '', '');
+          const pDmSumSrc = resolveEditedSource(cleanDmSum !== null, cleanDmSum || '', '', '', AUTO_RULE_SUM_RE);
           db.prepareCached(`
             INSERT INTO member_profiles(
               group_id, user_id, nickname, summary, tags_json,
-              aliases_json, relation, dm_nickname, dm_relation, dm_summary, jokes_json,
+              aliases_json, relation, dm_nickname, dm_relation, dm_relation_source, dm_summary, dm_summary_source, jokes_json,
               msg_count, interaction_count, affinity, affinity_locked, affinity_note, affinity_updated_at,
               last_seen_at, updated_at
             )
-            VALUES (?, ?, ?, '', '[]', '[]', '', ?, ?, ?, '[]', 0, 0, 0, 0, '', 0, ?, ?)
-          `).run(privGid, uid, cleanName, cleanDmNick || '', cleanDmRel || '', cleanDmSum || '', nowMs, nowMs);
+            VALUES (?, ?, ?, '', '[]', '[]', '', ?, ?, ?, ?, ?, '[]', 0, 0, 0, 0, '', 0, ?, ?)
+          `).run(privGid, uid, cleanName, cleanDmNick || '', cleanDmRel || '', pDmRelSrc, cleanDmSum || '', pDmSumSrc, nowMs, nowMs);
         }
       } else {
+        const nextPrivDmRel = cleanDmRel !== null ? cleanDmRel : (privCur.dm_relation || '');
+        const nextPrivDmRelSrc = resolveEditedSource(cleanDmRel !== null, nextPrivDmRel, privCur.dm_relation, privCur.dm_relation_source);
+        const nextPrivDmSum = cleanDmSum !== null ? cleanDmSum : (privCur.dm_summary || '');
+        const nextPrivDmSumSrc = resolveEditedSource(cleanDmSum !== null, nextPrivDmSum, privCur.dm_summary, privCur.dm_summary_source, AUTO_RULE_SUM_RE);
         db.prepareCached(`
           UPDATE member_profiles SET
             dm_nickname = ?,
             dm_relation = ?,
+            dm_relation_source = ?,
             dm_summary = ?,
+            dm_summary_source = ?,
             updated_at = ?
           WHERE group_id = ? AND user_id = ?
         `).run(
           cleanDmNick !== null ? cleanDmNick : (privCur.dm_nickname || ''),
-          cleanDmRel !== null ? cleanDmRel : (privCur.dm_relation || ''),
-          cleanDmSum !== null ? cleanDmSum : (privCur.dm_summary || ''),
+          nextPrivDmRel,
+          nextPrivDmRelSrc,
+          nextPrivDmSum,
+          nextPrivDmSumSrc,
           nowMs,
           privGid,
           uid,
         );
       }
+    } else if (gid === privGid && (cleanDmNick !== null || cleanDmRel !== null || cleanDmSum !== null)) {
+      // 反向同步：更新权威 private 行时同步刷新同平台群行上的 dm_* 缓存，防止单群视图读到过期私聊摘要
+      const isWcPriv = privGid === 'wechat:private';
+      const setParts = [];
+      const syncParams = [];
+      if (cleanDmNick !== null) { setParts.push('dm_nickname = ?'); syncParams.push(cleanDmNick); }
+      if (cleanDmRel !== null) { setParts.push('dm_relation = ?'); syncParams.push(cleanDmRel); }
+      if (cleanDmSum !== null) { setParts.push('dm_summary = ?'); syncParams.push(cleanDmSum); }
+      if (setParts.length) {
+        db.prepareCached(`
+          UPDATE member_profiles SET ${setParts.join(', ')}, updated_at = ?
+          WHERE user_id = ? AND group_id <> ?
+            AND (${isWcPriv ? "LOWER(group_id) LIKE 'wechat:%'" : "LOWER(group_id) NOT LIKE 'wechat:%'"})
+        `).run(...syncParams, nowMs, uid, privGid);
+      }
+    }
+    if (tags !== null) noteProfileTextEdit(db, gid, uid, 'tag', safeParseJsonArray(cur?.tags_json, 8), JSON.parse(tagsJson));
+    if (jokes !== null || archivedJokes !== null) {
+      const oldLive = safeParseJsonArray(cur?.jokes_json, 12), oldArchived = safeParseJsonArray(cur?.archived_jokes_json, 30);
+      noteProfileTextEdit(db, gid, uid, 'joke', [...oldLive, ...oldArchived], [
+        ...(jokes !== null ? JSON.parse(jokesJson) : oldLive), ...(archivedJokes !== null ? JSON.parse(archivedJokesJson) : oldArchived),
+      ]);
     }
     writeAudit('update', 'profile', formatProfileScope(gid, uid), uid, `更新画像 ${cleanName || uid}`, nowMs);
     return true;
   }
 
-  function deleteProfile({ groupId = '', userId = '' } = {}) {
+  function deleteProfile({ groupId = '', userId = '', cascade = false } = {}) {
     if (isClosed()) return false;
     const gid = normalizeProfileGroupId(groupId);
     const rawUid = String(userId || '').trim();
     const digitUid = rawUid.replace(/\D/g, '');
     const uid = rawUid.startsWith('name:') ? rawUid : (digitUid || rawUid);
     if (!gid || !uid) return false;
-    const res = db.prepareCached(`DELETE FROM member_profiles WHERE group_id = ? AND user_id = ?`).run(gid, uid);
-    return Number(res.changes) > 0;
+    markProfileDeleted(gid, uid);
+    const nowMs = Date.now();
+    const scopeKey = formatProfileScope(gid, uid);
+    const compatScopes = [scopeKey];
+    if (scopeKey.startsWith('group:') || scopeKey.startsWith('private:')) compatScopes.push(`qq:${scopeKey}`);
+    else if (scopeKey.startsWith('qq:group:') || scopeKey.startsWith('qq:private:')) compatScopes.push(scopeKey.slice(3));
+    const scopeHolders = compatScopes.map(() => '?').join(', ');
+    let deleted = false;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const res = db.prepareCached(`DELETE FROM member_profiles WHERE group_id = ? AND user_id = ?`).run(gid, uid);
+      deleted = Number(res.changes) > 0;
+      db.prepareCached(`DELETE FROM member_consolidation_watermarks WHERE group_id = ? AND user_id = ?`).run(gid, uid);
+      db.prepareCached(`DELETE FROM memory_wiki WHERE wiki_key = ?`).run(`member:${gid}:${uid}`);
+      if (cascade) {
+        // Use the same target predicate for every dependent row. Never remove
+        // other members' work from a shared group scope, or silently ignore SQL errors.
+        const privateScope = isPrivateProfileGroupId(gid);
+        const factWhere = privateScope ? `scope IN (${scopeHolders})` : `owner_uid = ? AND scope IN (${scopeHolders})`;
+        const factArgs = privateScope ? compatScopes : [uid, ...compatScopes];
+        const targetFacts = `SELECT id FROM memory_facts WHERE ${factWhere}`;
+        db.prepareCached(`DELETE FROM memory_embeddings WHERE fact_id IN (${targetFacts})`).run(...factArgs);
+        db.prepareCached(`DELETE FROM memory_conflicts WHERE left_fact_id IN (${targetFacts}) OR right_fact_id IN (${targetFacts})`)
+          .run(...factArgs, ...factArgs);
+        db.prepareCached(`DELETE FROM memory_facts WHERE ${factWhere}`).run(...factArgs);
+        db.prepareCached(`DELETE FROM member_relations WHERE scope IN (${scopeHolders}) AND (owner_uid = ? OR target_uid = ?)`).run(...compatScopes, uid, uid);
+        db.prepareCached(`DELETE FROM member_affection_logs WHERE group_id = ? AND user_id = ?`).run(gid, uid);
+        db.prepareCached(`DELETE FROM cat_promises WHERE owner_uid = ? AND scope IN (${scopeHolders})`).run(uid, ...compatScopes);
+        db.prepareCached(`DELETE FROM cat_special_days WHERE owner_uid = ? AND scope IN (${scopeHolders})`).run(uid, ...compatScopes);
+        if (privateScope) {
+          db.prepareCached(`DELETE FROM memory_wiki WHERE scope IN (${scopeHolders})`).run(...compatScopes);
+          db.prepareCached(`DELETE FROM memory_dlq WHERE scope IN (${scopeHolders})`).run(...compatScopes);
+          db.prepareCached(`DELETE FROM raw_events WHERE scope IN (${scopeHolders})`).run(...compatScopes);
+          // 共享羁绊删除边界：仅当同平台已无其他任何档案时，才级联清理 role_persona_bonds / role_persona_diaries，避免误伤跨群共享羁绊
+          const isWcPriv = gid === 'wechat:private';
+          const remainRow = db.prepareCached(`
+            SELECT COUNT(*) AS cnt FROM member_profiles
+            WHERE user_id = ? AND (${isWcPriv ? "LOWER(group_id) LIKE 'wechat:%'" : "LOWER(group_id) NOT LIKE 'wechat:%'"})
+          `).get(uid);
+          if ((Number(remainRow?.cnt) || 0) === 0) {
+            const peerKey = isWcPriv ? `user:wechat:${uid}` : `user:qq:${uid}`;
+            try { db.prepareCached(`DELETE FROM role_persona_bonds WHERE peer_key = ?`).run(peerKey); } catch {}
+            try { db.prepareCached(`DELETE FROM role_persona_diaries WHERE peer_key = ?`).run(peerKey); } catch {}
+          }
+        } else {
+          db.prepareCached(`DELETE FROM memory_dlq WHERE scope IN (${scopeHolders}) AND user_id = ?`).run(...compatScopes, uid);
+          db.prepareCached(`DELETE FROM raw_events WHERE scope IN (${scopeHolders}) AND user_id = ? AND is_self = 0`).run(...compatScopes, uid);
+          // Group-wide sleep jobs retain other participants' evidence. Strip
+          // this member's messages from the stored replay payload instead.
+          const groupJobs = db.prepareCached(`SELECT id, payload_json FROM memory_dlq WHERE scope IN (${scopeHolders}) AND task_type = 'sleep_scope_llm'`).all(...compatScopes);
+          for (const job of groupJobs) {
+            const payload = JSON.parse(job.payload_json || '{}');
+            if (!Array.isArray(payload.events)) continue;
+            const cleaned = payload.events.filter(e => String(e?.userId ?? e?.user_id ?? '') !== uid);
+            if (cleaned.length !== payload.events.length) {
+              payload.events = cleaned;
+              db.prepareCached(`UPDATE memory_dlq SET payload_json = ?, updated_at = ? WHERE id = ?`).run(JSON.stringify(payload), nowMs, job.id);
+            }
+          }
+        }
+        // Prevent old imported social-v2 snapshots from recreating erased rows.
+        // The barrier does not block new, genuinely received messages.
+        db.prepareCached(`INSERT INTO profile_deletion_barriers(group_id, user_id, deleted_at) VALUES (?, ?, ?)
+          ON CONFLICT(group_id, user_id) DO UPDATE SET deleted_at = MAX(deleted_at, excluded.deleted_at)`).run(gid, uid, nowMs);
+      }
+      writeAudit('delete', 'profile', scopeKey, uid, `${cascade ? '级联清除' : '删除'}画像 ${uid}`, nowMs);
+      db.exec('COMMIT');
+    } catch (err) {
+      try { db.exec('ROLLBACK'); } catch {}
+      throw err;
+    }
+    return deleted;
   }
 
   function listMemberEvents({ groupId = '', userId = '', limit = 30 } = {}) {
@@ -252,27 +398,32 @@ export function createAffectionAndProfileMethods({
     return rows.map((r) => {
       const wcFlag = isWechatGroupId(r.group_id) ? 1 : 0;
       const dmScope = wcFlag ? `wechat:private:${r.user_id}` : `private:${r.user_id}`;
+      const dmScopeAlt = wcFlag ? dmScope : `qq:private:${r.user_id}`;
       const dmFactsRow = db.prepareCached(`
         SELECT COUNT(*) AS c FROM memory_facts
-        WHERE archived = 0 AND visibility = 'dm' AND (owner_uid = ? OR scope = ?)
+        WHERE archived = 0 AND visibility = 'dm' AND (owner_uid = ? OR scope = ? OR scope = ?)
           AND ((? = 1 AND LOWER(scope) LIKE 'wechat:%') OR (? = 0 AND LOWER(scope) NOT LIKE 'wechat:%'))
-      `).get(r.user_id, dmScope, wcFlag, wcFlag);
+      `).get(r.user_id, dmScope, dmScopeAlt, wcFlag, wcFlag);
       const factCntRow = db.prepareCached(`
         SELECT COUNT(*) AS c FROM memory_facts
-        WHERE archived = 0 AND (owner_uid = ? OR scope = ?)
+        WHERE archived = 0 AND (owner_uid = ? OR scope = ? OR scope = ?)
           AND ((? = 1 AND LOWER(scope) LIKE 'wechat:%') OR (? = 0 AND LOWER(scope) NOT LIKE 'wechat:%'))
-      `).get(r.user_id, dmScope, wcFlag, wcFlag);
+      `).get(r.user_id, dmScope, dmScopeAlt, wcFlag, wcFlag);
       return {
         groupId: r.group_id,
         userId: r.user_id,
         nickname: sanitizeDisplayName(r.nickname, 40),
         summary: r.summary,
+        summarySource: r.summary_source || '',
         tags: safeParseJsonArray(r.tags_json, 8),
         aliases: safeParseJsonArray(r.aliases_json, 8),
         relation: r.relation || '',
+        relationSource: r.relation_source || '',
         dmNickname: sanitizeDisplayName(r.dm_nickname, 40),
         dmRelation: r.dm_relation || '',
+        dmRelationSource: r.dm_relation_source || '',
         dmSummary: r.dm_summary || '',
+        dmSummarySource: r.dm_summary_source || '',
         jokes: safeParseJsonArray(r.jokes_json, 12),
         archivedJokes: safeParseJsonArray(r.archived_jokes_json, 30),
         hasDm: Boolean(r.dm_summary || r.dm_nickname || r.dm_relation || (Number(dmFactsRow?.c) || 0) > 0),
@@ -302,8 +453,42 @@ export function createAffectionAndProfileMethods({
         })(),
         lastSeenAt: r.last_seen_at,
         updatedAt: r.updated_at,
+        consolidatedAt: Number(r.consolidated_at) || 0,
       };
     });
+  }
+
+  /**
+   * 独立查询尚未整理或上次整理后有新互动的成员画像（按双向互动次数与最近活跃排序）。
+   */
+  function listUnconsolidatedProfiles({ groupId = '', limit = 20, minMsgs = 1 } = {}) {
+    if (isClosed()) return [];
+    const lim = Math.min(200, Math.max(1, Number(limit) || 20));
+    const minM = Math.max(1, Number(minMsgs) || 1);
+    const gid = normalizeProfileGroupId(groupId);
+    const rows = gid
+      ? db.prepareCached(`
+          SELECT * FROM member_profiles
+          WHERE group_id = ? AND msg_count >= ? AND last_seen_at > COALESCE(consolidated_at, 0)
+          ORDER BY interaction_count DESC, last_seen_at DESC
+          LIMIT ?
+        `).all(gid, minM, lim)
+      : db.prepareCached(`
+          SELECT * FROM member_profiles
+          WHERE msg_count >= ? AND last_seen_at > COALESCE(consolidated_at, 0)
+          ORDER BY interaction_count DESC, last_seen_at DESC
+          LIMIT ?
+        `).all(minM, lim);
+    return rows.map((r) => ({
+      groupId: r.group_id,
+      userId: r.user_id,
+      nickname: sanitizeDisplayName(r.nickname, 40),
+      msgCount: Number(r.msg_count) || 0,
+      interactionCount: Number(r.interaction_count) || 0,
+      affinity: Number(r.affinity) || 0,
+      lastSeenAt: Number(r.last_seen_at) || 0,
+      consolidatedAt: Number(r.consolidated_at) || 0,
+    }));
   }
 
   function resolveTargetMember({ groupId = '', userId = '', nickname = '' } = {}) {
@@ -939,6 +1124,7 @@ export function createAffectionAndProfileMethods({
     deleteProfile,
     listMemberEvents,
     listProfiles,
+    listUnconsolidatedProfiles,
     resolveTargetMember,
     insertAffectionLog,
     listAffectionLogs,

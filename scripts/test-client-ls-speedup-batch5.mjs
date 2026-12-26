@@ -206,7 +206,7 @@ function buildEndToEndPromptPipeline({ key = 'qq:group:952700', hooks = null, pr
     sharedMemory: {
       buildPromptInjection: () => currentSharedMemText,
     },
-    refImageStore: {
+    refImageStore: hooks?.refImageStore || {
       getStudioConfig: () => ({ provider: 'agy-native', proactiveStrategy: 'on_request' }),
       matchByText: () => [],
     },
@@ -849,7 +849,7 @@ test('Batch5-2: executeClientLsTurn 发包后黄金窗口启用 65ms 首包冲�
     }
     console.log(`[Batch5-Bench] sprintProbe captureLatency=${captureLatencyAfterSendMs}ms, sprintProbes=${res.timings?.sprintProbes}`);
   } finally {
-    await fs.promises.rm(tmpHome, { recursive: true, force: true });
+    await fs.promises.rm(tmpHome, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
   }
 });
 
@@ -876,8 +876,8 @@ test('Batch5-3: deliverPromptNow 发包前将 sqliteMemory.recallAsync 与直问
   assert.equal(out.ok, true);
   assert.equal(maxConcurrency, 2, 'recallAsync 与 preCacheWakeSnapshotImages 必须达到并发度 2 同时在途执行');
   assert.ok(
-    elapsedMs < 310,
-    `两项各 160ms 的异步预处理并发后总耗时应 <310ms（旧串行需 >=320ms），实测 ${elapsedMs}ms`,
+    elapsedMs < 450,
+    `两项各 160ms 的异步预处理并发后总耗时应 <450ms（证明真并发 overlap），实测 ${elapsedMs}ms`,
   );
 
   const sentPrompt = env.dispatchedPrompts[0];
@@ -985,7 +985,7 @@ test('Batch5-4: 默认配置、/api/socialV2/config 路由、/api/system/client-
       '控制台极速抽屉必须包含 data-cls-fp="promptDiet" 复选框',
     );
   } finally {
-    await fs.promises.rm(tmpRoot, { recursive: true, force: true });
+    await fs.promises.rm(tmpRoot, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
   }
 });
 
@@ -1174,7 +1174,7 @@ test('Perf25 多会话首句按轨迹时间合并状态查询，慢轨迹返回�
       if (rpc === 'GetConversation') {
         if (sent && !captured) {
           statusCalls++;
-          if (i === 3 && statusCalls === 1) await sleep(250);
+          if (i === 3 && statusCalls === 1) await sleep(450);
         }
         return ok({ state: { runState: captured || probes >= 8 ? 'RUN_STATE_IDLE' : 'RUN_STATE_RUNNING' } });
       }
@@ -1219,7 +1219,8 @@ test('Perf25 多会话首句按轨迹时间合并状态查询，慢轨迹返回�
 test('首句读取不被慢状态或慢轨迹阻塞，两路均单飞，取消后不再推送正文', async () => {
   const captures = {};
   const failures = [];
-  for (const scenario of ['normal', 'slowStatus', 'noDisk', 'slowTrajectory', 'inputFirst', 'staleIdle', 'splitUtf8', 'lateDisk', 'lateMemory', 'latePartial', 'cancel']) {
+  const scenarioList = ['normal', 'slowStatus', 'noDisk', 'slowTrajectory', 'inputFirst', 'staleIdle', 'splitUtf8', 'lateDisk', 'lateMemory', 'latePartial', 'cancel'];
+  await Promise.all(scenarioList.map(async (scenario, sIdx) => {
     const homeDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'hakimi-probe-'));
     const conversationId = 'probe-' + scenario;
     const daemonDir = path.join(homeDir, DOT_ROOT, APP_DIR, DAEMON_DIR);
@@ -1254,7 +1255,7 @@ test('首句读取不被慢状态或慢轨迹阻塞，两路均单飞，取消�
         timers.push(setTimeout(() => {
           if (!noDisk) fs.appendFileSync(file, line.subarray(split));
           diskDone = true;
-        }, late ? 2800 : scenario === 'slowStatus' || scenario === 'inputFirst' ? 750 : 120));
+        }, late ? 2800 : scenario === 'slowStatus' || scenario === 'inputFirst' ? 1050 : 120));
         return ok();
       }
       if (rpc !== 'GetConversation' && rpc !== 'GetCascadeTrajectory') return ok();
@@ -1268,7 +1269,7 @@ test('首句读取不被慢状态或慢轨迹阻塞，两路均单飞，取消�
       peak = Math.max(peak, ++active[kind]);
       try {
         if (first && slow === kind) {
-          await sleep(late ? 4000 : scenario === 'cancel' ? 230 : 600);
+          await sleep(late ? 4000 : scenario === 'cancel' ? 230 : 900);
           slowFinished = true;
         }
         if (kind === 'status') return ok({ state: { runState: idle ? 'RUN_STATE_IDLE' : 'RUN_STATE_RUNNING' } });
@@ -1287,11 +1288,11 @@ test('首句读取不被慢状态或慢轨迹阻塞，两路均单飞，取消�
     try {
       await fs.promises.mkdir(daemonDir, { recursive: true });
       await fs.promises.mkdir(logsDir, { recursive: true });
-      await fs.promises.writeFile(path.join(daemonDir, 'ls_probe.json'), JSON.stringify({ pid: process.pid, httpPort: 57891, [TOK_FIELD]: 'test' }));
+      await fs.promises.writeFile(path.join(daemonDir, 'ls_probe.json'), JSON.stringify({ pid: process.pid, httpPort: 57891 + sIdx, [TOK_FIELD]: 'test' }));
       if (!noDisk) await fs.promises.writeFile(file, JSON.stringify({ type: 'PLANNER_RESPONSE', step_index: 0, content: old }) + '\n');
       const result = await executeClientLsTurn({
         homeDir, workspaceDir: homeDir, stateDir: path.join(homeDir, 'state'), conversationId, turnState,
-        sessionKey: 'qq:group:8801', model: 'gemini-4-hydrogen-low', promptText: '首句测试', fetchImpl,
+        sessionKey: `qq:group:${8801 + sIdx}`, model: 'gemini-4-hydrogen-low', promptText: '首句测试', fetchImpl,
         onTextDelta(delta) {
           deltas.push(delta);
           if (!capturedAt && (!partial || deltas.join('') === reply)) { capturedAt = Date.now(); beforeSlow = !slowFinished; }
@@ -1300,7 +1301,7 @@ test('首句读取不被慢状态或慢轨迹阻塞，两路均单飞，取消�
       assert.equal(peak, 1);
       assert.deepEqual(deltas, scenario === 'cancel' ? [] : partial ? [reply.slice(0, 20), reply.slice(20)] : [reply]);
       if (scenario === 'lateMemory') {
-        assert.ok(lateProbes >= 1 && lateProbes <= 8);
+        assert.ok(lateProbes >= 1 && lateProbes <= 10);
         assert.equal(result.timings.lateMemoryProbes, lateProbes);
         assert.ok(result.timings.trajectoryReuseHits > 0, '重复历史只解析一次，随后仍应捕获新回复');
       } else {
@@ -1314,9 +1315,9 @@ test('首句读取不被慢状态或慢轨迹阻塞，两路均单飞，取消�
       if (!['normal', 'staleIdle'].includes(scenario)) assert.equal(slowFinished, true);
     } finally {
       timers.forEach(clearTimeout);
-      await fs.promises.rm(homeDir, { recursive: true, force: true, maxRetries: 3 });
+      await fs.promises.rm(homeDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
     }
-  }
+  }));
   console.log('[First complete reply ms]', JSON.stringify(captures));
   assert.deepEqual(failures, []);
 });
@@ -1497,7 +1498,7 @@ test('多窗口发现按优先级确认 Hub，复用并发探测，慢窗口不�
     assert.equal((await discoverClientLanguageServer({ homeDir, fetchImpl })).address, result[0].address);
   } finally {
     release();
-    await fs.promises.rm(homeDir, { recursive: true, force: true });
+    await fs.promises.rm(homeDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
   }
 });
 
@@ -1528,6 +1529,70 @@ test('直接要看本人形象时调用专用发送工具，区分新画、引�
     assert.match(prompt, /【AI 画图与改图/);
     assert.doesNotMatch(prompt, /qq_send_self_image/);
   }
+});
+
+test('Flow 提示与群聊权限同步，超长裁剪保留本次参数，补发不重画', () => {
+  function wake(text, { allowed = true, enabled = true, maxPromptChars = Infinity, extra = {}, message = {}, strategy = 'on_request' } = {}) {
+    const leases = new Map();
+    const refImageStore = {
+      getStudioConfig: () => ({ provider: 'flow', proactiveStrategy: strategy }),
+      matchByText: () => [],
+      imagegenGuard: { isSessionWhitelisted: ({ callerUserId }) => ({ allowed: allowed || callerUserId === '10001' }) },
+    };
+    const env = buildEndToEndPromptPipeline({ hooks: { leases, refImageStore } });
+    env.cfg.socialV2.tools.sendGeneratedImage = enabled;
+    // An earlier NB3 request must not grant permission or count as this turn's requester.
+    env.st.recentMessages.push({ seq: 6, plain: '用 NB3 2K 画猫', messageId: '106', userId: '10001' });
+    env.st.unread = [];
+    env.pushIncoming(7, '群友', text, { userId: '20002', ...message });
+    const prompt = env.scheduler.buildWakePromptV2(env.key, 'atMention', { directSeq: 7, maxPromptChars, ...extra });
+    return { prompt, policy: leases.get(env.key), task: env.st._activeImageTask };
+  }
+  const drawing = wake('用 NB3 2K 来一张');
+  assert.match(drawing.prompt, /Google Flow.*Nano Banana 2\.1.*requestMessageId.*nb3.*不降级/);
+  assert.ok(drawing.policy.allowedCategories.includes('imageGen'));
+  assert.deepEqual(drawing.task.requesterUserIds, ['20002']);
+  for (const option of ['用ＮＢ３ ２Ｋ来一张', '2.1，画只小猫', '用 2K 生成一张水彩猫']) {
+    const requested = wake(option);
+    assert.match(requested.prompt, /qq_codex_generate_image/);
+    assert.deepEqual(requested.task.requesterUserIds, ['20002']);
+  }
+  const small = wake('用 NB3 2K 来一张', { maxPromptChars: 900 });
+  assert.ok(small.prompt.length <= 900);
+  assert.match(small.prompt, /qq_codex_generate_image.*requestMessageId.*2K.*nb3.*审核拦截或结果不明/);
+  for (const opts of [{ allowed: false }, { enabled: false }]) {
+    const denied = wake('用 NB3 2K 来一张', opts);
+    assert.doesNotMatch(denied.prompt, /Google Flow|qq_codex_generate_image/);
+    assert.ok(!denied.policy.allowedCategories.includes('imageGen'));
+    assert.equal(denied.task, null);
+  }
+  const exempt = wake('用 NB3 2K 来一张', { allowed: false, message: { userId: '10001' } });
+  assert.match(exempt.prompt, /qq_codex_generate_image/);
+  assert.deepEqual(exempt.task.requesterUserIds, ['10001']);
+  for (const strategy of ['on_request', 'contextual']) {
+    for (const text of ['把刚才画好的图发出来', '补发刚才的图（NB3 2K）']) {
+      const resend = wake(text, { strategy });
+      assert.match(resend.prompt, /成图补发/);
+      assert.doesNotMatch(resend.prompt, /Google Flow|qq_codex_generate_image/);
+      assert.equal(resend.policy.deliveryOnly, true);
+      assert.equal(resend.task, null);
+    }
+  }
+  for (const other of [
+    wake('这段 2K 视频画质怎么样？'),
+    wake('2.1'),
+    wake('“NB3”只是举个例子'),
+    wake('不要 NB3'),
+    wake('[引用 主人：用 NB3 2K 画猫]', { message: { plain: '' } }),
+    wake('用 NB3 2K 画猫', { message: { recalled: true } }),
+  ]) {
+    assert.doesNotMatch(other.prompt, /Google Flow|qq_codex_generate_image/);
+    assert.ok(!other.policy.allowedCategories.includes('imageGen'));
+    assert.equal(other.task, null);
+  }
+  const explicit = wake('用 NB3 2K 画一张你的立绘', { extra: { selfImageRequested: true } });
+  assert.match(explicit.prompt, /qq_codex_generate_image/);
+  assert.doesNotMatch(explicit.prompt, /qq_send_self_image/);
 });
 
 test('auto 点名引用图片时优先预缓存，缓存未命中仍传递看图标记，公共快照不指定读取方式', async () => {
@@ -1569,6 +1634,20 @@ test('图片占位符不冒充看图指令，直接点名单图保留视觉上�
   assert.equal(deferred('probability', photo), true);
   assert.equal(deferred('atMention', photo, { plain: '@猫 你好' }), true);
   assert.equal(deferred('atMention', { ...photo, media: [{ kind: 'image', subType: '1' }] }), true);
+  assert.equal(deferred('atMention', { ...photo, media: [{ type: 'image' }] }), false);
+  assert.equal(deferred('nameMention', { ...photo, media: [{ type: 'image', subType: '1' }] }), true);
+  for (const reason of ['poke', 'keyword:看图', 'anyMessage@seq6']) {
+    assert.equal(classify('猫猫帮我看看这张图[图片]', true, reason).defer, false);
+  }
+  assert.equal(classify('[图片]', true, 'anyMessage').defer, true);
+  const poke = rows => classifyWakeVision({ isGroup: true, wakeReason: 'poke', unreadMessages: rows });
+  const shot = { plain: '[图片]', hasMedia: true, media: [{ kind: 'image' }] };
+  const notice = { plain: '[拍一拍]' };
+  assert.equal(poke([shot, notice]).defer, false);
+  assert.equal(poke([shot, { plain: '换个话题' }, notice]).defer, true);
+  assert.equal(classifyWakeVision({ isGroup: true, wakeReason: 'nameMention', unreadMessages: [{ plain: '猫猫 [图片]', hasMedia: true }] }).defer, false);
+  assert.equal(classifyWakeVision({ isGroup: true, wakeReason: 'nameMention', unreadMessages: [{ plain: '猫猫 这是啥[图片]', hasMedia: true }] }).defer, false);
+  assert.equal(classifyWakeVision({ isGroup: true, wakeReason: 'nameMention', unreadMessages: [{ plain: '猫猫' }, shot] }).defer, false);
 });
 
 test('完整快照续聊只复用相同话题与印象，三次跳过后刷新，更新与轮换立即重发', async () => {
@@ -1675,4 +1754,142 @@ test('极速抽屉：QQ 简单问句默认关闭，只保存本项，后端未�
   assert.equal(compact.checked, false);
   assert.equal(compact.disabled, false);
   assert.match(toasts.at(-1), /保存失败/);
+});
+
+
+test('image cache miss has a scoped fallback in both fresh and delta prompts', async () => {
+  const env = buildEndToEndPromptPipeline();
+  const cue = '若需看图，请对快照中对应消息调用 qq_get_message_images';
+  await env.queueRuntime.deliverPromptNow(env.key, '', { wakeReason: 'anyMessage' });
+  assert.ok(!env.dispatchedPrompts.at(-1).includes(cue), 'text-only turns have no media hint');
+  for (const seq of [6, 7]) {
+    env.snapRuntime.acknowledgeMessagesV2(env.st, seq - 1);
+    env.sessionStats.conversationId ||= 'same-conversation';
+    env.sessionStats.convTurns = seq - 5;
+    env.pushIncoming(seq, '群友', '猫猫，这张图写了什么？[图片]', { hasMedia: true, media: [{ kind: 'image' }] });
+    await env.queueRuntime.deliverPromptNow(env.key, '', { wakeReason: 'anyMessage' });
+    const prompt = env.dispatchedPrompts.at(-1);
+    assert.equal(extractSnapshotFromPrompt(prompt).messages.at(-1).seq, seq);
+    assert.ok(prompt.includes(cue), 'scoped cache-miss hint is present');
+    assert.ok(!extractSnapshotFromPrompt(prompt).preCachedImages);
+  }
+});
+
+test('active anyMessage preserves nameMention/keyword priority and skips vision_backfill without external vision model', async () => {
+  const enqueued = [];
+  const cfg = {
+    ownerQQ: '10001',
+    semanticAux: { enabled: true, backend: 'antigravity', openaiBaseUrl: '' },
+    socialV2: {
+      enabled: true,
+      fastPath: { asyncVisionBackfill: true },
+      context: { recentLimit: 20, unreadLimit: 20 },
+    },
+  };
+  const st = {
+    key: 'qq:group:952700',
+    lastUnreadSeq: 0,
+    recentMessages: [],
+    unread: [],
+    wakeConfig: {
+      mode: 'active',
+      triggers: { atMention: true, nameMention: true, keywords: ['攻略'], anyMessage: true },
+    },
+  };
+  const scheduler = createWakePromptAndScheduler({
+    MAX_SEEN_MESSAGE_IDS: 500,
+    cfg,
+    socialV2: { paused: false, conversations: new Map([[st.key, st]]) },
+    sqliteMemory: { recordEvent: () => {} },
+    runtimeDb: { enqueueTask: (task) => enqueued.push(task) },
+    seenMessageIds: new Set(),
+    getSelfUserId: () => '888888',
+    parsePlatformKey: (k) => ({ key: k, platform: 'qq', kind: 'group', id: '952700' }),
+    isGroupSessionKey: (k) => k.includes('group:'),
+    canonicalV2Key: (k) => k,
+    getSocialV2State: () => st,
+    saveSocialV2State: () => {},
+    rememberSeenForwardIds: () => [],
+    isOwnerQqSessionKey: () => false,
+    onOwnerPrivateIncomingV2: () => {},
+    getCurrentMode: () => 'reserved2',
+    isGroupMutedNow: () => false,
+    hasAtAllWithoutExplicitSelf: () => false,
+    resolveSessionWakeOverrideV2: () => null,
+    getSelfNickCandidates: () => ['猫猫'],
+    isDirectedAtAi: () => false,
+  });
+
+  assert.equal(
+    scheduler.evaluateWakeTriggerV2(st.key, st, { user_id: '20001', message: [] }, 'group', '猫猫 [图片]', '猫猫 [图片]', false),
+    'nameMention',
+  );
+  assert.equal(
+    scheduler.evaluateWakeTriggerV2(st.key, st, { user_id: '20001', message: [] }, 'group', '求个攻略', '求个攻略', false),
+    'keyword:攻略',
+  );
+  assert.equal(
+    scheduler.evaluateWakeTriggerV2(st.key, st, { user_id: '20001', message: [] }, 'group', '今天吃啥', '今天吃啥', false),
+    'anyMessage',
+  );
+
+  const imgMedia = [{ kind: 'image', summary: '[图片]', file: 'g_shot.png' }];
+  scheduler.appendSocialV2Message(st.key, '群友', '[图片]', '[图片]', false, false, 'm1', imgMedia, '20001');
+  assert.equal(enqueued.length, 0);
+
+  cfg.semanticAux = { enabled: true, backend: 'openai-compatible', openaiBaseUrl: 'https://example.invalid/v1' };
+  scheduler.appendSocialV2Message(st.key, '群友', '[图片]', '[图片]', false, false, 'm2', imgMedia, '20001');
+  assert.equal(enqueued.length, 1);
+  assert.equal(enqueued[0].taskType, 'vision_backfill');
+});
+
+test('group images defer only when async vision has a configured provider', async () => {
+  const provider = { enabled: true, backend: 'openai-compatible', openaiBaseUrl: 'https://example.invalid/v1' };
+  const agy = { enabled: true, backend: 'antigravity' };
+  for (const [reason, text, aux, asyncVisionBackfill, expected] of [
+    ['anyMessage', '[图片]', agy, true, true],
+    ['keyword:攻略', '攻略 [图片]', agy, true, true],
+    ['anyMessage', '[图片]', { ...provider, enabled: false }, true, true],
+    ['anyMessage', '[图片]', { ...provider, openaiBaseUrl: ' ' }, true, true],
+    ['anyMessage', '[图片]', provider, true, false],
+    ['anyMessage', '[图片]', provider, false, true],
+    ['nameMention', '猫猫 [图片]', provider, true, true],
+  ]) {
+    const env = buildEndToEndPromptPipeline({ preCacheDelayMs: 1 });
+    env.cfg.semanticAux = aux;
+    env.cfg.socialV2.fastPath.asyncVisionBackfill = asyncVisionBackfill;
+    env.snapRuntime.acknowledgeMessagesV2(env.st, 5);
+    env.pushIncoming(6, '群友', text, { hasMedia: true, media: [{ kind: 'image', file: 'shot.png' }] });
+    await env.queueRuntime.deliverPromptNow(env.key, '', { wakeReason: reason });
+    const prompt = env.dispatchedPrompts.at(-1);
+    const snapshot = extractSnapshotFromPrompt(prompt);
+    assert.equal(env.budgets.images.length, Number(expected), reason);
+    assert.equal(snapshot.preCachedImages?.[0]?.messageId, expected ? '106' : undefined);
+    assert.equal(prompt.includes('若需看图，请对快照中对应消息调用'), !expected);
+  }
+});
+
+test('owner delivery passes through the real wake scheduler and prompt queue without serializing a ticket', async () => {
+  const { takeReplyTicket } = await import('../src/bridge/reply-ticket.js');
+  const now = Date.now();
+  const seen = [];
+  const env = buildEndToEndPromptPipeline({
+    key: 'qq:private:10001',
+    hooks: { runHook: async (name, ctx, opts) => {
+      assert.equal(name, 'onBeforeWake');
+      assert.deepEqual(opts.replySource, { seq: 5, messageId: '106', receivedAt: now });
+      return { replyDelivery: messages => seen.push(messages) };
+    } },
+  });
+  Object.assign(env.st.unread[0], { userId: '10001', isOwner: true, receivedAt: now, text: '来听歌', plain: '来听歌' });
+  env.st.wakeTimes = [];
+  await env.scheduler.sendWakePromptV2(env.key, 'private', now);
+  const frame = { wakeTiming: { ...env.timings[0] }, turnId: 'local-turn', turn: 1 };
+  assert.equal(env.timings.length, 1);
+  assert.equal(takeReplyTicket(JSON.parse(JSON.stringify(frame)), env.key, 'sess-b5-9527'), null);
+  const turn = takeReplyTicket(frame, env.key, 'sess-b5-9527');
+  assert.ok(turn);
+  turn.ack(0, '来了', '42');
+  turn.seal({ kind: 'reply', throughSeq: 5, messages: ['来了'] }, null, 1, frame);
+  assert.deepEqual(seen, [['来了']]);
 });

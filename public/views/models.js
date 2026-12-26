@@ -18,9 +18,105 @@ function getEffectiveEngineMode(status) {
   return fromStatus;
 }
 
+function externalEffortLabel(ext) {
+  return globalThis.HakimiReasoning?.resolve(ext)?.label || '';
+}
+
+function getQuotaFallbackMeta(status) {
+  const s = status || lastKnownStatus;
+  const agy = s?.agy || {};
+  const isAgy = (s?.backend || currentBackend) === 'agy-cli';
+  const active = Boolean(isAgy && agy.quotaFallbackActive);
+  const backend = String(agy.quotaFallbackBackend || agy.backend || '').trim();
+  const reason = String(agy.quotaFallbackReason || '').trim();
+  const ext = agy.externalApi || {};
+  const providerLabel = backend === 'gemini-api' ? 'Gemini API' : (globalThis.HakimiReasoning?.provider(ext.openaiBaseUrl) || 'OpenAI API');
+  const effort = backend === 'openai-compat' ? externalEffortLabel(ext) : '';
+  const model = backend === 'gemini-api'
+    ? String(ext.geminiModel || agy.defaultModel || '').trim()
+    : String(ext.openaiModel || agy.defaultModel || '').trim();
+  const quotaPercent = agy.quotaPercent !== null && agy.quotaPercent !== undefined && Number.isFinite(Number(agy.quotaPercent))
+    ? Number(agy.quotaPercent)
+    : null;
+  const quotaThresholdPercent = Number.isFinite(Number(agy.quotaThresholdPercent))
+    ? Number(agy.quotaThresholdPercent)
+    : 0;
+  return { active, backend, reason, providerLabel, model, effort, quotaPercent, quotaThresholdPercent };
+}
+
+// The global quota snapshot predicts the next default turn. Each busy session
+// can already be using a different channel, model or effort.
+function getChatEngineDisplay(status) {
+  const agy = status?.agy || {};
+  const q = agy.quotaRouting;
+  const fb = getQuotaFallbackMeta(status);
+  const labels = {
+    'gemini-cli': 'Gemini API (CLI)', 'agy-cli': 'AGY CLI', 'client-ls': '客户端引擎',
+    'gemini-api': 'Gemini API', 'openai-compat': 'OpenAI API',
+  };
+  const planned = fb.active ? fb.backend : q?.next === 'api' ? 'gemini-cli' : agy.backend || agy.backendMode;
+  const paused = q?.next === '' && !fb.active;
+  const nextName = paused ? (q.modelBlocked ? '模型或强度不可用' : '暂无可用通道') : labels[planned] || 'AGY CLI';
+  const external = planned === 'gemini-api' || planned === 'openai-compat';
+  const nextModel = q?.resolvedModel || (external && fb.model) || agy.defaultModel || '';
+  const nextEffort = external ? (fb.effort || 'none') : agy.defaultEffort;
+  const active = Array.isArray(agy.sessions) ? agy.sessions.filter(s => s.running) : [];
+  const activeTurns = Number.isFinite(Number(agy.activeTurns)) ? Number(agy.activeTurns) : active.length;
+  const channels = new Set();
+  const models = new Map();
+  for (const session of active) {
+    // Older snapshots only expose lastBackend. An explicit blank activeBackend
+    // means the new turn is still waiting, regardless of the previous backend.
+    const backend = session.activeBackend ?? session.lastBackend;
+    if (!backend) continue;
+    channels.add(labels[backend] || '其他引擎');
+    const model = session.activeModel || session.model;
+    const effort = session.activeEffort ?? session.effort ?? '';
+    if (model) models.set(formatModelBadge(model, effort), { model, effort });
+  }
+  const running = activeTurns > 0;
+  const name = running ? (channels.size > 1 ? '多通道' : [...channels][0] || '等待调度') : nextName;
+  const activeModel = models.size === 1 ? models.values().next().value : null;
+  const model = running ? activeModel?.model || (models.size ? '多个模型' : '等待调度') : nextModel;
+  const effort = running ? activeModel?.effort || 'none' : nextEffort;
+  const timed = fb.reason === 'threshold';
+  const fallbackTag = fb.active ? (timed ? '阈值接管' : '429 兜底') : '';
+  const prediction = (fallbackTag ? fallbackTag + ' · ' : '') + nextName;
+  const title = [
+    channels.size && '正在使用 ' + [...channels].join('、'),
+    models.size && [...models.keys()].join('、'),
+    paused ? '全局默认 · ' + nextName : '全局下次预计使用 ' + prediction + (nextModel ? ' · ' + formatModelBadge(nextModel, nextEffort) : ''),
+  ].filter(Boolean).join(' / ');
+  const provider = running ? name : fb.active ? fallbackTag + ' · ' + (nextModel || nextName) : nextName;
+  return { planned, paused, nextName, prediction, name, model, effort, provider, title, running, activeTurns, fb };
+}
+
 function isExternalEngineActive(status) {
-  const mode = getEffectiveEngineMode(status);
+  const s = status || lastKnownStatus;
+  if (getQuotaFallbackMeta(s).active) return false;
+  const configured = String(s?.agy?.backendMode || '').trim();
+  if (configured === 'openai-compat' || configured === 'gemini-api') return true;
+  if (configured === 'auto' || configured === 'client-ls' || configured === 'agy-cli') return false;
+  const mode = getEffectiveEngineMode(s);
   return mode === 'openai-compat' || mode === 'gemini-api';
+}
+
+function syncQuotaFallbackBanner(status) {
+  const banner = document.getElementById('msQuotaFallbackBanner');
+  if (!banner) return;
+  const fb = getQuotaFallbackMeta(status);
+  if (!fb.active) {
+    banner.hidden = true;
+    banner.textContent = '';
+    return;
+  }
+  const modelPart = fb.model ? `（${fb.model}${fb.effort ? ` · 思考：${fb.effort}` : ''}）` : '';
+  const reasonPart = fb.reason === 'threshold'
+    ? `AGY 剩余额度 ${fb.quotaPercent ?? '?'}% · 设定阈值 ${fb.quotaThresholdPercent}%`
+    : 'AGY 429 限流冷却中';
+  const resumePart = fb.reason === 'threshold' ? '额度恢复后自动切回' : '冷却结束后自动切回';
+  banner.textContent = `下次默认回复预计使用备用 ${fb.providerLabel}${modelPart}（${reasonPart}）。下方保留你配置的 AGY 主模型，${resumePart}。`;
+  banner.hidden = false;
 }
 
 function formatModelBadge(model, effort) {
@@ -56,22 +152,27 @@ function applyBackendBranding(status) {
   const effStatus = status || lastKnownStatus;
   const isAgy = (effStatus?.backend || currentBackend) === 'agy-cli';
   const agyMode = getEffectiveEngineMode(effStatus);
-  const isOpenAi = isAgy && agyMode === 'openai-compat';
-  const isGeminiApi = isAgy && agyMode === 'gemini-api';
-  const quotaFallback = Boolean(isAgy && effStatus?.agy?.quotaFallbackActive);
-  const useClientLs = isAgy && agyMode === 'client-ls';
+  const fb = getQuotaFallbackMeta(effStatus);
+  const quotaFallback = fb.active;
+  const isDirectOpenAi = isAgy && !quotaFallback && agyMode === 'openai-compat';
+  const isDirectGeminiApi = isAgy && !quotaFallback && agyMode === 'gemini-api';
+  const useClientLs = isAgy && !quotaFallback && agyMode === 'client-ls';
   const brandSub = document.getElementById('brandSubtitle');
   const dshTitle = document.getElementById('engineSectionTitle');
   if (brandSub) {
-    brandSub.textContent = isOpenAi
+    brandSub.textContent = isDirectOpenAi
       ? 'By Bilibili 陆嘉静 · OpenAI API'
-      : (isGeminiApi
+      : (isDirectGeminiApi
         ? 'By Bilibili 陆嘉静 · Gemini API'
         : (quotaFallback
-          ? 'By Bilibili 陆嘉静 · API 兜底中'
+          ? (fb.reason === 'threshold' ? 'By Bilibili 陆嘉静 · 阈值接管中' : 'By Bilibili 陆嘉静 · API 兜底中')
           : (useClientLs ? 'By Bilibili 陆嘉静 · 内置引擎' : 'By Bilibili 陆嘉静 · AGY 引擎')));
   }
-  if (dshTitle) dshTitle.textContent = (isOpenAi || isGeminiApi) ? '主聊天模型选择' : '模型与思考强度';
+  if (dshTitle) dshTitle.textContent = (isDirectOpenAi || isDirectGeminiApi) ? '主聊天模型选择' : '模型与思考强度';
+  syncQuotaFallbackBanner(effStatus);
+  if (typeof syncResolvedModelInputs === 'function' && Array.isArray(msFamilies) && msFamilies.length > 0) {
+    syncResolvedModelInputs();
+  }
 }
 
 const MS_EFFORT_DEFS = [
@@ -166,6 +267,18 @@ function splitModelAndEffort(rawId, rawName = '') {
   return { id, baseId, suffixEffort, cleanName, vendor, vendorIcon, vendorText, vendorLabel: vendorText };
 }
 
+function getModelFamilyShortType(sp, groupLabel = '') {
+  const low = `${sp?.baseId || ''} ${sp?.cleanName || ''}`.toLowerCase();
+  if (sp?.vendor === 'gemini' || low.includes('gemini') || low.includes('orchestrator')) return 'Gemini';
+  if (sp?.vendor === 'claude' || low.includes('claude')) return 'Claude';
+  if (low.includes('gpt') || /\bo[134](?:-|\b)/.test(low)) return 'GPT';
+  if (low.includes('deepseek')) return 'DeepSeek';
+  if (low.includes('qwen')) return 'Qwen';
+  if (low.includes('glm')) return 'GLM';
+  const g = String(groupLabel || '').trim();
+  return (g && g !== '通用对话与推理模型') ? g : 'API';
+}
+
 function buildModelFamilies(models, currentFullModel) {
   const map = new Map();
   const externalActive = isExternalEngineActive();
@@ -183,6 +296,7 @@ function buildModelFamilies(models, currentFullModel) {
         vendorIcon: sp.vendorIcon,
         vendorText: sp.vendorText,
         vendorLabel: sp.vendorLabel,
+        familyType: getModelFamilyShortType(sp, item.group),
         desc: MS_FAMILY_DESCRIPTIONS[sp.baseId.toLowerCase()] || String(item.group || '通用对话与推理模型'),
         routes: new Map(),
         variants: {},
@@ -210,6 +324,8 @@ function buildModelFamilies(models, currentFullModel) {
       vendorIcon: curSp.vendorIcon,
       vendorText: curSp.vendorText,
       vendorLabel: curSp.vendorLabel,
+      familyType: getModelFamilyShortType(curSp),
+      missing: !externalActive && list.length > 0,
       desc: !externalActive && list.length ? '当前清单未列出' : '当前配置模型',
       variants: curSp.suffixEffort ? { [curSp.suffixEffort]: curSp.id } : {},
       standaloneId: curSp.suffixEffort ? '' : curSp.id,
@@ -230,8 +346,11 @@ function getStandaloneSupportedEfforts(fam) {
 function getFamilySupportedEfforts(fam) {
   if (!fam) return ['low', 'medium', 'high', 'xhigh'];
   const varKeys = Object.keys(fam.variants || {});
-  if (varKeys.length > 0) return varKeys;
-  return getStandaloneSupportedEfforts(fam);
+  if (!varKeys.length) return getStandaloneSupportedEfforts(fam);
+  // One catalog can expose a bare ID accepting --effort while the other
+  // advertises a limited set of named variants of the same family.
+  if (!fam.routes?.has(fam.standaloneId)) return varKeys;
+  return [...new Set([...getStandaloneSupportedEfforts(fam), ...varKeys])];
 }
 
 function resolveModelFamilyRoute(baseId, desiredEffort = 'medium') {
@@ -240,33 +359,34 @@ function resolveModelFamilyRoute(baseId, desiredEffort = 'medium') {
   let finalEffort = String(desiredEffort || 'medium').trim().toLowerCase();
   if (!finalEffort || finalEffort === 'none') finalEffort = 'medium';
   if (fam) {
-    const varKeys = Object.keys(fam.variants || {});
-    if (varKeys.length > 0) {
-      if (!fam.variants[finalEffort]) {
-        const order = (finalEffort === 'max' || finalEffort === 'xhigh')
-          ? ['xhigh', 'high', 'medium', 'low', 'max']
-          : (finalEffort === 'low' ? ['low', 'medium', 'high', 'xhigh', 'max'] : ['medium', 'high', 'low', 'xhigh', 'max']);
-        finalEffort = order.find((k) => Boolean(fam.variants[k])) || varKeys[0];
-      }
-      finalModelId = fam.variants[finalEffort];
-    } else {
-      const allowed = getStandaloneSupportedEfforts(fam);
-      if (!allowed.includes(finalEffort)) {
-        finalEffort = allowed.includes('high') && finalEffort === 'xhigh' ? 'high' : 'medium';
-      }
-      finalModelId = fam.standaloneId || fam.baseId;
+    const allowed = getFamilySupportedEfforts(fam);
+    if (!allowed.includes(finalEffort)) {
+      const order = (finalEffort === 'max' || finalEffort === 'xhigh')
+        ? ['xhigh', 'high', 'medium', 'low', 'max']
+        : (finalEffort === 'low' ? ['low', 'medium', 'high', 'xhigh', 'max'] : ['medium', 'high', 'low', 'xhigh', 'max']);
+      finalEffort = order.find(k => allowed.includes(k)) || allowed[0];
     }
+    finalModelId = fam.variants[finalEffort] || fam.standaloneId || fam.baseId;
   }
   return { fam, modelId: finalModelId, effort: finalEffort };
 }
 
 function modelChannelLabel(fam) {
-  if (!fam.routes?.size) return fam.desc;
+  if (!fam.routes?.size) return fam.missing ? fam.desc : '';
   const channels = new Set([...fam.routes.values()].flatMap(route => route.channels));
-  if (channels.size === 2) return 'API · 订阅';
-  if (channels.has('api')) return 'Gemini API';
+  if (channels.has('api') && channels.has('account')) return 'API / 订阅';
+  if (channels.has('api')) return 'API';
   if (channels.has('account')) return '订阅';
   return '渠道待确认';
+}
+
+function updateModelCardInfo(btn, mDesc, fam) {
+  const channel = modelChannelLabel(fam);
+  mDesc.textContent = fam.familyType || getModelFamilyShortType(fam);
+  if (channel) mDesc.textContent += ' · ' + channel;
+  mDesc.title = [mDesc.textContent, fam.desc].filter(Boolean).join(' — ');
+  btn.title = fam.desc ? `${fam.cleanName} — ${fam.desc}` : fam.cleanName;
+  if (channel && !fam.missing) btn.title += ' · ' + channel;
 }
 
 function syncResolvedModelInputs() {
@@ -279,14 +399,23 @@ function syncResolvedModelInputs() {
   const prevEl = document.getElementById('msResolvedIdPreview');
   const route = resolved.fam?.routes?.get(finalModelId);
   if (hidModel) hidModel.value = route ? resolved.fam.baseId : finalModelId;
+  const fb = getQuotaFallbackMeta();
   const hint = document.getElementById('msChannelHint');
   if (hint) {
-    hint.hidden = !route;
-    if (route) {
+    hint.hidden = !route && !resolved.fam?.missing;
+    if (resolved.fam?.missing) {
+      hint.textContent = '当前模型未列入清单。已保留配置，请核对通道或刷新模型库。';
+      hint.classList.add('err');
+    } else if (route) {
       const labels = { api: 'Gemini API', account: '订阅' };
-      const next = labels[route.next];
+      const agy = lastKnownStatus?.agy;
+      const configured = splitModelAndEffort(agy?.agyDefaultModel || agy?.defaultModel);
+      const matchesGlobal = configured.baseId === resolved.fam.baseId
+        && (configured.suffixEffort || agy?.defaultEffort) === finalEffort;
+      const predicted = matchesGlobal ? agy?.quotaRouting?.next ?? route.next : route.next;
+      const next = predicted === 'external' ? fb.providerLabel : labels[predicted];
       const supported = route.channels.map(c => labels[c]).join('、');
-      const pending = route.unverified.map(c => labels[c]).join('、');
+      const pending = (route.unverified || []).map(c => labels[c]).join('、');
       const availability = [supported && '本档支持 ' + supported, pending && pending + ' 未确认'].filter(Boolean);
       hint.textContent = [...availability, next ? '预计使用 ' + next : '当前额度或策略不可用，请检查设置'].join(' · ');
       hint.classList.toggle('err', !next);
@@ -294,9 +423,16 @@ function syncResolvedModelInputs() {
   }
   if (hidEffort) hidEffort.value = finalEffort;
   if (prevEl) {
-    prevEl.textContent = finalModelId
-      ? (isExternalEngineActive() ? `${finalModelId} (API 直连)` : `${finalModelId} (effort=${finalEffort})`)
-      : '—';
+    if (fb.active) {
+      const activeTarget = fb.effort ? `${fb.model} · 思考：${fb.effort}` : (fb.model || fb.providerLabel);
+      const modeLabel = fb.reason === 'threshold' ? `备用 ${fb.providerLabel} 阈值接管中` : `备用 ${fb.providerLabel} 兜底中`;
+      const agyPart = finalModelId ? `${finalModelId} (effort=${finalEffort})` : '—';
+      prevEl.textContent = `${activeTarget}（${modeLabel} · AGY 恢复后：${agyPart}）`;
+    } else {
+      prevEl.textContent = finalModelId
+        ? (isExternalEngineActive() ? `${finalModelId} (API 直连)` : `${finalModelId} (effort=${finalEffort})`)
+        : '—';
+    }
   }
 }
 
@@ -327,17 +463,21 @@ function renderModelStudioUI({ reason = 'init' } = {}) {
   syncResolvedModelInputs();
   const curFam = msFamilies.find((f) => f.baseId === msSelectedBaseId) || null;
 
-  // 合并 Google / Orchestrator 为一行，各组按从弱到强排序（氢排第 1）
+  // 合并 Google / Orchestrator 为单行，各组按从弱到强排序（Hydrogen -> Helium -> Neon -> Carbon -> Orchestrator）
   msVendorFilter = 'all';
   const getModelStrengthRank = (fam) => {
     const id = `${fam?.baseId || ''} ${fam?.cleanName || ''}`.toLowerCase();
     const isOrch = id.includes('orchestrator');
     if (fam?.vendor === 'gemini' || isOrch) {
       if (!isOrch && id.includes('hydrogen')) return 10;
+      if (!isOrch && id.includes('helium')) return 15;
+      if (!isOrch && id.includes('flash')) return 18;
       if (!isOrch && id.includes('neon')) return 20;
       if (!isOrch && id.includes('carbon')) return 30;
+      if (!isOrch && id.includes('argon')) return 35;
       if (isOrch && id.includes('neon')) return 40;
       if (isOrch && id.includes('carbon')) return 50;
+      if (isOrch) return 55;
       return 60;
     }
     if (fam?.vendor === 'claude') {
@@ -359,7 +499,8 @@ function renderModelStudioUI({ reason = 'init' } = {}) {
     if (items.length > 0) groupedRows.push({ key: gd.key, label: gd.label, items });
   }
   const orderedFams = groupedRows.flatMap((g) => g.items);
-  const layoutSig = groupedRows.map((g) => `${g.key}:${g.items.map((x) => x.baseId).join(',')}`).join('|');
+  const maxGroupCols = Math.min(8, Math.max(5, ...groupedRows.map((g) => g.items.length)));
+  const layoutSig = `${maxGroupCols}#` + groupedRows.map((g) => `${g.key}:${g.items.map((x) => x.baseId).join(',')}`).join('|');
   const existingCards = Array.from(grid.querySelectorAll('button.ms-model-card'));
   const sameModelLayout =
     orderedFams.length > 0 &&
@@ -376,7 +517,7 @@ function renderModelStudioUI({ reason = 'init' } = {}) {
     existingCards.forEach((btn, idx) => {
       const fam = orderedFams[idx];
       const isSel = fam.baseId === msSelectedBaseId;
-      btn.querySelector('.ms-model-desc').textContent = modelChannelLabel(fam);
+      updateModelCardInfo(btn, btn.querySelector('.ms-model-desc'), fam);
       const wasSel = btn.classList.contains('is-selected');
       btn.classList.toggle('is-selected', isSel);
       btn.setAttribute('aria-checked', String(isSel));
@@ -390,8 +531,7 @@ function renderModelStudioUI({ reason = 'init' } = {}) {
     for (const grp of groupedRows) {
       const grpWrap = document.createElement('div');
       grpWrap.className = 'ms-vendor-group';
-      const grpSpan = Math.min(Math.max(grp.items.length, 1), MS_CONFIG_GRID_COLS);
-      grpWrap.style.gridColumn = grpSpan >= MS_CONFIG_GRID_COLS ? '1 / -1' : `span ${grpSpan}`;
+      grpWrap.style.gridColumn = '1 / -1';
 
       const grpHead = document.createElement('div');
       grpHead.className = 'ms-vendor-group-head';
@@ -400,7 +540,8 @@ function renderModelStudioUI({ reason = 'init' } = {}) {
 
       const grpGrid = document.createElement('div');
       grpGrid.className = 'ms-vendor-group-grid';
-      grpGrid.dataset.cols = String(Math.min(Math.max(grp.items.length, 1), 5));
+      grpGrid.dataset.cols = String(Math.min(Math.max(grp.items.length, 1), 8));
+      grpGrid.style.setProperty('--ms-grid-cols', String(maxGroupCols));
 
       for (const fam of grp.items) {
         const isSel = fam.baseId === msSelectedBaseId;
@@ -424,8 +565,7 @@ function renderModelStudioUI({ reason = 'init' } = {}) {
 
         const mDesc = document.createElement('div');
         mDesc.className = 'ms-model-desc';
-        mDesc.textContent = modelChannelLabel(fam);
-        mDesc.title = fam.desc;
+        updateModelCardInfo(btn, mDesc, fam);
 
         btn.append(top, mDesc);
         btn.addEventListener('click', () => {
@@ -452,11 +592,7 @@ function renderModelStudioUI({ reason = 'init' } = {}) {
 
   // 2. 原地复用或渲染独立思考程度档位卡
   const famVarKeys = curFam ? Object.keys(curFam.variants) : [];
-  const isStandaloneOnly = Boolean(curFam && famVarKeys.length === 0);
-  const standaloneEfforts = curFam ? getStandaloneSupportedEfforts(curFam) : ['low', 'medium', 'high', 'xhigh'];
-  const activeSupportedKeys = !curFam
-    ? ['low', 'medium', 'high', 'xhigh']
-    : (isStandaloneOnly ? standaloneEfforts : famVarKeys);
+  const activeSupportedKeys = getFamilySupportedEfforts(curFam);
 
   if (hint) {
     const extMode = getEffectiveEngineMode();
@@ -1080,23 +1216,6 @@ function syncLiquidEffortThumb({ immediate = false } = {}) {
 // 首帧立即预渲染液态玻璃思考强度滑块轨道，避免等待 CLI 模型列表期间空白
 renderModelStudioUI({ reason: 'init' });
 
-// Bind vendor filter tabs once
-document.querySelectorAll('#msVendorTabs [data-ms-vendor]').forEach((tabBtn) => {
-  tabBtn.addEventListener('click', () => {
-    msVendorFilter = tabBtn.dataset.msVendor || 'all';
-    document.querySelectorAll('#msVendorTabs [data-ms-vendor]').forEach((b) => {
-      b.classList.toggle('active', b === tabBtn);
-    });
-    renderModelStudioUI();
-    if (typeof window.staggerRevealCards === 'function') {
-      window.staggerRevealCards(
-        document.querySelectorAll('#msModelGrid .ms-model-card, #msEffortTrack'),
-        { baseDelay: 0, stepMs: 36, maxDelay: 380 }
-      );
-    }
-  });
-});
-
 let msGlobalModelState = { model: '', effort: 'medium', provider: 'antigravity' };
 let msSessionModelOverrides = {};
 let msSessionTargets = [];
@@ -1283,7 +1402,6 @@ function selectModelStudioScope(scopeKey, { animate = true } = {}) {
 
   const scopeBadge = document.getElementById('msScopeActiveBadge');
   const resetBtn = document.getElementById('msScopeResetGlobal');
-  const saveBtn = document.getElementById('dshEffortSave');
   const modelTextEl = document.getElementById('dshModelText');
   const effChipEl = document.getElementById('msActiveEffortChip');
 
@@ -1303,7 +1421,6 @@ function selectModelStudioScope(scopeKey, { animate = true } = {}) {
       scopeBadge.hidden = false;
     }
     if (resetBtn) resetBtn.hidden = !eff.isCustom;
-    if (saveBtn) saveBtn.textContent = '应用到此聊天';
   } else {
     if (scopeBadge) {
       scopeBadge.textContent = '全局默认';
@@ -1312,7 +1429,6 @@ function selectModelStudioScope(scopeKey, { animate = true } = {}) {
       scopeBadge.hidden = false;
     }
     if (resetBtn) resetBtn.hidden = true;
-    if (saveBtn) saveBtn.textContent = '应用全局模型与思考强度';
   }
 
   const parts = getModelDisplayParts(activeModel, activeEffort);
@@ -1336,6 +1452,18 @@ function selectModelStudioScope(scopeKey, { animate = true } = {}) {
   });
 
   renderModelStudioUI({ reason: animate ? 'select-model' : 'init' });
+}
+
+function refreshModelScopeNamesOnly() {
+  renderModelScopeSidebar();
+  if (!msSelectedScopeKey) return;
+  const scopeBadge = document.getElementById('msScopeActiveBadge');
+  if (!scopeBadge) return;
+  const info = resolveChatTargetMetaInfo(msSelectedScopeKey);
+  const eff = getEffectiveModelForKey(msSelectedScopeKey);
+  const idText = info.kind === 'group' ? `群 ${info.rawId}` : `QQ ${info.rawId}`;
+  scopeBadge.textContent = info.hasName ? info.displayName : idText;
+  scopeBadge.title = `${idText} · ${eff.isCustom ? '已独立指定模型' : '当前跟随全局默认，修改后自动独立保存'}`;
 }
 
 function syncAllModelViews({ refreshWake = true } = {}) {
@@ -1403,6 +1531,11 @@ document.getElementById('msScopeResetGlobal')?.addEventListener('click', async f
 function populateDshModelSelect(models, currentModel, { stagger = false } = {}) {
   window.__msCatalogLoaded = true;
   msFamilies = buildModelFamilies(models, currentModel);
+  const familyIds = new Set(msFamilies.map(f => f.baseId));
+  window.smhAgyCatalog = isExternalEngineActive() || !Array.isArray(models) ? [] :
+    models.filter(item => item?.id && familyIds.has(splitModelAndEffort(item.id, item.name).baseId));
+  window.updateSmallModelCatalog?.();
+  window.updateRemoteTaskModelCatalog?.();
   const sp = splitModelAndEffort(currentModel, currentModel);
   const hasMatchedBase = Boolean(sp.baseId && msFamilies.some((f) => f.baseId === sp.baseId));
   msSelectedBaseId = hasMatchedBase ? sp.baseId : (msFamilies[0]?.baseId || '');
@@ -1421,7 +1554,14 @@ function populateDshModelSelect(models, currentModel, { stagger = false } = {}) 
 }
 
 function formatProviderDisplayLabel(provider, backend) {
-  if (typeof lastKnownStatus !== 'undefined' && lastKnownStatus?.agy?.quotaFallbackActive) return 'API 兜底';
+  if (lastKnownStatus?.agy && currentBackend === 'agy-cli') {
+    return getChatEngineDisplay(lastKnownStatus).provider;
+  }
+  const fb = getQuotaFallbackMeta();
+  if (fb.active) {
+    const tag = fb.reason === 'threshold' ? '阈值接管' : '429 兜底';
+    return fb.model ? `${tag} · ${fb.model}` : `${tag} · ${fb.providerLabel}`;
+  }
   const effMode = (typeof getEffectiveEngineMode === 'function' ? getEffectiveEngineMode() : '').toLowerCase();
   const p = String(provider || '').trim().toLowerCase();
   const b = String(backend || '').trim().toLowerCase();
@@ -1449,7 +1589,9 @@ async function refreshDshModel(force = false, opts = {}) {
     if (providerEl) {
       const rawProvider = r.provider || (isAgy ? 'antigravity' : '-');
       providerEl.textContent = formatProviderDisplayLabel(rawProvider, currentBackend);
-      providerEl.title = `引擎提供方：${rawProvider}`;
+      providerEl.title = isAgy && lastKnownStatus?.agy
+        ? getChatEngineDisplay(lastKnownStatus).title
+        : `引擎提供方：${rawProvider}`;
     }
 
     const models = Array.isArray(r.models) ? r.models : [];
@@ -1474,10 +1616,14 @@ async function refreshDshModel(force = false, opts = {}) {
 
     msSelectedEffort = normalizedEff;
     populateDshModelSelect(models, r.model);
-    updateLiveModelChip(r.model || '', normalizedEff);
+    const live = isAgy && lastKnownStatus?.agy ? getChatEngineDisplay(lastKnownStatus) : null;
+    if (live && (live.running || live.fb.active)) updateLiveModelChip(live.model, live.effort);
+    else if (msActiveProvider === 'gemini-api') updateLiveModelChip(r.model, 'none');
+    else if (msActiveProvider === 'openai-compat') updateLiveModelChip(r.model, externalEffortLabel(r.externalApi || {}));
+    else updateLiveModelChip(r.model || '', normalizedEff);
 
-    document.getElementById('dshEffortNote').textContent = `已聚合 ${msFamilies.length} 款基座模型 · 选择后自动保存并热同步`;
-    document.getElementById('dshEffortSideEffect').textContent = '';
+    const sideEffectEl = document.getElementById('dshEffortSideEffect');
+    if (sideEffectEl) sideEffectEl.textContent = '';
 
     if (!opts.keepMsg && msgEl) {
       msgEl.textContent = force ? `已刷新模型库（${msFamilies.length} 款基座模型）` : '';

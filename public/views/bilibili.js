@@ -17,6 +17,96 @@ function stopBiliQrPollLoop() {
 }
 
 var biliShareCandidatesCache = biliShareCandidatesCache || [];
+var biliMemberBindingsState = [];
+var biliJoinedGroupsCache = [];
+var biliGroupMembersCache = [];
+
+function renderBiliMemberBindingsList() {
+  const box = document.getElementById('biliMemberBindingsList');
+  if (!box) return;
+  if (!Array.isArray(biliMemberBindingsState) || biliMemberBindingsState.length === 0) {
+    box.textContent = '当前尚未绑定 B 站好友与群友对应关系。';
+    return;
+  }
+  box.innerHTML = '';
+  const wrap = document.createElement('div');
+  wrap.className = 'row';
+  wrap.style.cssText = 'gap:6px;flex-wrap:wrap';
+  biliMemberBindingsState.forEach((b, idx) => {
+    const chip = document.createElement('span');
+    chip.className = 'pill';
+    chip.style.cssText = 'display:inline-flex;align-items:center;gap:6px';
+    const plat = b.platform === 'wechat' ? '微信群' : 'QQ群';
+    const grp = b.groupName ? `${b.groupName}(${b.groupId})` : b.groupId;
+    const nick = b.nickname ? `${b.nickname}(${b.userId})` : b.userId;
+    const txt = document.createElement('span');
+    txt.textContent = `UID:${b.mid} ↔ [${plat} ${grp}] ${nick}`;
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'small';
+    delBtn.style.cssText = 'padding:0 6px;min-height:20px;line-height:18px';
+    delBtn.textContent = '解绑';
+    delBtn.addEventListener('click', () => {
+      biliMemberBindingsState.splice(idx, 1);
+      renderBiliMemberBindingsList();
+    });
+    chip.appendChild(txt);
+    chip.appendChild(delBtn);
+    wrap.appendChild(chip);
+  });
+  box.appendChild(wrap);
+}
+
+async function loadBiliJoinedGroupsForBinding() {
+  const sel = document.getElementById('biliBindGroupSelect');
+  if (!sel) return;
+  try {
+    const r = await api('/api/bili/admin/joined-groups');
+    if (!r?.ok || !Array.isArray(r.groups)) return;
+    biliJoinedGroupsCache = r.groups;
+    const prevVal = sel.value;
+    sel.innerHTML = '<option value="">选择已加入的群…</option>';
+    for (const g of r.groups) {
+      const opt = document.createElement('option');
+      opt.value = `${g.platform}:${g.groupId}`;
+      opt.textContent = g.label || `${g.groupName} (${g.groupId})`;
+      opt.dataset.groupName = g.groupName || '';
+      sel.appendChild(opt);
+    }
+    if (prevVal && Array.from(sel.options).some((o) => o.value === prevVal)) {
+      sel.value = prevVal;
+    }
+  } catch {}
+}
+
+async function loadBiliGroupMembersForBinding(compositeGroupVal) {
+  const memSel = document.getElementById('biliBindMemberSelect');
+  if (!memSel) return;
+  if (!compositeGroupVal || !compositeGroupVal.includes(':')) {
+    memSel.innerHTML = '<option value="">先选择群后再选群友…</option>';
+    biliGroupMembersCache = [];
+    return;
+  }
+  const [platform, groupId] = compositeGroupVal.split(':');
+  memSel.innerHTML = '<option value="">正在加载群友…</option>';
+  try {
+    const r = await api(`/api/bili/admin/group-members?platform=${encodeURIComponent(platform)}&groupId=${encodeURIComponent(groupId)}`);
+    const list = Array.isArray(r?.members) ? r.members : [];
+    biliGroupMembersCache = list;
+    memSel.innerHTML = list.length
+      ? '<option value="">选择对应群友…</option>'
+      : '<option value="">未读到在线群成员（确认 OneBot 在线或群内已有发言记录）</option>';
+    for (const m of list) {
+      const opt = document.createElement('option');
+      opt.value = m.userId;
+      opt.textContent = m.label || `${m.displayName || m.userId} (${m.userId})`;
+      opt.dataset.nickname = m.displayName || m.card || m.nickname || '';
+      memSel.appendChild(opt);
+    }
+  } catch {
+    memSel.innerHTML = '<option value="">加载群成员失败</option>';
+  }
+}
 
 function splitBiliRoamTargetInput(raw = '') {
   return String(raw || '')
@@ -147,8 +237,7 @@ function renderBiliStatusCard(data) {
   if (authSec) authSec.classList.toggle('is-connected-compact', Boolean(st.loggedIn && st.account));
   if (st.loggedIn && st.account) {
     card.classList.remove('is-offline');
-    const qrStage = document.getElementById('biliQrStage');
-    if (qrStage) qrStage.hidden = true;
+    // Only the QR workflow may close an active scan.
     const cookieDet = authSec?.querySelector?.('details.settings-group');
     if (cookieDet) cookieDet.open = false;
     const acc = st.account;
@@ -183,15 +272,16 @@ function renderBiliStatusCard(data) {
   } else {
     if (authSec) authSec.classList.remove('is-connected-compact');
     card.classList.add('is-offline');
-    nameEl.textContent = st.onlineError ? 'B站登录态已过期' : '尚未连接 B 站账号';
-    badgeEl.textContent = st.onlineError ? '需重登' : '未登录';
-    badgeEl.className = st.onlineError ? 'pill r' : 'pill';
+    const pending = st.credentials?.present && !st.expired;
+    nameEl.textContent = st.expired ? 'B站登录态已过期' : pending ? 'B站登录状态待验证' : '尚未连接 B 站账号';
+    badgeEl.textContent = st.expired ? '需重登' : pending ? '待验证' : '未登录';
+    badgeEl.className = st.expired ? 'pill r' : 'pill';
     relBadgeEl.hidden = true;
     avatarImg.hidden = true;
     avatarFallback.innerHTML = '<svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="6.5" width="18" height="13" rx="2.4"/><path d="m8 2.8 4 3.7 4-3.7"/></svg>';
     qrStartBtn.textContent = '生成扫码二维码';
     logoutBtn.hidden = !st.credentials?.present;
-    metaEl.textContent = st.onlineError || '点击右侧「生成扫码二维码」，用手机哔哩哔哩 App 扫一扫即可连接（凭据仅存本机 state/，绝不外传）。';
+    metaEl.textContent = st.onlineError || (pending && '请点击验证登录状态') || '点击右侧「生成扫码二维码」，用手机哔哩哔哩 App 扫一扫即可连接（凭据仅存本机 state/，绝不外传）。';
   }
 
   if (diagEl) {
@@ -203,6 +293,11 @@ function renderBiliStatusCard(data) {
       ? `今日已逛 ${st.capabilities?.roamUsedToday || 0} 次 / 不设限`
       : `今日 ${st.capabilities?.roamUsedToday || 0}/${cfg.roamDailyMax} 次`;
     parts.push(`自主逛片：${cfg.roamEnabled ? `已开启 (${cfg.roamWindow}, ${roamQuotaLabel}${cfg.roamCommentEnabled ? ' · 含主动留评' : ''})` : '已关闭'}`);
+    const digestMaxSec = Number(cfg.digestForwardMaxVideoSec ?? 300);
+    const digestVidLabel = cfg.digestForwardIncludeVideo !== false
+      ? (digestMaxSec > 0 ? `（含MP4≤${digestMaxSec}s）` : '（含MP4不限时）')
+      : '（仅文字链接）';
+    parts.push(`省流打包转发：${cfg.digestForwardEnabled ? `已开启${digestVidLabel}` : '已关闭'}`);
     if (poller.lastPollAt) {
       parts.push(`最近巡检：${new Date(poller.lastPollAt).toLocaleTimeString('zh-CN', { hour12: false })}`);
     }
@@ -217,11 +312,22 @@ function fillBiliConfigForm(cfg = {}) {
   document.getElementById('biliOwnerMid').value = cfg.ownerMid || '';
   document.getElementById('biliOwnerName').value = cfg.ownerName || '主人';
   document.getElementById('biliAllowMids').value = Array.isArray(cfg.allowMids) ? cfg.allowMids.join(', ') : '';
+  biliMemberBindingsState = Array.isArray(cfg.memberBindings)
+    ? cfg.memberBindings.map((b) => ({ ...b }))
+    : [];
+  renderBiliMemberBindingsList();
+  if (!biliJoinedGroupsCache.length) void loadBiliJoinedGroupsForBinding();
   document.getElementById('biliEnabled').checked = Boolean(cfg.enabled);
   document.getElementById('biliListenDm').checked = cfg.listenDm !== false;
   document.getElementById('biliListenMentions').checked = Boolean(cfg.listenMentions);
   document.getElementById('biliAllowSendDm').checked = cfg.allowSendDm !== false;
   document.getElementById('biliAllowPublicComment').checked = Boolean(cfg.allowPublicComment);
+  const digestFwdChk = document.getElementById('biliDigestForwardEnabled');
+  if (digestFwdChk) digestFwdChk.checked = Boolean(cfg.digestForwardEnabled);
+  const digestFwdVidChk = document.getElementById('biliDigestForwardIncludeVideo');
+  if (digestFwdVidChk) digestFwdVidChk.checked = cfg.digestForwardIncludeVideo !== false;
+  const digestFwdMaxEl = document.getElementById('biliDigestForwardMaxVideoSec');
+  if (digestFwdMaxEl) digestFwdMaxEl.value = String(cfg.digestForwardMaxVideoSec ?? 300);
   document.getElementById('biliPollSec').value = String(cfg.pollIntervalSec || 25);
   document.getElementById('biliDailyCommentLimit').value = String(cfg.dailyCommentLimit ?? 10);
   document.getElementById('biliRoamEnabled').checked = Boolean(cfg.roamEnabled);
@@ -263,6 +369,7 @@ async function startBiliQrFlow() {
   const refreshBtn = document.getElementById('biliQrRefreshBtn');
   const metaEl = document.getElementById('biliAccountMeta');
   stopBiliQrPollLoop();
+  biliActiveQrId = '';
   const prevLabel = startBtn ? startBtn.textContent : '生成扫码二维码';
   if (startBtn) {
     startBtn.disabled = true;
@@ -277,6 +384,7 @@ async function startBiliQrFlow() {
       showConsoleToast('❌ ' + errMsg);
       return;
     }
+    const scanId = r.id;
     biliActiveQrId = r.id;
     img.src = r.image;
     title.textContent = '请使用手机哔哩哔哩 App 扫描二维码';
@@ -288,7 +396,8 @@ async function startBiliQrFlow() {
     biliQrPollTimer = setInterval(async () => {
       if (document.hidden || currentConsolePage !== 'bilibili' || !biliActiveQrId) return;
       try {
-        const p = await api('/api/bili/admin/qr/poll', 'POST', { id: biliActiveQrId });
+        const p = await api('/api/bili/admin/qr/poll', 'POST', { id: scanId });
+        if (scanId !== biliActiveQrId) return;
         if (!p.ok) {
           title.textContent = '扫码状态异常';
           hint.textContent = p.error || '请点击重新生成';
@@ -351,6 +460,7 @@ document.getElementById('biliLogoutBtn')?.addEventListener('click', async () => 
   const ok = await uiConfirm('确定要退出当前连接的 B 站账号并清除本机保存的登录凭据吗？');
   if (!ok) return;
   stopBiliQrPollLoop();
+  biliActiveQrId = '';
   document.getElementById('biliQrStage').hidden = true;
   await api('/api/bili/admin/logout', 'POST', {});
   await refreshBiliAdmin({ verify: false, fillForm: false });
@@ -411,11 +521,18 @@ async function saveBiliConfig(msgEl) {
       ownerMid: document.getElementById('biliOwnerMid').value.trim(),
       ownerName: document.getElementById('biliOwnerName').value.trim() || '主人',
       allowMids: document.getElementById('biliAllowMids').value.trim(),
+      memberBindings: biliMemberBindingsState.map((b) => ({ ...b })),
       enabled: document.getElementById('biliEnabled').checked,
       listenDm: document.getElementById('biliListenDm').checked,
       listenMentions: document.getElementById('biliListenMentions').checked,
       allowSendDm: document.getElementById('biliAllowSendDm').checked,
       allowPublicComment: document.getElementById('biliAllowPublicComment').checked,
+      digestForwardEnabled: Boolean(document.getElementById('biliDigestForwardEnabled')?.checked),
+      digestForwardIncludeVideo: Boolean(document.getElementById('biliDigestForwardIncludeVideo')?.checked ?? true),
+      digestForwardMaxVideoSec: (() => {
+        const raw = document.getElementById('biliDigestForwardMaxVideoSec')?.value?.trim() ?? '';
+        return raw === '' ? 300 : Number(raw);
+      })(),
       pollIntervalSec: Number(document.getElementById('biliPollSec').value) || 25,
       dailyCommentLimit: document.getElementById('biliDailyCommentLimit').value.trim() === ''
         ? 10
@@ -454,6 +571,69 @@ async function saveBiliConfig(msgEl) {
     }
   }
 }
+document.getElementById('biliBindGroupSelect')?.addEventListener('change', function () {
+  void loadBiliGroupMembersForBinding(this.value);
+});
+document.getElementById('biliBindRefreshGroupsBtn')?.addEventListener('click', async () => {
+  await loadBiliJoinedGroupsForBinding();
+  const curGrp = document.getElementById('biliBindGroupSelect')?.value || '';
+  if (curGrp) await loadBiliGroupMembersForBinding(curGrp);
+  if (typeof showConsoleToast === 'function') showConsoleToast('已刷新群与群友列表');
+});
+document.getElementById('biliBindMemberSelect')?.addEventListener('change', function () {
+  const nickInput = document.getElementById('biliBindNickInput');
+  const selOpt = this.options?.[this.selectedIndex];
+  if (nickInput && selOpt?.dataset?.nickname && !nickInput.value.trim()) {
+    nickInput.value = selOpt.dataset.nickname;
+  }
+});
+document.getElementById('biliBindAddBtn')?.addEventListener('click', () => {
+  const grpSel = document.getElementById('biliBindGroupSelect');
+  const memSel = document.getElementById('biliBindMemberSelect');
+  const midEl = document.getElementById('biliBindMidInput');
+  const nickEl = document.getElementById('biliBindNickInput');
+  const grpVal = String(grpSel?.value || '').trim();
+  const userId = String(memSel?.value || '').trim();
+  const mid = String(midEl?.value || '').trim();
+  const ownerMid = String(document.getElementById('biliOwnerMid')?.value || '').trim();
+  if (!grpVal || !grpVal.includes(':')) {
+    showConsoleToast('⚠️ 请先选择一个已加入的群');
+    return;
+  }
+  if (!userId) {
+    showConsoleToast('⚠️ 请选择要绑定的群友');
+    return;
+  }
+  if (!/^[1-9]\d{0,19}$/.test(mid)) {
+    showConsoleToast('⚠️ 请输入有效的 B 站数字 UID');
+    return;
+  }
+  if (ownerMid && mid === ownerMid) {
+    showConsoleToast('⚠️ 该 UID 与主人 B 站 UID 相同，无需作为普通群友绑定');
+    return;
+  }
+  const [platform, groupId] = grpVal.split(':');
+  const grpOpt = grpSel.options?.[grpSel.selectedIndex];
+  const memOpt = memSel.options?.[memSel.selectedIndex];
+  const groupName = String(grpOpt?.dataset?.groupName || '').trim();
+  const nickname = String(nickEl?.value || '').trim() || String(memOpt?.dataset?.nickname || '').trim() || userId;
+  const existingIdx = biliMemberBindingsState.findIndex((x) => String(x.mid) === mid);
+  const entry = { mid, platform, groupId, groupName, userId, nickname };
+  if (existingIdx >= 0) biliMemberBindingsState[existingIdx] = entry;
+  else biliMemberBindingsState.push(entry);
+  const allowEl = document.getElementById('biliAllowMids');
+  if (allowEl) {
+    const curMids = allowEl.value.split(/[\s,，;；]+/).map((s) => s.trim()).filter(Boolean);
+    if (!curMids.includes(mid)) {
+      curMids.push(mid);
+      allowEl.value = curMids.join(', ');
+    }
+  }
+  if (midEl) midEl.value = '';
+  if (nickEl) nickEl.value = '';
+  renderBiliMemberBindingsList();
+  void saveBiliConfig(document.getElementById('biliSaveConfigMsg'));
+});
 document.getElementById('biliSaveConfigBtn')?.addEventListener('click', () => {
   void saveBiliConfig(document.getElementById('biliSaveConfigMsg'));
 });
@@ -572,8 +752,23 @@ document.getElementById('biliPreviewBtn')?.addEventListener('click', async funct
   }
 });
 window.__allViewsBootstrapped = true;
-refresh(); refreshSocialStatus(); refreshDshModel();
-if (typeof ensurePageBootLoaded === 'function') ensurePageBootLoaded(currentConsolePage);
+(function scheduleInitialConsoleBoot() {
+  if (window.__initialConsoleBootScheduled) return;
+  window.__initialConsoleBootScheduled = true;
+  const runInitialConsoleBoot = () => {
+    refresh();
+    refreshDshModel();
+    if (typeof ensurePageBootLoaded === 'function') ensurePageBootLoaded(currentConsolePage);
+    if (currentConsolePage === 'sessions' && typeof hydrateSessionsSettingsTab === 'function') hydrateSessionsSettingsTab();
+  };
+  if (typeof document !== 'undefined' && document.readyState === 'loading' && typeof document.addEventListener === 'function') {
+    document.addEventListener('DOMContentLoaded', runInitialConsoleBoot, { once: true });
+  } else if (typeof queueMicrotask === 'function') {
+    queueMicrotask(runInitialConsoleBoot);
+  } else {
+    Promise.resolve().then(runInitialConsoleBoot);
+  }
+})();
 var periodicPollTimer = null;
 var usagePollTimer = null;
 var __catPeriodicConsolePollBusy = false;
@@ -1256,6 +1451,23 @@ window.addEventListener('beforeunload', () => {
       if (bgResetBtn) bgResetBtn.disabled = true;
     }
   }
+
+  window.__catRestoreStaticCustomBg = function () {
+    var fetchBgFn = typeof window.__catFetchChunkedImageDataUrl === 'function'
+      ? function () { return window.__catFetchChunkedImageDataUrl('/api/ui-prefs/bg?chunked=1'); }
+      : function () { return typeof api === 'function' ? api('/api/ui-prefs/bg') : Promise.resolve(null); };
+    return fetchBgFn().then(function (bgRes) {
+      if (bgRes && bgRes.ok && bgRes.hasBg && bgRes.dataUrl) {
+        applyCustomBgUrl(bgRes.dataUrl, bgRes.fileName || bgPrefs.fileName || '自定义背景');
+        return true;
+      }
+      applyCustomBgUrl(null, '');
+      return false;
+    }).catch(function () {
+      applyCustomBgUrl(null, '');
+      return false;
+    });
+  };
 
   function openBgDb() {
     return new Promise(function (resolve, reject) {

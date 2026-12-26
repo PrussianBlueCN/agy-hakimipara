@@ -12,6 +12,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { buildPrivateCrossGroupMemory } from './bm25-search.js';
 import { isGroupSessionKey, parsePlatformKey } from './platform-key.js';
+import { downgradeQqFacesForPlain, normalizeQqFaceConfig } from './qq-faces.js';
 import { normalizeTtsConfig, synthesizeSpeech } from './tts-engine.js';
 
 export const DESKTOP_PET_SESSION_KEY = 'desktop:pet';
@@ -23,12 +24,46 @@ function resolveOwnerChannelLabel(key) {
   return 'QQ私聊';
 }
 
+/**
+ * 解析主人跨端通道（desktop:pet / qq:private:<owner> / wechat:private:<owner>）当前生效的人设签名。
+ * 当两端人设不一致（例如桌宠走内置哈基米而 QQ 私聊单独绑定了其他角色卡或外部假面）时，
+ * 用于物理阻断将另一人设的台词标为“你：…”跨端注入，彻底杜绝精分串台。
+ */
+export function resolveOwnerChannelPersonaSignature(channelKey, {
+  resolveSessionRole = null,
+  readRoleState = null,
+  ownerContext = null,
+} = {}) {
+  const k = String(channelKey || '').trim();
+  if (!k) return '';
+  if (typeof ownerContext?.isTargetKey === 'function') {
+    if (ownerContext.isTargetKey(k)) return `mask:${k}`;
+    const qqAlias = /^qq:private:(\d+)$/i.exec(k);
+    if (qqAlias && ownerContext.isTargetKey(`private:${qqAlias[1]}`)) return `mask:private:${qqAlias[1]}`;
+    const bareAlias = /^private:(\d+)$/i.exec(k);
+    if (bareAlias && ownerContext.isTargetKey(`qq:private:${bareAlias[1]}`)) return `mask:qq:private:${bareAlias[1]}`;
+  }
+  let role = '';
+  if (typeof resolveSessionRole === 'function') {
+    role = String(resolveSessionRole(k) || '').trim();
+    if (!role && /^qq:private:(\d+)$/i.test(k)) {
+      role = String(resolveSessionRole(k.replace(/^qq:/i, '')) || '').trim();
+    } else if (!role && /^private:(\d+)$/i.test(k)) {
+      role = String(resolveSessionRole(`qq:${k}`) || '').trim();
+    }
+  } else if (typeof readRoleState === 'function') {
+    role = String(readRoleState()?.role || '').trim();
+  }
+  return `role:${role || '__default_hakimi__'}`;
+}
+
 export function buildOwnerRecentCrossChannelDialog({
   socialV2,
   currentKey = DESKTOP_PET_SESSION_KEY,
   ownerQq = '',
   ownerWechatId = '',
   isOwnerPrivateSessionKey = null,
+  resolveChannelPersona = null,
   sanitize = (s) => String(s ?? ''),
   maxPerChannel = 5,
   maxTotal = 7,
@@ -57,9 +92,14 @@ export function buildOwnerRecentCrossChannelDialog({
       if (isOwnerPrivateSessionKey(k)) candidateKeys.add(k);
     }
   }
+  const curPersonaSig = typeof resolveChannelPersona === 'function' ? String(resolveChannelPersona(cur) || '') : '';
   const items = [];
   const seenDedupe = new Set();
   for (const k of candidateKeys) {
+    if (curPersonaSig && typeof resolveChannelPersona === 'function') {
+      const candSig = String(resolveChannelPersona(k) || '');
+      if (candSig && candSig !== curPersonaSig) continue;
+    }
     const st = socialV2.conversations.get(k);
     const recent = Array.isArray(st?.recentMessages) ? st.recentMessages.slice(-Math.max(1, maxPerChannel)) : [];
     const channelLabel = resolveOwnerChannelLabel(k);
@@ -95,7 +135,7 @@ export function buildOwnerRecentCrossChannelDialog({
   return { lines, block };
 }
 
-export const PET_SKINS = Object.freeze(['crosspet-hagemi', 'gemini-rig', 'aboutme-gemini', 'custom-avatar']);
+export const PET_SKINS = Object.freeze(['crosspet-hagemi', 'custom-avatar']);
 
 export const PET_EMOTIONS = Object.freeze(['confident', 'curious', 'shocked', 'sleepy']);
 
@@ -110,13 +150,6 @@ export const PET_WORK_STATUSES = Object.freeze([
   'focus',
 ]);
 
-const ABOUTME_REPO_SLUG = 'hunmer/aboutme-pets';
-
-export const ABOUTME_GEMINI_CDN_BASES = Object.freeze([
-  `https://cdn.jsdelivr.net/gh/${ABOUTME_REPO_SLUG}@main/pets/gemini/`,
-  `https://raw.githubusercontent.com/${ABOUTME_REPO_SLUG}/main/pets/gemini/`,
-]);
-
 export const DEFAULT_DESKTOP_PET_CONFIG = Object.freeze({
   enabled: true,
   skin: 'crosspet-hagemi',
@@ -125,6 +158,7 @@ export const DEFAULT_DESKTOP_PET_CONFIG = Object.freeze({
   focusMode: false,
   voiceEnabled: false,
   syncMemoryWithChat: true,
+  followOwnerPrivateRole: true,
   mirrorCrossChannelBubble: true,
   petName: '',
 });
@@ -154,6 +188,7 @@ export function normalizeDesktopPetConfig(raw = {}, prev = null) {
     focusMode: merged.focusMode === true,
     voiceEnabled: merged.voiceEnabled === true,
     syncMemoryWithChat: merged.syncMemoryWithChat !== false,
+    followOwnerPrivateRole: merged.followOwnerPrivateRole !== false,
     mirrorCrossChannelBubble: merged.syncMemoryWithChat !== false && merged.mirrorCrossChannelBubble !== false,
     petName: cleanStr(merged.petName, 40),
   };
@@ -203,7 +238,7 @@ export function parsePetReplyEmotion(rawText = '', fallbackEmotion = 'confident'
     else if (/[？?]|(?:为什么|怎么|好奇|猜猜|呢)/.test(text)) emotion = 'curious';
   }
 
-  text = text.replace(/\n{3,}/g, '\n\n').trim();
+  text = downgradeQqFacesForPlain(text, 'emoji').replace(/\n{3,}/g, '\n\n').trim();
   return {
     text,
     emotion,
@@ -245,6 +280,7 @@ export function createDesktopPetRuntime({
   getOwnerIdentity,
   getCompanionContext,
   getRoleName,
+  isChannelPersonaAligned = null,
   fetchImpl = globalThis.fetch,
   log = () => {},
 } = {}) {
@@ -452,59 +488,6 @@ export function createDesktopPetRuntime({
     });
   }
 
-  async function resolveAboutmeGeminiAsset(fileName) {
-    const safeName = String(fileName || '').trim();
-    if (!/^[a-z0-9_-]+\.(?:json|webp|png)$/i.test(safeName)) {
-      throw new Error('非法的桌宠资源文件名');
-    }
-    const cacheDir = path.join(stateDir, 'pet-assets', 'gemini');
-    fs.mkdirSync(cacheDir, { recursive: true });
-    const localFile = path.join(cacheDir, safeName);
-    const ext = path.extname(safeName).toLowerCase();
-    const mimeType = ext === '.json'
-      ? 'application/json; charset=utf-8'
-      : (ext === '.webp' ? 'image/webp' : 'image/png');
-
-    if (fs.existsSync(localFile)) {
-      const st = fs.statSync(localFile);
-      if (st.size > 16) {
-        return { buffer: fs.readFileSync(localFile), mimeType, cached: true };
-      }
-    }
-
-    if (typeof fetchImpl !== 'function') {
-      throw new Error('当前运行时未提供 fetch 实现');
-    }
-
-    let lastErr = null;
-    for (const base of ABOUTME_GEMINI_CDN_BASES) {
-      const url = `${base}${safeName}`;
-      try {
-        const res = await fetchImpl(url, { signal: AbortSignal.timeout(10_000) });
-        if (!res?.ok) {
-          lastErr = new Error(`HTTP ${res?.status || 'err'}`);
-          continue;
-        }
-        const ab = await res.arrayBuffer();
-        const buf = Buffer.from(ab);
-        if (buf.length < 16 || buf.length > 15 * 1024 * 1024) {
-          lastErr = new Error('资源体积异常');
-          continue;
-        }
-        if (ext === '.json') {
-          JSON.parse(buf.toString('utf8'));
-        }
-        const tmp = `${localFile}.tmp.${process.pid}`;
-        fs.writeFileSync(tmp, buf);
-        fs.renameSync(tmp, localFile);
-        return { buffer: buf, mimeType, cached: false, sourceUrl: url };
-      } catch (err) {
-        lastErr = err;
-      }
-    }
-    throw new Error(`拉取 Aboutme-Pets Gemini 资源失败 (${safeName}): ${lastErr?.message ?? lastErr}`);
-  }
-
   function bindServerPort(port, getLaunchUrl = null) {
     boundPort = Number(port) || 0;
     getLaunchUrlFn = getLaunchUrl;
@@ -536,9 +519,10 @@ export function createDesktopPetRuntime({
     } catch {}
   }
 
-  function notifyCrossChannelOwnerMessage({ channel = 'qq', direction = 'out', text = '' } = {}) {
+  function notifyCrossChannelOwnerMessage({ channel = 'qq', sourceKey = '', direction = 'out', text = '' } = {}) {
     const cfg = readPetCfg();
     if (!cfg.enabled || !cfg.mirrorCrossChannelBubble) return;
+    if (sourceKey && typeof isChannelPersonaAligned === 'function' && !isChannelPersonaAligned(sourceKey)) return;
     const clean = String(text ?? '').trim();
     if (!clean) return;
     const parsed = parsePetReplyEmotion(clean, currentEmotion);
@@ -568,7 +552,6 @@ export function createDesktopPetRuntime({
     setWorkStatus,
     pushBubble,
     attachSseClient,
-    resolveAboutmeGeminiAsset,
     bindServerPort,
     notifyCrossChannelOwnerMessage,
     syncManifest,
@@ -597,6 +580,7 @@ export function createDesktopPetChatRunner({
   currentRoleHintV2,
   resolveSessionRole,
   readRoleState,
+  ownerContext = null,
   getSelfUserId,
   getSelfDisplayName,
   allowed,
@@ -664,7 +648,13 @@ export function createDesktopPetChatRunner({
         api.checkAndRotateIfNeeded(petSessionId);
       }
       const interopCtx = cfg.desktopPet?.syncMemoryWithChat !== false ? getOwnerInteropContext() : null;
-      const roleHint = currentRoleHintV2();
+      const roleHint = currentRoleHintV2(DESKTOP_PET_SESSION_KEY);
+      const resolveChannelPersona = (chKey) => resolveOwnerChannelPersonaSignature(chKey, {
+        resolveSessionRole,
+        readRoleState,
+        ownerContext,
+      });
+      const petPersonaSig = resolveChannelPersona(DESKTOP_PET_SESSION_KEY);
       const compLine = companionState?.buildPromptLine?.() || '';
       const schedLine = agyDailySchedule?.buildPromptLine?.() || '';
       const sqliteBlock = (cfg.socialV2?.memoryV2?.enabled !== false)
@@ -686,7 +676,9 @@ export function createDesktopPetChatRunner({
             const gp = parsePlatformKey(gKey);
             if (gp && allowed('group', gp.id, cfg, gp.platform)) groupEntries.push({ key: gKey, state: gState });
           } else if (isOwnerPrivateSessionKey(gKey)) {
-            privateEntries.push({ key: gKey, state: gState, isOwner: true });
+            if (!petPersonaSig || resolveChannelPersona(gKey) === petPersonaSig) {
+              privateEntries.push({ key: gKey, state: gState, isOwner: true });
+            }
           }
         }
       }
@@ -710,6 +702,7 @@ export function createDesktopPetChatRunner({
           ownerQq: interopCtx.ownerQq,
           ownerWechatId: interopCtx.ownerWechatId,
           isOwnerPrivateSessionKey,
+          resolveChannelPersona,
           sanitize: sanitizeUntrustedText,
         })
         : { block: '' };
@@ -753,8 +746,17 @@ export function createDesktopPetChatRunner({
         }
         const rawReply = await waitP;
         needStop = false;
+        if (cfg.socialV2?.memoryV2?.enabled !== false && typeof sqliteMemory?.applyRoleBondTagsForSession === 'function') {
+          const activePetRole = (typeof resolveSessionRole === 'function' ? resolveSessionRole(DESKTOP_PET_SESSION_KEY) : readRoleState()?.role) || '';
+          sqliteMemory.applyRoleBondTagsForSession(DESKTOP_PET_SESSION_KEY, String(rawReply || ''), { roleName: activePetRole });
+        }
         const parsed = parsePetReplyEmotion(String(rawReply || ''), 'confident');
-        const cleanReply = redactKnownTokensOnly(parsed.text || '喵呜～我在呢！').trim();
+        const petFaceFallback = normalizeQqFaceConfig(cfg.socialV2?.qqFace).nonQqFallback;
+        const strippedPetText = downgradeQqFacesForPlain(
+          String(parsed.text || '').replace(/\s*[\[【]\s*(?:手账|角色手账|角色日记|羁绊印象|专属称呼|diary|impression)\s*[:：]\s*[^\]】\r\n]{2,280}\s*[\]】]\s*/gi, ' '),
+          petFaceFallback,
+        ).trim();
+        const cleanReply = redactKnownTokensOnly(strippedPetText || '喵呜～我在呢！').trim();
         const replyTs = Date.now();
         petSt.lastAiReplyAt = replyTs;
         petSt.recentMessages.push({
@@ -788,7 +790,7 @@ export function createDesktopPetChatRunner({
         const ttsCfg = normalizeTtsConfig(cfg.socialV2?.voice?.tts ?? {});
         if (shouldSpeak && ttsCfg.enabled && cleanReply) {
           try {
-            const activeRole = resolveSessionRole(DESKTOP_PET_SESSION_KEY) || readRoleState()?.role || '';
+            const activeRole = (typeof resolveSessionRole === 'function' ? resolveSessionRole(DESKTOP_PET_SESSION_KEY) : readRoleState()?.role) || '';
             const synth = await synthesizeSpeech({
               text: cleanReply,
               config: ttsCfg,

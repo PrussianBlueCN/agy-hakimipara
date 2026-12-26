@@ -2,6 +2,7 @@
 var marketState;
 var marketTab;
 var marketFilterMod;
+var marketSort;
 var marketQuery;
 var marketSearchComposing;
 var marketLoadError;
@@ -11,6 +12,9 @@ var marketHighlightPluginId;
 var MARKET_TAB_ORDER;
 var HIDDEN_PLUGINS_STORAGE_KEY;
 var extGuideCache;
+var extPanelHtmlCache;
+var __extPanelEntries;
+var __extPanelMsgBound;
 var __lastExtensionsPayload;
 var MARKET_FALLBACK_MODULES;
 var MKT_ICO;
@@ -20,6 +24,7 @@ function ensureMarketVarsInit() {
   if (marketState === undefined) marketState = null;
   if (!marketTab) marketTab = 'browse';
   if (marketFilterMod === undefined) marketFilterMod = '';
+  if (!marketSort) marketSort = 'default';
   if (marketQuery === undefined) marketQuery = '';
   if (marketSearchComposing === undefined) marketSearchComposing = false;
   if (marketLoadError === undefined) marketLoadError = '';
@@ -28,11 +33,15 @@ function ensureMarketVarsInit() {
   if (!Array.isArray(MARKET_TAB_ORDER)) MARKET_TAB_ORDER = ['browse', 'installed', 'source'];
   if (!HIDDEN_PLUGINS_STORAGE_KEY) HIDDEN_PLUGINS_STORAGE_KEY = 'agy-hakimipara-hidden-plugins';
   if (!(extGuideCache instanceof Map)) extGuideCache = new Map();
+  if (!(extPanelHtmlCache instanceof Map)) extPanelHtmlCache = new Map();
+  if (!Array.isArray(__extPanelEntries)) __extPanelEntries = [];
+  if (__extPanelMsgBound === undefined) __extPanelMsgBound = false;
   if (__lastExtensionsPayload === undefined) __lastExtensionsPayload = null;
   if (!modPublishState || typeof modPublishState !== 'object') {
     modPublishState = { currentId: '', lastInspected: null, busy: false };
   }
   if (!(window.__installedExtensionsMap instanceof Map)) window.__installedExtensionsMap = new Map();
+  if (!window.__extSchedulerState) window.__extSchedulerState = { enabled: false, allowedExtensions: [], maxAllowed: 8 };
   if (!window.__extCapsuleAliases || typeof window.__extCapsuleAliases !== 'object') {
     window.__extCapsuleAliases = Object.create(null);
   }
@@ -217,7 +226,29 @@ window.setPluginCapsuleHidden = function setPluginCapsuleHidden(extId, hidden, o
   return Boolean(hidden);
 };
 
+const EXT_SCHED_API='/api/extensions/scheduler';
+const getExtSched=()=>window.__extSchedulerState||{enabled:false,allowedExtensions:[],maxAllowed:8};
+const setExtSched=(s)=>{if(s&&typeof s==='object'){window.__extSchedulerState={enabled:s.enabled===true,allowedExtensions:Array.isArray(s.allowedExtensions)?[...s.allowedExtensions]:[],maxAllowed:Number(s.maxAllowed)||8};window.__extSchedulerLoaded=1;}};
+const loadExtSched=(cb)=>{
+  if(window.__extSchedulerLoaded||typeof api!=='function')return;
+  if(!window.__extSchedulerLoading)window.__extSchedulerLoading=Promise.resolve(api(EXT_SCHED_API)).then((r)=>{if(r?.ok&&r.scheduler){setExtSched(r.scheduler);return true;}return false;}).catch(()=>false).finally(()=>{window.__extSchedulerLoading=null;});
+  if(typeof cb==='function')window.__extSchedulerLoading.then((ok)=>{if(ok)cb();});
+};
+let __extSchedSaveChain=Promise.resolve();
+async function saveExtSched(el,body,ok,msg,err){
+  el.disabled=true;
+  const run=async()=>{
+    try{const r=await api(EXT_SCHED_API,'POST',body);if(!r?.ok){err?.();return uiAlert(r?.error||'操作失败');}setExtSched(r.scheduler);ok();showConsoleToast(msg);}
+    catch(e){err?.();return uiAlert(e?.message||'操作失败');}
+    finally{el.disabled=false;}
+  };
+  const task=__extSchedSaveChain.then(run,run);
+  __extSchedSaveChain=task.catch(()=>{});
+  return task;
+}
+
 window.syncInstalledExtensionsData = function syncInstalledExtensionsData(data) {
+  setExtSched(data?.scheduler);
   if (data && Array.isArray(data.extensions)) {
     __lastExtensionsPayload = data;
   }
@@ -324,7 +355,7 @@ function buildExtensionSettingsHtml(ext, { idPrefix = 'ext_cfg_' } = {}) {
 
 function buildExtensionActionsHtml(ext) {
   const id = esc(ext.id);
-  const actions = Array.isArray(ext.actions) ? ext.actions : [];
+  const actions = (Array.isArray(ext.actions) ? ext.actions : []).filter((a) => !a?.hidden);
   if (!actions.length) return '';
   return `<div class="ext-subpanel">
     <div class="ext-subpanel-head"><strong>${MKT_ICO.bolt}快捷调试动作</strong></div>
@@ -539,6 +570,18 @@ function renderSetupGuideHtml(ext, state) {
       )).join('')}</div>`
     : '';
 
+  const panelHtml = guide.panelAction
+    ? `<div class="ext-subpanel u-mt-8">
+      <div class="ext-subpanel-head">
+        <strong>${MKT_ICO.puzzle}${esc(guide.panelTitle || ext.name || id)}</strong>
+        <button type="button" class="small" data-ext-panel-refresh="${id}" data-ext-panel-action="${esc(guide.panelAction)}">${MKT_ICO.refresh}刷新面板</button>
+      </div>
+      <div data-ext-panel-host="${id}" data-ext-panel-action="${esc(guide.panelAction)}" data-ext-panel-height="${Number(guide.panelHeight) || 740}">
+        <div class="meta">正在加载插件交互面板…</div>
+      </div>
+    </div>`
+    : '';
+
   return `<div class="ext-guide-card">
     <div class="ext-subpanel-head">
       <strong>${MKT_ICO.compass}${esc(guide.title || '初始化引导')}</strong>
@@ -546,11 +589,168 @@ function renderSetupGuideHtml(ext, state) {
     </div>
     ${guide.summary ? `<div class="meta">${esc(guide.summary)}</div>` : ''}
     ${guide.notice ? `<div class="ext-guide-notice">${esc(guide.notice)}</div>` : ''}
+    ${panelHtml}
     ${checksHtml ? `<div class="ext-guide-checks">${checksHtml}</div>` : ''}
     ${stepsHtml ? `<div class="ext-guide-steps">${stepsHtml}</div>` : ''}
     ${linksHtml}
     <div class="meta" data-ext-guide-out="${id}" style="white-space:pre-wrap;word-break:break-word"></div>
   </div>`;
+}
+
+async function openExtensionLoopbackUrl(targetUrl) {
+  const cleanUrl = String(targetUrl || '').trim();
+  if (!/^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\]|::1)(?::\d+)?\//i.test(cleanUrl)) {
+    return { ok: false, error: '仅允许打开本机回环地址' };
+  }
+  try {
+    const br = await api('/api/open-browser', 'POST', { url: cleanUrl });
+    if (br?.ok && (!br.url || br.url === cleanUrl)) {
+      if (typeof showConsoleToast === 'function') showConsoleToast('🌐 已在系统默认浏览器打开本地页面');
+      return { ok: true, url: cleanUrl };
+    }
+  } catch {}
+  let copied = false;
+  try {
+    if (typeof copyTextWithFallback === 'function') copied = await copyTextWithFallback(cleanUrl);
+    else if (navigator?.clipboard?.writeText) {
+      await navigator.clipboard.writeText(cleanUrl);
+      copied = true;
+    }
+  } catch {}
+  try { window.open?.(cleanUrl, '_blank', 'noopener,noreferrer'); } catch {}
+  if (typeof showConsoleToast === 'function') {
+    showConsoleToast(copied ? `🌐 已复制本地地址到剪贴板：${cleanUrl}` : `🌐 请在浏览器打开：${cleanUrl}`);
+  }
+  return { ok: copied, url: cleanUrl, fallback: true };
+}
+
+function ensureExtensionPanelMessageBridge() {
+  ensureMarketVarsInit();
+  if (__extPanelMsgBound || typeof window.addEventListener !== 'function') return;
+  __extPanelMsgBound = true;
+  window.addEventListener('message', (ev) => {
+    const data = ev?.data;
+    if (!data || typeof data !== 'object') return;
+    const type = String(data.type || '');
+    if (type !== 'hakimi-ext-action' && type !== 'hakimi-ext-open-url' && type !== 'hakimi-ext-resize') return;
+    __extPanelEntries = __extPanelEntries.filter((entry) => Boolean(entry?.iframe?.isConnected !== false));
+    const entry = __extPanelEntries.find((item) => item?.iframe?.contentWindow && ev.source === item.iframe.contentWindow);
+    if (!entry) return;
+
+    const replyToIframe = (payload) => {
+      try {
+        entry.iframe.contentWindow?.postMessage(payload, '*');
+      } catch {}
+    };
+
+    if (type === 'hakimi-ext-resize') {
+      const rawH = Number(data.height);
+      if (Number.isFinite(rawH)) {
+        const clampedH = Math.max(320, Math.min(1200, Math.round(rawH)));
+        entry.iframe.style.height = `${clampedH}px`;
+      }
+      return;
+    }
+
+    if (type === 'hakimi-ext-open-url') {
+      void openExtensionLoopbackUrl(data.url).then((res) => {
+        replyToIframe({ type: 'hakimi-ext-open-result', reqId: data.reqId, ok: Boolean(res?.ok), error: res?.error || '' });
+      });
+      return;
+    }
+
+    const action = String(data.action || '').trim();
+    if (!/^[a-zA-Z0-9_-]{1,48}$/.test(action)) {
+      replyToIframe({ type: 'hakimi-ext-result', reqId: data.reqId, ok: false, error: '非法的扩展动作名' });
+      return;
+    }
+    void api('/api/extensions/action', 'POST', {
+      id: entry.extId,
+      action,
+      payload: data.payload,
+    }).then((r) => {
+      replyToIframe({
+        type: 'hakimi-ext-result',
+        reqId: data.reqId,
+        ok: Boolean(r?.ok),
+        result: r?.result,
+        error: r?.error || '',
+      });
+    }).catch((err) => {
+      replyToIframe({
+        type: 'hakimi-ext-result',
+        reqId: data.reqId,
+        ok: false,
+        error: err?.message || String(err),
+      });
+    });
+  });
+}
+
+async function mountExtensionSandboxedPanel(hostEl, { force = false } = {}) {
+  ensureMarketVarsInit();
+  if (!hostEl) return;
+  const extId = String(hostEl.dataset?.extPanelHost || '').trim();
+  const panelAction = String(hostEl.dataset?.extPanelAction || '').trim();
+  if (!extId || !/^[a-zA-Z0-9_-]{1,48}$/.test(panelAction)) return;
+  if (!force && hostEl.dataset.extPanelMounted === '1' && hostEl.querySelector?.('iframe')) return;
+
+  const rawHeight = Number(hostEl.dataset?.extPanelHeight);
+  const panelHeight = Number.isFinite(rawHeight) ? Math.max(320, Math.min(1200, Math.round(rawHeight))) : 740;
+  const cacheKey = `${extId}:${panelAction}`;
+  const reqSeq = String((Number(hostEl.dataset.extPanelSeq || '0') || 0) + 1);
+  hostEl.dataset.extPanelSeq = reqSeq;
+
+  let html = !force ? (extPanelHtmlCache.get(cacheKey) || '') : '';
+  if (!html) {
+    try {
+      const r = await api('/api/extensions/action', 'POST', { id: extId, action: panelAction });
+      if (hostEl.dataset.extPanelSeq !== reqSeq) return;
+      if (!r?.ok) {
+        hostEl.innerHTML = `<div class="meta err">交互面板加载失败：${esc(r?.error || '未知错误')}</div>`;
+        return;
+      }
+      html = typeof r?.result === 'string'
+        ? r.result
+        : (typeof r?.result?.html === 'string' ? r.result.html : '');
+      if (!html) {
+        hostEl.innerHTML = '<div class="meta err">插件未返回有效的交互面板 HTML 内容</div>';
+        return;
+      }
+      if (html.length > 512 * 1024) {
+        hostEl.innerHTML = '<div class="meta err">插件交互面板体积超过 512KB 安全上限，已阻止渲染</div>';
+        return;
+      }
+      extPanelHtmlCache.set(cacheKey, html);
+    } catch (err) {
+      if (hostEl.dataset.extPanelSeq !== reqSeq) return;
+      hostEl.innerHTML = `<div class="meta err">交互面板加载异常：${esc(err?.message || err)}</div>`;
+      return;
+    }
+  }
+
+  const iframe = document.createElement('iframe');
+  iframe.setAttribute('sandbox', 'allow-scripts');
+  iframe.setAttribute('referrerpolicy', 'no-referrer');
+  iframe.setAttribute('title', `${extId} 沙箱交互面板`);
+  if (iframe.style) {
+    iframe.style.width = '100%';
+    iframe.style.height = `${panelHeight}px`;
+    iframe.style.border = '0';
+    iframe.style.borderRadius = '14px';
+    iframe.style.display = 'block';
+    iframe.style.background = 'transparent';
+  }
+  iframe.srcdoc = html;
+  if (typeof hostEl.replaceChildren === 'function') hostEl.replaceChildren(iframe);
+  else {
+    hostEl.innerHTML = '';
+    hostEl.appendChild(iframe);
+  }
+  hostEl.dataset.extPanelMounted = '1';
+  __extPanelEntries = __extPanelEntries.filter((e) => e?.iframe && e.iframe.isConnected !== false && e.extId !== extId);
+  __extPanelEntries.push({ extId, iframe });
+  ensureExtensionPanelMessageBridge();
 }
 
 async function fetchExtensionSetupGuide(extId, { force = false } = {}) {
@@ -583,6 +783,23 @@ async function fetchExtensionSetupGuide(extId, { force = false } = {}) {
 
 function bindSetupGuideEvents(rootEl) {
   if (!rootEl) return;
+  rootEl.querySelectorAll('[data-ext-panel-host]').forEach((hostEl) => {
+    void mountExtensionSandboxedPanel(hostEl);
+  });
+  rootEl.querySelectorAll('[data-ext-panel-refresh]').forEach((btn) => btn.addEventListener('click', () => {
+    const id = btn.dataset.extPanelRefresh || '';
+    const hostEl = rootEl.querySelector(`[data-ext-panel-host="${cssAttrEsc(id)}"]`);
+    if (hostEl) void mountExtensionSandboxedPanel(hostEl, { force: true });
+  }));
+  rootEl.querySelectorAll('a.ext-guide-extlink[href], .ext-guide-links a[href]').forEach((a) => {
+    const rawHref = String(a.getAttribute('href') || '').trim();
+    if (/^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\]|::1)(?::\d+)?\//i.test(rawHref)) {
+      a.addEventListener('click', (ev) => {
+        ev.preventDefault();
+        void openExtensionLoopbackUrl(rawHref);
+      });
+    }
+  });
   rootEl.querySelectorAll('[data-ext-guide-refresh]').forEach((btn) => btn.addEventListener('click', () => {
     void fetchExtensionSetupGuide(btn.dataset.extGuideRefresh, { force: true });
   }));
@@ -641,6 +858,11 @@ window.renderExtensionCapsulePage = function renderExtensionCapsulePage(extId, {
   const statusPill = ext.loadFailed
     ? '<span class="pill r">加载失败</span>'
     : (ext.enabled ? '<span class="pill g">已启用</span>' : '<span class="pill y">已停用</span>');
+  const hasOnTick = Array.isArray(ext.hooks) && ext.hooks.includes('onTick');
+  const ss=getExtSched(),inAllow=Boolean(ss.allowedExtensions?.includes(ext.id)),sa=Boolean(ss.enabled&&inAllow);
+  const schedLabel=sa?'定时调度已授权':(inAllow?'定时调度已入白名单（总开关关）':'定时调度未授权');
+  const schedPill=(hasOnTick&&!ext.loadFailed)?`<span class="pill ${sa?'g':'y'}">${schedLabel}</span>`:'';
+  const schedToggleBtn=(hasOnTick&&!ext.loadFailed)?`<button type="button" class="small${inAllow?'':' primary'}" data-ext-cap-sched="${id}" data-sched-next="${inAllow?0:1}">${inAllow?'关闭':'允许'}定时调度</button>`:'';
   const sourcePill = ext.source === 'market' ? '<span class="pill b">商店插件</span>' : '<span class="pill">本地扩展</span>';
   const hiddenPill = hiddenNow ? '<span class="pill y">已隐藏</span>' : '';
   const capsHtml = (Array.isArray(ext.capabilities) ? ext.capabilities : [])
@@ -681,15 +903,17 @@ window.renderExtensionCapsulePage = function renderExtensionCapsulePage(extId, {
           <span class="pill b">${esc(ext.moduleLabel || '管理与运维')}</span>
           ${sourcePill}
           ${statusPill}
+          ${schedPill}
           ${hiddenPill}
           ${capsHtml}
         </div>
         <div class="meta u-mt-6">${esc(ext.description || ext.fileName || '')}</div>
-        <div class="meta u-mt-4">${ext.author ? `作者：${esc(ext.author)} · ` : ''}${ext.license ? `协议：${esc(ext.license)} · ` : ''}命中 ${Number(ext.hitCount) || 0} · 异常 ${Number(ext.errorCount) || 0}</div>
+        <div class="meta u-mt-4">${ext.author ? `作者：${esc(ext.author)} · ` : ''}${ext.license ? `协议：${esc(ext.license)} · ` : ''}命中 ${Number(ext.hitCount) || 0} · 异常 ${Number(ext.errorCount) || 0}${ext.hookHealth?.runs ? ` · 钩子均耗 ${Number(ext.hookHealth.avgMs || 0)}ms (峰值 ${Number(ext.hookHealth.maxMs || 0)}ms)` : ''}</div>
       </div>
       <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center">
         <button type="button" class="small" data-ext-cap-market="1">返回插件商店</button>
         ${publishBtn}
+        ${schedToggleBtn}
         <button type="button" class="small" data-ext-cap-hide="${id}" data-next-hidden="${hiddenNow ? '0' : '1'}">${hiddenNow ? '恢复胶囊' : '隐藏胶囊'}</button>
         ${uninstallControls}
         <button type="button" class="${toggleBtnCls}" data-ext-cap-toggle="${id}" data-ext-next="${ext.enabled ? '0' : '1'}" ${ext.loadFailed ? 'disabled' : ''}>${ext.enabled ? '停用' : '启用'}</button>
@@ -703,6 +927,10 @@ window.renderExtensionCapsulePage = function renderExtensionCapsulePage(extId, {
   pageEl.querySelector('[data-ext-cap-hide]')?.addEventListener('click', (ev) => {
     const btn = ev.currentTarget;
     window.setPluginCapsuleHidden(btn.dataset.extCapHide, btn.dataset.nextHidden === '1');
+  });
+  pageEl.querySelector('[data-ext-cap-sched]')?.addEventListener('click', (ev) => {
+    const b = ev.currentTarget, a = b.dataset.schedNext === '1';
+    return saveExtSched(b, { id: b.dataset.extCapSched, allowed: a }, () => { if (typeof currentConsolePage === 'string' && currentConsolePage === `ext:${clean}`) window.renderExtensionCapsulePage?.(clean); }, `已${a ? '授权' : '取消'} ${clean} 定时调度`);
   });
   pageEl.querySelector('[data-ext-cap-toggle]')?.addEventListener('click', async (ev) => {
     const btn = ev.currentTarget;
@@ -744,6 +972,7 @@ window.renderExtensionCapsulePage = function renderExtensionCapsulePage(extId, {
   if (ext.hasSetupGuide && ext.enabled && !ext.loadFailed && (forceGuide || !guideState)) {
     void fetchExtensionSetupGuide(ext.id, { force: forceGuide });
   }
+  if(hasOnTick&&!ext.loadFailed)loadExtSched(()=>{if(currentConsolePage===`ext:${clean}`)window.renderExtensionCapsulePage?.(clean);});
 };
 
 function marketSourceText(info) {
@@ -785,83 +1014,192 @@ function updateSidebarMarketBadge() {
   }
 }
 
-function renderMarketCard(item, { showPublish = false } = {}) {
-  const id = esc(item.id);
-  const caps = Array.isArray(item.capabilityDetails) ? item.capabilityDetails : [];
-  const capHtml = caps.length > 0
-    ? caps.map((c) => `<span class="market-cap-chip is-${esc(c.risk || 'medium')}" title="${esc(c.description || '')}">${esc(c.label || c.id)}</span>`).join('')
-    : `<span class="market-cap-chip is-safe">${MKT_ICO.shield}无敏感权限</span>`;
-  const tagsHtml = (Array.isArray(item.tags) ? item.tags : []).slice(0, 4)
-    .map((t) => `<span class="pill">${esc(t)}</span>`).join('');
-  const capsuleLabel = String(item.capsuleLabel || item.name || '').trim();
-  const capsulePill = capsuleLabel
-    ? `<span class="pill market-capsule-pill" title="安装启用后将在对应模块侧边栏挂载该胶囊">${esc(capsuleLabel)}</span>`
-    : '';
+function formatMarketDownloads(n) {
+  const num = Math.max(0, Number(n) || 0);
+  if (num >= 10000) return `${(num / 1000).toFixed(1)}k`;
+  if (num >= 1000) return `${(num / 1000).toFixed(1)}k`;
+  return String(Math.round(num));
+}
 
-  let statusPill = '';
+function getMarketItemDownloads(it) {
+  return Math.max(0, Number(it?.downloads ?? it?.stats?.downloads) || 0);
+}
+
+function sortMarketItems(items, sortMode) {
+  const arr = [...items];
+  if (sortMode === 'downloads') {
+    return arr.sort((a, b) => (getMarketItemDownloads(b) - getMarketItemDownloads(a))
+      || ((Number(b?.likes ?? b?.stats?.likes) || 0) - (Number(a?.likes ?? a?.stats?.likes) || 0))
+      || String(a?.name || a?.id || '').localeCompare(String(b?.name || b?.id || ''), 'zh-CN'));
+  }
+  if (sortMode === 'updated') {
+    const tsOf = (x) => Date.parse(x?.updatedAt || x?.publishedAt || '') || 0;
+    return arr.sort((a, b) => (tsOf(b) - tsOf(a)) || String(a?.name || a?.id || '').localeCompare(String(b?.name || b?.id || ''), 'zh-CN'));
+  }
+  if (sortMode === 'name') {
+    return arr.sort((a, b) => String(a?.name || a?.id || '').localeCompare(String(b?.name || b?.id || ''), 'zh-CN'));
+  }
+  return arr;
+}
+
+function resolveMarketIconTone(id = '') {
+  const s = String(id || '');
+  let h = 0;
+  for (let i = 0; i < s.length; i += 1) h = ((h * 31) + s.charCodeAt(i)) >>> 0;
+  return String(h % 6);
+}
+
+function renderMarketIconInner(item, iconObj) {
+  const rawIcon = String(item?.icon || '').trim();
+  if (/^https?:\/\/|^data:image\//i.test(rawIcon)) {
+    return `<img class="market-custom-icon-img" src="${esc(rawIcon)}" alt="" loading="lazy">`;
+  }
+  return iconObj?.svg || '';
+}
+
+function renderMarketSkeletonGrid(count = 6) {
+  return `<div class="market-skeleton-grid" aria-hidden="true">${Array.from({ length: count }, () => '<div class="market-skeleton-card"><div class="market-sk-head"><div class="market-sk-ico"></div><div class="market-sk-lines"><div class="skeleton-line is-mid"></div><div class="skeleton-line is-short"></div></div></div><div class="skeleton-line is-full"></div><div class="skeleton-line is-short"></div></div>').join('')}</div>`;
+}
+
+function resolveMarketMicroTag(item) {
+  const hay = `${item?.name || ''} ${item?.description || ''} ${(item?.tags || []).join(' ')}`.toLowerCase();
+  if (/0-token|零\s*token|零消耗|纯本地/.test(hay)) return '0-Token';
+  if (item?.installed && item?.update) return `v${item.version || ''}`;
+  const dl = getMarketItemDownloads(item);
+  if (dl > 0) return `↓ ${formatMarketDownloads(dl)}`;
+  if (item?.capsuleLabel) return '含面板';
+  return '免费扩展';
+}
+
+function renderMarketEditorialCard(item, eyebrow) {
+  const id = esc(item.id);
+  const icon = resolveMarketPluginVisualIcon(item, 'puzzle');
+  const tone = resolveMarketIconTone(item.id);
+  const isHi = Boolean(marketHighlightPluginId && marketHighlightPluginId === item.id);
+  const btn = item.blocked ? `<span class="meta err">${esc(item.blocked)}</span>`
+    : (!item.installed ? `<button type="button" class="small primary market-get-pill" data-mkt-install="${id}"${marketBusy ? ' disabled' : ''}>获取</button>`
+      : (item.update ? `<button type="button" class="small primary market-get-pill" data-mkt-install="${id}"${marketBusy ? ' disabled' : ''}>更新</button>`
+        : `<button type="button" class="small primary market-get-pill" data-mkt-open-capsule="ext:${id}">打开</button>`));
+  const bannerUrl = typeof item?.banner === 'string' && /^(https?:\/\/|data:image\/)/i.test(item.banner.trim()) ? item.banner.trim() : '';
+  const stageVisual = bannerUrl
+    ? `<img class="market-editorial-banner-img" src="${esc(bannerUrl)}" alt="" loading="lazy">`
+    : `<div class="market-stage-ring" aria-hidden="true"></div><div class="market-stage-plinth" aria-hidden="true"></div><div class="market-stage-icon" data-mkt-icon="${esc(icon.key)}" data-mkt-tone="${tone}" aria-hidden="true">${renderMarketIconInner(item, icon)}</div>`;
+  const subText = String(item.description || '一键安装即自动挂载至侧边栏胶囊').replace(/\s+/g, ' ').trim();
+  const metaText = `${esc(item.moduleLabel || '精选扩展')}${item.author ? ` · ${esc(item.author)}` : ''}`;
+  return `<article class="market-editorial-card${isHi ? ' is-highlighted' : ''}" data-mkt-card-id="${id}" data-mkt-detail-id="${id}" tabindex="0" role="group" aria-label="${esc(item.name)}">
+    <div class="market-editorial-head">
+      <span class="market-editorial-eyebrow">${esc(eyebrow)}</span>
+      <h3 class="market-editorial-title">${esc(item.name)}</h3>
+      <p class="market-editorial-sub">${esc(subText)}</p>
+    </div>
+    <div class="market-editorial-stage" data-mkt-tone="${tone}">
+      <div class="market-stage-canvas">${stageVisual}</div>
+      <div class="market-editorial-dock">
+        <div class="market-hero-mini-icon" data-mkt-icon="${esc(icon.key)}" data-mkt-tone="${tone}" aria-hidden="true">${renderMarketIconInner(item, icon)}</div>
+        <div class="market-hero-mini-info"><strong>${esc(item.name)}</strong><span>${metaText}</span></div>
+        <div class="market-card-foot market-chart-cta">${btn}<span class="market-cta-micro">${esc(resolveMarketMicroTag(item))}</span></div>
+      </div>
+    </div>
+  </article>`;
+}
+
+function renderMarketChartRow(item, rank) {
+  const id = esc(item.id);
+  const icon = resolveMarketPluginVisualIcon(item, 'puzzle');
+  const tone = resolveMarketIconTone(item.id);
+  const sub = String(item.description || item.moduleLabel || '管理与运维').replace(/\s+/g, ' ').trim();
+  const btn = item.blocked ? `<span class="meta err">${esc(item.blocked)}</span>`
+    : (!item.installed ? `<button type="button" class="small primary market-get-pill" data-mkt-install="${id}"${marketBusy ? ' disabled' : ''}>获取</button>`
+      : (item.update ? `<button type="button" class="small primary market-get-pill" data-mkt-install="${id}"${marketBusy ? ' disabled' : ''}>更新</button>`
+        : `<button type="button" class="small primary market-get-pill" data-mkt-open-capsule="ext:${id}">打开</button>`));
+  return `<div class="market-chart-row" data-mkt-card-id="${id}" data-mkt-detail-id="${id}"><div class="market-chart-icon" data-mkt-icon="${esc(icon.key)}" data-mkt-tone="${tone}" aria-hidden="true">${renderMarketIconInner(item, icon)}</div><span class="market-chart-rank${rank <= 3 ? ` is-top-${rank}` : ''}">${rank}</span><div class="market-chart-info"><strong class="market-chart-name">${esc(item.name)}</strong><span class="market-chart-sub">${esc(sub)}</span></div><div class="market-card-foot market-chart-cta">${btn}<span class="market-cta-micro">${esc(resolveMarketMicroTag(item))}</span></div></div>`;
+}
+
+function summarizeMarketCapabilities(item) {
+  const caps = Array.isArray(item?.capabilityDetails) ? item.capabilityDetails : [];
+  if (!caps.length) {
+    return {
+      risk: 'safe',
+      count: 0,
+      html: `<span class="market-cap-chip is-safe">${MKT_ICO.shield}无敏感权限</span>`,
+      list: [],
+    };
+  }
+  const rank = { high: 3, medium: 2, low: 1 };
+  let topRisk = 'low';
+  for (const c of caps) {
+    const r = String(c?.risk || 'medium');
+    if ((rank[r] || 0) > (rank[topRisk] || 0)) topRisk = r;
+  }
+  const tip = caps.map((c) => `${c.label || c.id}${c.description ? `：${c.description}` : ''}`).join('\n');
+  const label = caps.length === 1
+    ? esc(caps[0].label || caps[0].id)
+    : `需 ${caps.length} 项权限`;
+  return {
+    risk: topRisk,
+    count: caps.length,
+    html: `<span class="market-cap-chip is-${esc(topRisk)}" title="${esc(tip)}">${label}</span>`,
+    list: caps,
+  };
+}
+
+function renderMarketCard(item, { showPublish = false, rank = 0 } = {}) {
+  const id = esc(item.id);
+  const capSummary = summarizeMarketCapabilities(item);
+  const rankBadge = rank > 0 ? `<span class="market-rank-badge${rank <= 3 ? ` is-top-${rank}` : ''}" aria-label="第 ${rank} 名">${rank}</span>` : '';
+
+  // 仅异常/撤回/本地同名显示状态小标，常规状态直接由右下角唯一主按钮表达，消除色彩噪声
+  let alertPill = '';
   if (item.revokedReason) {
-    statusPill = `<span class="pill r" title="${esc(item.revokedReason)}">已撤回</span>`;
+    alertPill = `<span class="pill r" title="${esc(item.revokedReason)}">已撤回</span>`;
   } else if (item.foreign) {
-    statusPill = '<span class="pill y">本地同名</span>';
-  } else if (item.installed) {
-    statusPill = item.installedLoadFailed
-      ? '<span class="pill r">加载异常</span>'
-      : (item.installedEnabled ? `<span class="pill g">已启用 v${esc(item.installed)}</span>` : `<span class="pill y">已停用 v${esc(item.installed)}</span>`);
+    alertPill = '<span class="pill y">本地同名</span>';
+  } else if (item.installed && item.installedLoadFailed) {
+    alertPill = '<span class="pill r">加载异常</span>';
+  } else if (item.installed && !item.installedEnabled) {
+    alertPill = '<span class="pill y">已停用</span>';
   }
 
-  // Tahoe HIG 单主动作层级：每张卡片底栏最多 1 个 .primary 按钮并固定压轴居右
+  // Tahoe HIG 单主动作层级：卡片底栏最多 1 个 .primary 按钮并固定压轴居右，次要操作收进详情抽屉
   const actions = [];
   if (item.foreign) {
-    actions.push('<span class="meta">本地已安装同名扩展，不会被远端覆盖</span>');
-    if (isPublishablePluginItem(item)) {
-      actions.push(`<button type="button" class="small" data-mkt-publish="${id}">${MKT_ICO.send}提交 MOD</button>`);
-    }
-    actions.push(`<button type="button" class="small primary" data-mkt-open-capsule="ext:${id}">打开</button>`);
+    actions.push(`<button type="button" class="small primary market-get-pill" data-mkt-open-capsule="ext:${id}">打开</button>`);
   } else if (item.blocked) {
     actions.push(`<span class="meta err">${esc(item.blocked)}</span>`);
   } else if (!item.installed) {
-    actions.push(`<button type="button" class="small primary" data-mkt-install="${id}"${marketBusy ? ' disabled' : ''}>${MKT_ICO.download}获取</button>`);
+    actions.push(`<button type="button" class="small primary market-get-pill" data-mkt-install="${id}"${marketBusy ? ' disabled' : ''}>获取</button>`);
   } else if (item.update) {
-    if (showPublish && isPublishablePluginItem(item)) {
-      actions.push(`<button type="button" class="small" data-mkt-publish="${id}">${MKT_ICO.send}提交 MOD</button>`);
-    }
-    actions.push(`<button type="button" class="small" data-mkt-open-capsule="ext:${id}">打开</button>`);
-    actions.push(`<button type="button" class="small primary" data-mkt-install="${id}"${marketBusy ? ' disabled' : ''}>${MKT_ICO.upgrade}升级 v${esc(item.version)}</button>`);
+    actions.push(`<button type="button" class="small primary market-get-pill" data-mkt-install="${id}"${marketBusy ? ' disabled' : ''}>更新</button>`);
+  } else if (!item.installedEnabled) {
+    actions.push(`<button type="button" class="small" data-mkt-toggle="${id}" data-next="1"${marketBusy ? ' disabled' : ''}>启用</button>`);
+    actions.push(`<button type="button" class="small primary market-get-pill" data-mkt-open-capsule="ext:${id}">打开</button>`);
   } else {
     if (showPublish && isPublishablePluginItem(item)) {
       actions.push(`<button type="button" class="small" data-mkt-publish="${id}">${MKT_ICO.send}提交 MOD</button>`);
     }
-    if (!item.installedEnabled) {
-      actions.push(`<button type="button" class="small" data-mkt-toggle="${id}" data-next="1"${marketBusy ? ' disabled' : ''}>启用</button>`);
-    }
-    actions.push(`<button type="button" class="small primary" data-mkt-open-capsule="ext:${id}">打开</button>`);
+    actions.push(`<button type="button" class="small primary market-get-pill" data-mkt-open-capsule="ext:${id}">打开</button>`);
   }
 
+  const subText = String(item.description || [item.moduleLabel || '管理与运维', item.author || ''].filter(Boolean).join(' · ')).replace(/\s+/g, ' ').trim();
   const isHighlighted = Boolean(marketHighlightPluginId && marketHighlightPluginId === item.id);
   const cardIcon = resolveMarketPluginVisualIcon(item, 'puzzle');
-  return `<article class="market-card${item.installed ? ' is-installed' : ''}${isHighlighted ? ' is-highlighted' : ''}" data-mkt-card-id="${id}">
-    <div class="market-card-head">
-      <div class="market-card-icon" data-mkt-icon="${esc(cardIcon.key)}" aria-hidden="true">${cardIcon.svg}</div>
-      <div class="market-card-info">
-        <div class="market-card-title-row">
-          <strong class="market-card-title">${esc(item.name)}</strong>
-          <span class="meta">v${esc(item.version)}</span>
-          ${statusPill}
-        </div>
-        <div class="market-card-sub-row">
-          <span class="pill b">${esc(item.moduleLabel || '管理与运维')}</span>
-          ${capsulePill}
-          <code class="market-card-id">${id}</code>
-        </div>
+  const tone = resolveMarketIconTone(item.id);
+  const microTag = resolveMarketMicroTag(item);
+  return `<article class="market-card is-store-row${item.installed ? ' is-installed' : ''}${isHighlighted ? ' is-highlighted' : ''}" data-mkt-card-id="${id}" data-mkt-detail-id="${id}" tabindex="0" role="group" aria-label="${esc(item.name)}">
+    <div class="market-card-icon" data-mkt-icon="${esc(cardIcon.key)}" data-mkt-tone="${tone}" aria-hidden="true">${renderMarketIconInner(item, cardIcon)}</div>
+    <div class="market-card-info">
+      <div class="market-card-title-row">
+        ${rankBadge}<strong class="market-card-title">${esc(item.name)}</strong>
+        ${alertPill}
+      </div>
+      <div class="market-card-sub-row">
+        <span class="market-card-subline">${esc(subText)}</span>
       </div>
     </div>
-    <div class="market-card-desc">${esc(item.description || '')}</div>
-    <div class="market-card-meta">
-      ${capHtml}
-      ${tagsHtml}
-      ${item.author ? `<span class="meta">作者：${esc(item.author)}</span>` : ''}
+    <div class="market-card-foot">
+      <span class="market-foot-actions">${actions.join('')}</span>
+      <span class="market-cta-micro">${esc(microTag)}</span>
     </div>
-    <div class="market-card-foot">${actions.join('')}</div>
   </article>`;
 }
 
@@ -870,7 +1208,7 @@ function renderLocalExtCard(ext) {
   const localIcon = resolveMarketPluginVisualIcon({ ...ext, source: 'local' }, 'terminal');
   const stateBadge = ext.loadFailed
     ? '<span class="pill r">加载失败</span>'
-    : (ext.enabled ? '<span class="pill g">已启用</span>' : '<span class="pill y">已停用</span>');
+    : (ext.enabled ? '' : '<span class="pill y">已停用</span>');
   const enableBtn = !ext.enabled
     ? `<button type="button" class="small" data-mkt-toggle="${id}" data-next="1"${marketBusy ? ' disabled' : ''}>启用</button>`
     : '';
@@ -878,30 +1216,77 @@ function renderLocalExtCard(ext) {
     ? `<button type="button" class="small" data-mkt-publish="${id}"${marketBusy ? ' disabled' : ''}>${MKT_ICO.send}提交 MOD</button>`
     : '';
   const isHighlighted = Boolean(marketHighlightPluginId && marketHighlightPluginId === ext.id);
-  return `<article class="market-card is-installed${isHighlighted ? ' is-highlighted' : ''}" data-mkt-card-id="${id}">
+  return `<article class="market-card is-installed${isHighlighted ? ' is-highlighted' : ''}" data-mkt-card-id="${id}" data-mkt-detail-id="${id}" data-mkt-detail-local="1">
     <div class="market-card-head">
       <div class="market-card-icon" data-mkt-icon="${esc(localIcon.key)}" aria-hidden="true">${localIcon.svg}</div>
       <div class="market-card-info">
         <div class="market-card-title-row">
           <strong class="market-card-title">${esc(ext.name)}</strong>
-          <span class="meta">v${esc(ext.version || '1.0.0')}</span>
-          <span class="pill">本地安装</span>
           ${stateBadge}
         </div>
         <div class="market-card-sub-row">
-          <span class="pill b">${esc(ext.moduleLabel || '管理与运维')}</span>
-          <code class="market-card-id">${id}</code>
+          <span class="market-card-subline">${esc(ext.moduleLabel || '管理与运维')} · 本地安装</span>
         </div>
       </div>
     </div>
-    <div class="market-card-desc">${esc(ext.description || ext.fileName || '')}</div>
+    <div class="market-card-desc">${esc(ext.description || ext.fileName || '本地自有扩展')}</div>
     <div class="market-card-foot">
-      <button type="button" class="small is-subtle-danger" data-mkt-remove-local="${id}"${marketBusy ? ' disabled' : ''}>卸载</button>
-      ${publishBtn}
-      ${enableBtn}
-      <button type="button" class="small primary" data-mkt-open-capsule="ext:${id}">打开</button>
+      <span class="market-foot-meta">
+        <span class="market-foot-ver">v${esc(ext.version || '1.0.0')}</span>
+      </span>
+      <span class="market-foot-actions">
+        <button type="button" class="small is-subtle-danger" data-mkt-remove-local="${id}"${marketBusy ? ' disabled' : ''}>卸载</button>
+        ${publishBtn}
+        ${enableBtn}
+        <button type="button" class="small primary" data-mkt-open-capsule="ext:${id}">打开</button>
+      </span>
     </div>
   </article>`;
+}
+
+function renderInstalledCompactRow(entry, { isLocal = false } = {}) {
+  const id = esc(entry.id);
+  const enabled = isLocal ? Boolean(entry.enabled) : Boolean(entry.installedEnabled);
+  const failed = isLocal ? Boolean(entry.loadFailed) : Boolean(entry.installedLoadFailed);
+  const ver = isLocal ? (entry.version || '1.0.0') : (entry.installed || entry.version || '1.0.0');
+  const icon = resolveMarketPluginVisualIcon(isLocal ? { ...entry, source: 'local' } : entry, isLocal ? 'terminal' : 'puzzle');
+  const sourceLabel = isLocal ? '本地' : '商店';
+  const statusTag = failed ? '<span class="pill r">加载异常</span>' : (entry.update ? `<span class="pill b">可升级 v${esc(entry.version)}</span>` : '');
+  const primaryBtn = (!isLocal && entry.update)
+    ? `<button type="button" class="small primary" data-mkt-install="${id}"${marketBusy ? ' disabled' : ''}>${MKT_ICO.upgrade}更新</button>`
+    : `<button type="button" class="small primary" data-mkt-open-capsule="ext:${id}">打开</button>`;
+  const extraBtns = [];
+  if (isLocal) {
+    extraBtns.push(`<button type="button" class="small is-subtle-danger" data-mkt-remove-local="${id}"${marketBusy ? ' disabled' : ''}>卸载</button>`);
+  }
+  if (isPublishablePluginItem(entry)) {
+    extraBtns.push(`<button type="button" class="small" data-mkt-publish="${id}"${marketBusy ? ' disabled' : ''}>提交 MOD</button>`);
+  }
+  return `<div class="market-installed-row" data-mkt-card-id="${id}" data-mkt-detail-id="${id}"${isLocal ? ' data-mkt-detail-local="1"' : ''}>
+    <div class="market-row-icon" data-mkt-icon="${esc(icon.key)}" data-mkt-tone="${resolveMarketIconTone(entry.id)}" aria-hidden="true">${renderMarketIconInner(entry, icon)}</div>
+    <div class="market-row-main">
+      <div class="market-row-title-line">
+        <strong class="market-row-name">${esc(entry.name || entry.id)}</strong>
+        <span class="meta">v${esc(ver)} · ${sourceLabel} · ${esc(entry.moduleLabel || '管理与运维')}</span>
+        ${statusTag}
+      </div>
+      <div class="market-row-desc">${esc(entry.description || entry.fileName || '')}</div>
+    </div>
+    <div class="market-card-foot">
+      <label class="v2-switch market-row-switch" title="${enabled ? '停用插件' : '启用插件'}">
+        <input type="checkbox" role="switch" data-mkt-switch="${id}"${enabled ? ' checked' : ''}${marketBusy ? ' disabled' : ''} aria-label="切换 ${esc(entry.name || entry.id)} 启用状态">
+        <span></span>
+      </label>
+      ${extraBtns.join('')}
+      ${primaryBtn}
+    </div>
+  </div>`;
+}
+
+function openMarketDetailDrawer(pluginId, opts = {}) {
+  if (typeof window.__catOpenMarketDetailDrawer === 'function') {
+    window.__catOpenMarketDetailDrawer(pluginId, opts);
+  }
 }
 
 function ensureMarketBodyScaffold(body) {
@@ -931,11 +1316,26 @@ function ensureMarketBodyScaffold(body) {
   searchInput.setAttribute('placeholder', '搜索插件名称、胶囊名、ID 或标签…');
   searchInput.setAttribute('aria-label', '搜索插件');
 
+  const sortSelect = document.createElement('select');
+  sortSelect.id = 'mktSortSelect';
+  sortSelect.className = 'market-sort-select';
+  sortSelect.setAttribute('aria-label', '插件排序方式');
+  sortSelect.innerHTML = '<option value="default">排序：默认分区</option><option value="downloads">排序：按下载量排名</option><option value="updated">排序：最近更新</option><option value="name">排序：名称 A-Z</option>';
+  sortSelect.value = marketSort || 'default';
+  sortSelect.addEventListener('change', () => {
+    marketSort = sortSelect.value || 'default';
+    if (body.__mktScaffold) renderMarketBrowseGrid(body.__mktScaffold);
+  });
+
   const browseGridWrap = document.createElement('div');
   browseGridWrap.id = 'mktBrowseGridWrap';
   browseGridWrap.className = 'market-browse-wrap';
 
-  toolbar.append(chipsEl, searchInput);
+  const controlsEl = document.createElement('div');
+  controlsEl.className = 'market-toolbar-controls';
+  controlsEl.append(sortSelect, searchInput);
+
+  toolbar.append(chipsEl, controlsEl);
   panelBrowse.append(toolbar, browseGridWrap);
 
   const panelInstalled = document.createElement('div');
@@ -974,6 +1374,15 @@ function ensureMarketBodyScaffold(body) {
     body.addEventListener('click', async (ev) => {
       const target = ev?.target;
       if (!target) return;
+
+      const sortBtn = closestDatasetEl(target, body, 'mktSetSort');
+      if (sortBtn) {
+        marketSort = sortBtn.dataset.mktSetSort || 'default';
+        const sel = document.getElementById('mktSortSelect');
+        if (sel) sel.value = marketSort;
+        if (body.__mktScaffold) renderMarketBrowseGrid(body.__mktScaffold);
+        return;
+      }
 
       const modBtn = closestDatasetEl(target, body, 'mktMod');
       if (modBtn) {
@@ -1099,6 +1508,46 @@ function ensureMarketBodyScaffold(body) {
         await refreshAfterMarketChange(r, [r.id]);
         showConsoleToast(`已创建并加载扩展 ${r.id}`);
         setMarketTab('installed', { animate: true });
+        return;
+      }
+
+      const navEl = closestDatasetEl(target, body, 'mktCarouselDir');
+      if (navEl?.dataset?.mktCarouselDir) {
+        const wrap = navEl.closest?.('.market-editorial-wrap');
+        const track = wrap?.querySelector?.('.market-editorial-track');
+        if (track) {
+          const dir = Number(navEl.dataset.mktCarouselDir) || 1;
+          const cardW = track.querySelector('.market-editorial-card')?.offsetWidth || 420;
+          track.scrollBy({ left: dir * (cardW + 18) * 2, behavior: 'smooth' });
+        }
+        return;
+      }
+
+      // 点击卡片或已安装行空白处打开右侧详情抽屉（排除按钮/开关/链接点击）
+      if (!target.closest?.('button, input, label, select, a')) {
+        const detailHost = closestDatasetEl(target, body, 'mktDetailId');
+        if (detailHost?.dataset?.mktDetailId) {
+          openMarketDetailDrawer(detailHost.dataset.mktDetailId, { isLocal: detailHost.dataset.mktDetailLocal === '1' });
+        }
+      }
+    });
+    body.addEventListener('change', async (ev) => {
+      const sw = ev?.target?.closest?.('input[data-mkt-switch]');
+      if (!sw || sw.disabled) return;
+      const id = sw.dataset.mktSwitch;
+      const enabled = Boolean(sw.checked);
+      sw.disabled = true;
+      try {
+        const r = await api('/api/extensions/toggle', 'POST', { id, enabled });
+        if (r?.ok) {
+          await refreshAfterMarketChange(r, [id]);
+          showConsoleToast(`扩展 ${id} 已${enabled ? '启用' : '停用'}`);
+        } else {
+          sw.checked = !enabled;
+          await uiAlert(r?.error || '操作失败');
+        }
+      } finally {
+        sw.disabled = false;
       }
     });
   }
@@ -1150,13 +1599,29 @@ function ensureMarketModuleChipsMounted(chipsEl) {
   return chipsEl;
 }
 
+function isMarketZeroTokenItem(it) {
+  const hay = `${it?.name || ''} ${it?.description || ''} ${(it?.tags || []).join(' ')}`.toLowerCase();
+  return /0-token|零\s*token|零消耗|纯本地/.test(hay);
+}
+
+function syncMarketSectionHeading() {
+  const h2 = document.getElementById('marketSectionTitle');
+  if (!h2) return;
+  if (marketTab === 'installed') h2.textContent = '更新与已安装';
+  else if (marketTab === 'source') h2.textContent = '源与开发';
+  else if (marketFilterMod === '__zero_token__') h2.textContent = '0-Token 省流';
+  else h2.textContent = '探索';
+}
+
 function renderMarketBrowseChips(sc, { animate = false } = {}) {
   const chipsEl = sc?.chipsEl;
   if (!chipsEl) return;
   const allItems = Array.isArray(marketState?.list) ? marketState.list : [];
+  const zeroCount = allItems.filter(isMarketZeroTokenItem).length;
   const mods = getMarketModulesMeta();
   const specs = [
     { id: '', label: `全部 (${allItems.length})` },
+    ...(zeroCount > 0 ? [{ id: '__zero_token__', label: `0-Token (${zeroCount})` }] : []),
     ...mods.map((m) => ({
       id: String(m.id || ''),
       label: `${m.label} (${marketState?.byModuleCounts?.[m.id]?.total || 0})`,
@@ -1204,22 +1669,105 @@ function renderMarketBrowseGrid(sc) {
   if (!marketState) {
     const emptyHtml = marketLoadError
       ? renderMarketEmptyState({ icon: 'shield', title: '读取插件商店失败', hint: marketLoadError, compact: true })
-      : renderMarketEmptyState({ icon: 'clock', title: '正在同步插件商店索引…', hint: '正在读取精选扩展目录与本地安装状态', compact: true });
+      : renderMarketSkeletonGrid(6);
     patchMarketHtml(sc.browseGridWrap, emptyHtml);
     return;
   }
   const allItems = Array.isArray(marketState.list) ? marketState.list : [];
   const q = marketQuery.trim().toLowerCase();
+  syncMarketSectionHeading();
   const filtered = allItems.filter((it) => {
-    if (marketFilterMod && it.module !== marketFilterMod) return false;
+    if (marketFilterMod === '__zero_token__') {
+      if (!isMarketZeroTokenItem(it)) return false;
+    } else if (marketFilterMod && it.module !== marketFilterMod) {
+      return false;
+    }
     if (!q) return true;
     const hay = `${it.id} ${it.name} ${it.description} ${(it.tags || []).join(' ')} ${it.moduleLabel} ${it.capsuleLabel || ''}`.toLowerCase();
     return hay.includes(q);
   });
-  const html = filtered.length
-    ? `<div class="market-grid">${filtered.map((it) => renderMarketCard(it)).join('')}</div>`
-    : renderMarketEmptyState({ icon: 'sparkle', title: '没有匹配的插件', hint: '尝试切换模块筛选或清空搜索关键词', compact: true });
+  let html = '';
+  if (!filtered.length) {
+    html = renderMarketEmptyState({ icon: 'sparkle', title: '没有匹配的插件', hint: '尝试切换模块筛选或清空搜索关键词', compact: true });
+  } else if (!marketFilterMod && !q && (!marketSort || marketSort === 'default')) {
+    // 精选浏览模式：Mac App Store 双卡巨幅舞台海报轮播 + 纵向 1-2-3 排行 + 有可用更新 + 无边框三列分区
+    const sections = [];
+    const pinnedIds = ['hakimi-autostart-launcher', 'anti-prompt-injector', 'hakimi-qq-call', 'media-parser'];
+    const featuredList = filtered.filter((it) => it.featured === true && !it.blocked);
+    const heroPool = featuredList.length >= 3 ? featuredList : (filtered.filter((it) => !it.blocked).length ? filtered.filter((it) => !it.blocked) : filtered);
+    if (heroPool.length) {
+      const editorialItems = [];
+      const picked = new Set();
+      for (const pid of pinnedIds) {
+        const hit = filtered.find((it) => it.id === pid && !it.blocked);
+        if (hit && !picked.has(hit.id)) {
+          picked.add(hit.id);
+          editorialItems.push(hit);
+        }
+      }
+      const startIdx = Math.floor(Date.now() / 3600000) % heroPool.length;
+      for (let i = 0; i < heroPool.length && editorialItems.length < 4; i++) {
+        const cand = heroPool[(startIdx + i) % heroPool.length];
+        if (!picked.has(cand.id)) {
+          picked.add(cand.id);
+          editorialItems.push(cand);
+        }
+      }
+      const eyebrows = ['编辑精选', '安全必装', '重磅推荐', '0-Token 热门'];
+      sections.push(`<div class="market-editorial-wrap"><button type="button" class="market-edge-arrow is-prev" data-mkt-carousel-dir="-1" aria-label="向左滑动精选海报"><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg></button><div class="market-editorial-track" role="region" aria-label="精选推荐海报">${editorialItems.map((it, idx) => renderMarketEditorialCard(it, eyebrows[idx] || '精选扩展')).join('')}</div><button type="button" class="market-edge-arrow is-next" data-mkt-carousel-dir="1" aria-label="向右滑动精选海报"><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg></button></div>`);
+    }
+    const topRanked = sortMarketItems(filtered, 'downloads').slice(0, 9);
+    if (topRanked.length) {
+      sections.push(`<div class="market-section"><div class="market-section-head"><h3>热门下载排行</h3><button type="button" class="text-button" data-mkt-set-sort="downloads">查看全部 →</button></div><div class="market-chart-grid is-top9">${topRanked.map((it, idx) => renderMarketChartRow(it, idx + 1)).join('')}</div></div>`);
+    }
+    const updatable = filtered.filter((it) => Boolean(it.installed && it.update));
+    if (updatable.length) {
+      sections.push(`<div class="market-section">
+        <div class="market-section-head"><h3>有可用更新</h3><span class="meta">${updatable.length} 个</span></div>
+        <div class="market-grid">${updatable.map((it) => renderMarketCard(it)).join('')}</div>
+      </div>`);
+    }
+    const mods = getMarketModulesMeta();
+    const seenIds = new Set(updatable.map((it) => it.id));
+    for (const m of mods) {
+      const groupItems = filtered.filter((it) => !seenIds.has(it.id) && it.module === m.id);
+      if (!groupItems.length) continue;
+      groupItems.forEach((it) => seenIds.add(it.id));
+      sections.push(`<div class="market-section">
+        <div class="market-section-head"><h3>${esc(m.label)}</h3><span class="meta">${groupItems.length} 个</span></div>
+        <div class="market-grid">${groupItems.map((it) => renderMarketCard(it)).join('')}</div>
+      </div>`);
+    }
+    const rest = filtered.filter((it) => !seenIds.has(it.id));
+    if (rest.length) {
+      sections.push(`<div class="market-section">
+        <div class="market-section-head"><h3>更多扩展</h3><span class="meta">${rest.length} 个</span></div>
+        <div class="market-grid">${rest.map((it) => renderMarketCard(it)).join('')}</div>
+      </div>`);
+    }
+    html = sections.join('');
+  } else {
+    const ordered = sortMarketItems(filtered, marketSort || 'default');
+    html = marketSort === 'downloads'
+      ? `<div class="market-section"><div class="market-section-head"><h3>完整下载排行榜</h3><span class="meta">共 ${ordered.length} 个插件</span></div><div class="market-chart-grid">${ordered.map((it, idx) => renderMarketChartRow(it, idx + 1)).join('')}</div></div>`
+      : `<div class="market-grid">${ordered.map((it) => renderMarketCard(it)).join('')}</div>`;
+  }
   patchMarketHtml(sc.browseGridWrap, html);
+}
+
+function renderHookDiagnostics(items) {
+  if (!items?.length) return '';
+  const names = { onMessage:'消息', onBeforeWake:'唤醒前', onAfterReply:'回复后', onTick:'后台任务', onMessageSummary:'消息摘要' };
+  const now = Date.now();
+  const rows = items.map(({id, hookHealth:h, tickHealth:t}) => {
+    const until = Math.max(h?.slowRetryAt || 0, t?.retryAt || 0);
+    const stages = (h?.stages || []).map(s => esc(names[s.name] || '其他') + ' ' + Number(s.p50) + ' / ' + Number(s.p95) + '（' + Number(s.count) + ' 次）');
+    return '<tr><td>' + esc(id) + '</td><td>' + (stages.join('<br>') || '—') + '</td><td>'
+      + (Number(h?.slowCount) || 0) + ' / ' + (Number(h?.timeouts) || 0) + '</td><td>'
+      + (until > now ? '后台冷却剩余 ' + Math.ceil((until-now)/1000) + ' 秒' : '无冷却') + '</td></tr>';
+  });
+  return '<details><summary>逐插件钩子耗时与冷却状态</summary><div style="overflow:auto"><table><thead><tr><th>插件</th><th>最近 128 次内 P50 / P95（ms）</th><th>累计慢调用 / 超时</th><th>刷新时状态</th></tr></thead><tbody>'
+    + rows.join('') + '</tbody></table></div></details>';
 }
 
 function renderPluginDiagnostics(stats) {
@@ -1255,6 +1803,16 @@ function renderPluginDiagnostics(stats) {
   </section>`;
 }
 
+function renderExtensionSchedulerCard(){
+  const s=getExtSched(),al=s.allowedExtensions||[],as=new Set(al),im=window.__installedExtensionsMap;
+  const te=im instanceof Map?[...im.values()].filter((e)=>e?.hooks?.includes('onTick')):[];
+  const st=al.filter((id)=>!te.some((e)=>e.id===id));
+  if(!te.length&&!st.length)return '';
+  const chip=(id,lb,ck)=>`<label class="apple-check-chip"><input type="checkbox" data-ext-sched-item="${esc(id)}"${ck?' checked':''}><span>${esc(lb)}</span></label>`;
+  const ch=[...te.map((e)=>chip(e.id,e.capsuleLabel||e.name||e.id,as.has(e.id))),...st.map((id)=>chip(id,`${id}（失效）`,1))].join('');
+  return `<section class="market-diagnostics" data-ext-scheduler-card="1"><div class="row" style="justify-content:space-between;flex-wrap:wrap"><div class="row"><strong>定时调度</strong><span class="pill ${s.enabled?'g':'y'}">${s.enabled?'已开启':'已关闭'}</span></div><button type="button" class="small${s.enabled?'':' primary'}" data-ext-sched-master="1" data-sched-next="${s.enabled?0:1}">${s.enabled?'关闭':'开启'}总开关</button></div><div class="meta u-mt-4">白名单可推主人私聊纯文本（2次/时·6次/天·上限${s.maxAllowed||8}·即时生效）</div><div class="row u-mt-8" style="gap:8px;flex-wrap:wrap">${ch}</div></section>`;
+}
+
 function renderMarketInstalledPanel(sc) {
   if (!sc?.panelInstalled) return;
   if (!marketState) {
@@ -1266,23 +1824,31 @@ function renderMarketInstalledPanel(sc) {
   }
   const allItems = Array.isArray(marketState.list) ? marketState.list : [];
   const mktInstalled = allItems.filter((it) => Boolean(it.installed));
+  const updatable = mktInstalled.filter((it) => Boolean(it.update));
+  const upToDate = mktInstalled.filter((it) => !it.update);
   const localExts = Array.isArray(marketState.localExtensions) ? marketState.localExtensions : [];
+  syncMarketSectionHeading();
   const htmlParts = [
     renderPluginDiagnostics(marketState.stats),
+    renderHookDiagnostics(marketState.stats?.hookDiagnostics),
+    renderExtensionSchedulerCard(),
     `<div class="row" style="justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
-      <div class="meta">商店已装：<b>${mktInstalled.length}</b> 个 · 本地自有扩展：<b>${localExts.length}</b> 个</div>
+      <div class="meta">商店已装：<b>${mktInstalled.length}</b> 个${updatable.length ? `（<b>${updatable.length}</b> 个待更新）` : ''} · 本地自有扩展：<b>${localExts.length}</b> 个</div>
       <div class="row" style="gap:8px;flex-wrap:wrap">
         <button type="button" class="small" data-mkt-open-local-modal="1">${MKT_ICO.upload}本地安装自有插件</button>
         <button type="button" class="small" data-mkt-open-publish-hub="1">${MKT_ICO.send}打包提交到 GitHub MOD 仓库</button>
       </div>
     </div>`,
   ];
-  if (mktInstalled.length || localExts.length) {
-    htmlParts.push(`<div class="market-grid">
-      ${localExts.map((ext) => renderLocalExtCard(ext)).join('')}
-      ${mktInstalled.map((it) => renderMarketCard(it, { showPublish: true })).join('')}
-    </div>`);
-  } else {
+  if (updatable.length) {
+    htmlParts.push(`<div class="market-section"><div class="market-section-head"><h3>待更新 (${updatable.length})</h3><button type="button" class="text-button" data-mkt-update-all-inline="1">全部更新 →</button></div><div class="market-installed-list">${updatable.map((it) => renderInstalledCompactRow(it, { isLocal: false })).join('')}</div></div>`);
+  }
+  if (upToDate.length || localExts.length) {
+    htmlParts.push(`<div class="market-section"><div class="market-section-head"><h3>已安装 (${upToDate.length + localExts.length})</h3><span class="meta">直接拨动开关启停扩展</span></div><div class="market-installed-list">
+      ${localExts.map((ext) => renderInstalledCompactRow(ext, { isLocal: true })).join('')}
+      ${upToDate.map((it) => renderInstalledCompactRow(it, { isLocal: false })).join('')}
+    </div></div>`);
+  } else if (!updatable.length) {
     htmlParts.push(renderMarketEmptyState({
       icon: 'tray',
       title: '尚未安装任何扩展插件',
@@ -1291,6 +1857,14 @@ function renderMarketInstalledPanel(sc) {
     }));
   }
   patchMarketHtml(sc.panelInstalled, htmlParts.join(''));
+  sc.panelInstalled.querySelector?.('[data-mkt-update-all-inline]')?.addEventListener('click', () => {
+    void updateAllMarketExtensions();
+  });
+  const mb=sc.panelInstalled.querySelector?.('[data-ext-sched-master]');
+  if(mb)mb.onclick=()=>{const en=mb.dataset.schedNext==='1';return saveExtSched(mb,{enabled:en},()=>renderMarketInstalledPanel(sc),`调度已${en?'开启':'关闭'}`);};
+  for(const c of sc.panelInstalled.querySelectorAll?.('[data-ext-sched-item]')||[]){
+    c.onchange=()=>{const id=c.dataset.extSchedItem,a=!!c.checked;return saveExtSched(c,{id,allowed:a},()=>renderMarketInstalledPanel(sc),`已${a?'授权':'取消'} ${id}`,()=>{c.checked=!a;});};
+  }
   const refresh = sc.panelInstalled.querySelector?.('[data-refresh-diagnostics]');
   if (refresh) refresh.onclick = async () => {
     const snapshot = marketState;
@@ -1300,6 +1874,7 @@ function renderMarketInstalledPanel(sc) {
       if (snapshot !== marketState) return;
       if (!result?.ok) throw new Error(result?.error || '刷新诊断失败');
       snapshot.stats = result.stats;
+      setExtSched(result.scheduler);
       renderMarketInstalledPanel(sc);
     } catch (err) {
       showConsoleToast(err.message);
@@ -1307,10 +1882,12 @@ function renderMarketInstalledPanel(sc) {
       refresh.disabled = false;
     }
   };
+  if(window.__installedExtensionsMap?.size)loadExtSched(()=>{if(currentConsolePage==='market')renderMarketInstalledPanel(sc);});
 }
 
 function renderMarketSourcePanel(sc) {
   if (!sc?.panelSource) return;
+  syncMarketSectionHeading();
   const cfg = marketState?.sourceInfo || {};
   const mods = getMarketModulesMeta();
   const sig = JSON.stringify([
@@ -1616,24 +2193,37 @@ async function runMarketOperation(operation) {
   }
 }
 
+function setMarketInstallSpinning(id, spinning) {
+  if (!id || typeof document === 'undefined') return;
+  for (const btn of document.querySelectorAll(`[data-mkt-install="${cssAttrEsc(id)}"]`)) {
+    btn.classList.toggle('is-installing', Boolean(spinning));
+    btn.setAttribute('aria-busy', spinning ? 'true' : 'false');
+  }
+}
+
 async function installMarketExtension(id) {
-  if (!id) return;
-  await runMarketOperation(async () => {
-    const install = (confirmCapabilities, approvalId) => postMarketWithProgress('/api/extensions/market/install', { id, confirmCapabilities, approvalId });
-    let r = await install(false);
-    if (r?.needConfirm) {
-      const caps = (r.capabilityDetails || []).map((c) => `• ${c.label}：${c.description}`).join('\n');
-      const ok = await uiConfirm(`插件「${r.name || id}」v${r.version} 声明了以下运行权限：\n\n${caps}\n\n确认信任并安装该插件吗？`);
-      if (!ok) return;
-      r = await install(true, r.approvalId);
-    }
-    if (!r?.ok) {
-      await uiAlert(r?.error || r?.message || '安装失败');
-      return;
-    }
-    await refreshAfterMarketChange(r, [id]);
-    showConsoleToast(r.message || `已安装 ${id}`);
-  });
+  if (!id || marketBusy) return;
+  setMarketInstallSpinning(id, true);
+  try {
+    await runMarketOperation(async () => {
+      const install = (confirmCapabilities, approvalId) => postMarketWithProgress('/api/extensions/market/install', { id, confirmCapabilities, approvalId });
+      let r = await install(false);
+      if (r?.needConfirm) {
+        const caps = (r.capabilityDetails || []).map((c) => `• ${c.label}：${c.description}`).join('\n');
+        const ok = await uiConfirm(`插件「${r.name || id}」v${r.version} 声明了以下运行权限：\n\n${caps}\n\n确认信任并安装该插件吗？`);
+        if (!ok) return;
+        r = await install(true, r.approvalId);
+      }
+      if (!r?.ok) {
+        await uiAlert(r?.error || r?.message || '安装失败');
+        return;
+      }
+      await refreshAfterMarketChange(r, [id]);
+      showConsoleToast(r.message || `已安装 ${id}`);
+    });
+  } finally {
+    setMarketInstallSpinning(id, false);
+  }
 }
 
 async function uninstallMarketExtension(id, { purge = false, allowLocal = false } = {}) {
@@ -1807,7 +2397,7 @@ async function installLocalExtension(payload) {
   if (!payload || typeof payload !== 'object') return null;
   let finalResult = null;
   await runMarketOperation(async () => {
-    setLocalInstallStatus('正在校验并准备本地插件包…');
+    setLocalInstallStatus(payload.remoteUrl ? '正在拉取并校验远端 / PR 插件包…' : '正在校验并准备本地插件包…');
     let overwrite = false;
     let approvalId = '';
     let r = await postMarketWithProgress('/api/extensions/market/install-local', {
@@ -1886,430 +2476,9 @@ async function handleBrowserFileInstall(fileRecords) {
   }
 }
 
-// ── GitHub MOD 仓库可视化打包、静态审计与一键提交发布台 ─────────────────────
-
-function downloadBase64Zip(fileName, zipBase64) {
-  const cleanName = String(fileName || 'plugin-package.zip').trim();
-  const b64 = String(zipBase64 || '').trim();
-  if (!b64 || typeof document?.createElement !== 'function') return false;
-  const link = document.createElement('a');
-  let objectUrl = '';
-  try {
-    if (typeof atob === 'function' && typeof Blob === 'function' && typeof URL?.createObjectURL === 'function') {
-      const bin = atob(b64);
-      const bytes = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
-      const blob = new Blob([bytes], { type: 'application/zip' });
-      objectUrl = URL.createObjectURL(blob);
-      link.href = objectUrl;
-    } else {
-      link.href = `data:application/zip;base64,${b64}`;
-    }
-    link.download = cleanName;
-    link.style.display = 'none';
-    document.body?.appendChild?.(link);
-    link.click?.();
-    link.remove?.();
-    if (objectUrl) setTimeout(() => { try { URL.revokeObjectURL(objectUrl); } catch {} }, 10_000);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function updateModPublishAuthUi(cfg, verifiedUser = null) {
-  const badge = document.getElementById('modPubAuthBadge');
-  const clearBtn = document.getElementById('modPubClearTokenBtn');
-  const repoInput = document.getElementById('modPubRepo');
-  const modeSelect = document.getElementById('modPubMode');
-  const hintEl = document.getElementById('modPubAuthHint');
-
-  if (repoInput && cfg?.repo && !repoInput.dataset.userEdited) {
-    repoInput.value = cfg.repo;
-  }
-  if (clearBtn) {
-    clearBtn.hidden = !cfg?.hasSavedToken;
-  }
-  if (!badge) return;
-
-  if (verifiedUser?.ok) {
-    badge.className = 'pill g';
-    badge.textContent = `@${verifiedUser.login}${verifiedUser.canDirectPush ? ' · 可直推维护者' : ' · Fork PR 模式'}`;
-    if (modeSelect && verifiedUser.canDirectPush && !modeSelect.dataset.userEdited) {
-      modeSelect.value = 'direct';
-      upgradeMarketDynamicControls(modeSelect.parentElement || modeSelect);
-    }
-    if (hintEl) {
-      hintEl.textContent = verifiedUser.canDirectPush
-        ? `已认证 @${verifiedUser.login}：拥有 ${verifiedUser.repo} 推送权限，可直接推送到 ${verifiedUser.branch || 'mods-registry'} 立即上架，也可发起 PR。`
-        : `已认证 @${verifiedUser.login}：提交时将自动在你的账号下同步 Fork 并向 ${verifiedUser.repo} (${verifiedUser.branch || 'mods-registry'}) 发起 Pull Request。`;
-    }
-    return;
-  }
-
-  const srcMap = {
-    saved: `已保存 Token (${cfg?.maskedToken || '已就绪'})`,
-    'gh-cli': '已自动识别本机 gh CLI 登录态',
-    env: `已识别环境变量 Token (${cfg?.maskedToken || '已就绪'})`,
-    input: '使用当前输入 Token',
-  };
-  if (cfg?.authConfigured) {
-    badge.className = 'pill g';
-    badge.textContent = srcMap[cfg.authSource] || 'GitHub 凭据已就绪';
-  } else {
-    badge.className = 'pill y';
-    badge.textContent = '未配置 Token（可粘贴或用免 Token 网页投稿）';
-  }
-}
-
-function collectModPublishFormPatch() {
-  const name = document.getElementById('modPubName')?.value?.trim() || '';
-  const version = document.getElementById('modPubVersion')?.value?.trim() || '';
-  const module = document.getElementById('modPubModule')?.value || 'ops';
-  const capsuleLabel = document.getElementById('modPubCapsuleLabel')?.value?.trim() || '';
-  const author = document.getElementById('modPubAuthor')?.value?.trim() || '';
-  const license = document.getElementById('modPubLicense')?.value?.trim() || 'MIT';
-  const tagsRaw = document.getElementById('modPubTags')?.value?.trim() || '';
-  const description = document.getElementById('modPubDesc')?.value?.trim() || '';
-  const tags = tagsRaw
-    ? tagsRaw.split(/[,，]+/).map((t) => t.trim()).filter(Boolean)
-    : [];
-  return {
-    ...(name ? { name } : {}),
-    ...(version ? { version } : {}),
-    module,
-    ...(capsuleLabel ? { capsuleLabel } : {}),
-    ...(author ? { author } : {}),
-    ...(license ? { license } : {}),
-    tags,
-    ...(description ? { description } : {}),
-  };
-}
-
-function populateModPublishForm(entry) {
-  if (!entry) return;
-  const setVal = (id, val) => {
-    const el = document.getElementById(id);
-    if (el) el.value = String(val ?? '');
-  };
-  setVal('modPubName', entry.name || entry.id || '');
-  setVal('modPubVersion', entry.version || '1.0.0');
-  setVal('modPubModule', entry.module || 'ops');
-  setVal('modPubCapsuleLabel', entry.capsuleLabel || entry.name || entry.id || '');
-  setVal('modPubAuthor', entry.author || '');
-  setVal('modPubLicense', entry.license || 'MIT');
-  setVal('modPubTags', Array.isArray(entry.tags) ? entry.tags.join(', ') : '');
-  setVal('modPubDesc', entry.description || '');
-  const modSel = document.getElementById('modPubModule');
-  if (modSel) upgradeMarketDynamicControls(modSel.parentElement || modSel);
-}
-
-function renderModPublishAuditResult(data) {
-  const box = document.getElementById('modPubAuditBox');
-  const fixBtn = document.getElementById('modPubAutoFixBtn');
-  if (!box) return;
-  if (!data?.ok) {
-    box.className = 'mod-audit-box is-warn u-mt-8';
-    box.innerHTML = `<strong>读取插件信息失败：</strong>${esc(data?.error || '未知错误')}`;
-    if (fixBtn) fixBtn.hidden = true;
-    return;
-  }
-  const audit = data.audit || { ok: false, errors: [], warnings: [] };
-  const needFix = Boolean(!audit.ok || audit.canAutoFix || data.wasSingleFile);
-  if (fixBtn) {
-    fixBtn.hidden = !needFix;
-  }
-  const sizeKb = ((Number(data.sizeBytes) || 0) / 1024).toFixed(1);
-  const caps = Array.isArray(data.registryEntry?.capabilities) && data.registryEntry.capabilities.length
-    ? data.registryEntry.capabilities.map((c) => `<code>${esc(c)}</code>`).join(' ')
-    : '<span class="pill g">无敏感权限</span>';
-
-  if (audit.ok && !data.wasSingleFile) {
-    const warnHtml = Array.isArray(audit.warnings) && audit.warnings.length
-      ? `<div class="meta u-mt-4">提示：${audit.warnings.map((w) => esc(w)).join('；')}</div>`
-      : '';
-    box.className = 'mod-audit-box is-ok u-mt-8';
-    box.innerHTML = `<div class="row" style="justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
-        <strong>静态安全与 MOD 仓库规范检查已通过</strong>
-        <span class="meta">包名 <code>${esc(data.zipFileName)}</code> (${sizeKb} KB · ${Array.isArray(data.fileList) ? data.fileList.length : 0} 个文件)</span>
-      </div>
-      <div class="meta u-mt-4">权限声明：${caps} · SHA-256：<code>${esc(String(data.sha256 || '').slice(0, 16))}…</code></div>
-      ${warnHtml}`;
-  } else {
-    const errs = [...(audit.errors || [])];
-    if (data.wasSingleFile) {
-      errs.unshift('当前为单文件 .mjs 脚本，点击右上角「一键补齐规范清单」即可自动升级为包含 extension.json / README.md / LICENSE 的标准目录包');
-    }
-    box.className = 'mod-audit-box is-warn u-mt-8';
-    box.innerHTML = `<strong>待补齐或修复以下项目（提交或导出时勾选自动补齐也可一键处理）：</strong>
-      <ul>${errs.map((e) => `<li>${esc(e)}</li>`).join('')}</ul>`;
-  }
-}
-
-function showModPublishResultBanner(html, isErr = false) {
-  const box = document.getElementById('modPubResultBox');
-  if (!box) return;
-  box.hidden = false;
-  box.className = isErr ? 'mod-pub-result is-err u-mt-10' : 'mod-pub-result u-mt-10';
-  box.innerHTML = html;
-  box.querySelector('[data-mod-pub-refresh-mkt]')?.addEventListener('click', () => {
-    closeModPublishModal();
-    void openExtensionMarket({ tab: 'browse' });
-    void refreshExtensionMarket({ force: true });
-  });
-}
-
-function hideModPublishResultBanner() {
-  const box = document.getElementById('modPubResultBox');
-  if (box) {
-    box.hidden = true;
-    box.innerHTML = '';
-  }
-}
-
-async function inspectModForPublish(extId, { autoFix = false, persistChanges = false, useFormPatch = false } = {}) {
-  ensureMarketVarsInit();
-  const clean = String(extId || modPublishState.currentId || '').trim();
-  if (!clean) return null;
-  modPublishState.currentId = clean;
-  hideModPublishResultBanner();
-  const auditBox = document.getElementById('modPubAuditBox');
-  if (auditBox) {
-    auditBox.className = 'mod-audit-box u-mt-8';
-    auditBox.innerHTML = '<span class="meta">正在对插件执行静态权限、敏感凭据与打包规范检查…</span>';
-  }
-  const patch = useFormPatch ? collectModPublishFormPatch() : null;
-  const r = await api('/api/extensions/market/publish-inspect', 'POST', {
-    id: clean,
-    patch,
-    autoFix,
-    persistChanges,
-  });
-  if (r?.ok) {
-    modPublishState.lastInspected = r;
-    if (!useFormPatch || autoFix) {
-      populateModPublishForm(r.registryEntry);
-    }
-    if (r.publishConfig) {
-      updateModPublishAuthUi(r.publishConfig);
-    }
-    if (r.diskChanged) {
-      await refreshAfterMarketChange(r, [clean]);
-    }
-  }
-  renderModPublishAuditResult(r);
-  return r;
-}
-
-function getPublishableInstalledPlugins() {
-  const all = [...(window.__installedExtensionsMap instanceof Map ? window.__installedExtensionsMap.values() : [])]
-    .filter((ext) => isPublishablePluginItem(ext));
-  all.sort((a, b) => {
-    const aLocal = a.source !== 'market' ? 0 : 1;
-    const bLocal = b.source !== 'market' ? 0 : 1;
-    if (aLocal !== bLocal) return aLocal - bLocal;
-    return String(a.id).localeCompare(String(b.id));
-  });
-  return all;
-}
-
-async function openModPublishModal(preferredId = '') {
-  ensureMarketVarsInit();
-  if (window.__installedExtensionsMap.size === 0) {
-    await refreshExtensionMarket({ force: false });
-  }
-  const candidates = getPublishableInstalledPlugins();
-  if (!candidates.length) {
-    await uiAlert('当前尚未安装可提交的扩展插件。\n\n请先点击「本地安装插件」导入你的插件，或在「源与开发」生成本地插件模板。');
-    return;
-  }
-
-  const targetId = candidates.some((c) => c.id === preferredId)
-    ? preferredId
-    : candidates[0].id;
-
-  const sel = document.getElementById('modPubPluginSelect');
-  if (sel) {
-    sel.innerHTML = candidates.map((ext) => {
-      const tag = ext.source === 'market' ? '商店已装' : '本地扩展';
-      return `<option value="${esc(ext.id)}"${ext.id === targetId ? ' selected' : ''}>[${tag}] ${esc(ext.name || ext.id)} (${esc(ext.id)} · v${esc(ext.version || '1.0.0')})</option>`;
-    }).join('');
-  }
-
-  const ov = document.getElementById('modPublishModalOverlay');
-  if (ov) {
-    upgradeMarketDynamicControls(ov);
-    ov.classList.add('open');
-  }
-  await inspectModForPublish(targetId, { autoFix: false, persistChanges: false, useFormPatch: false });
-}
-
-function closeModPublishModal() {
-  document.getElementById('modPublishModalOverlay')?.classList?.remove('open');
-}
-
-async function exportModZipPackage({ openIssuePage = false } = {}) {
-  ensureMarketVarsInit();
-  const id = document.getElementById('modPubPluginSelect')?.value || modPublishState.currentId;
-  if (!id || modPublishState.busy) return null;
-  modPublishState.busy = true;
-  const btn = document.getElementById(openIssuePage ? 'modPubWebIssueBtn' : 'modPubExportZipBtn');
-  if (btn) btn.disabled = true;
-  try {
-    const patch = collectModPublishFormPatch();
-    const r = await api('/api/extensions/market/export', 'POST', {
-      id,
-      patch,
-      autoFix: true,
-      persistChanges: true,
-    });
-    if (!r?.ok) {
-      await uiAlert(r?.error || '导出安装包失败');
-      return null;
-    }
-    renderModPublishAuditResult({
-      ok: true,
-      zipFileName: r.fileName,
-      sizeBytes: r.sizeBytes,
-      sha256: r.sha256,
-      fileList: modPublishState.lastInspected?.fileList || [],
-      registryEntry: r.registryEntry,
-      audit: r.audit,
-    });
-    if (r.audit && !r.audit.ok) {
-      await uiAlert(`导出前静态安全检查存在未通过项：\n• ${r.audit.errors.join('\n• ')}`);
-      return r;
-    }
-    downloadBase64Zip(r.fileName, r.zipBase64);
-    if (openIssuePage && r.issueFallbackUrl) {
-      try {
-        window.open?.(r.issueFallbackUrl, '_blank', 'noopener,noreferrer');
-      } catch {}
-      showModPublishResultBanner(
-        `已导出标准包 <code>${esc(r.fileName)}</code>，请在新打开的 GitHub 投稿页面将 <code>.zip</code> 拖入正文中提交：<a href="${esc(r.issueFallbackUrl)}" target="_blank" rel="noopener noreferrer" style="font-weight:600;margin-left:6px">点此打开 GitHub 投稿页 ↗</a>`,
-      );
-    } else {
-      showConsoleToast(`已导出标准插件包 ${r.fileName}`);
-    }
-    await refreshExtensionMarket({ force: false });
-    return r;
-  } finally {
-    modPublishState.busy = false;
-    if (btn) btn.disabled = false;
-  }
-}
-
-async function verifyModGithubAuth() {
-  const btn = document.getElementById('modPubVerifyBtn');
-  const githubToken = document.getElementById('modPubTokenInput')?.value?.trim() || '';
-  const repo = document.getElementById('modPubRepo')?.value?.trim() || '';
-  const remember = Boolean(document.getElementById('modPubRememberToken')?.checked);
-  if (btn) btn.disabled = true;
-  try {
-    const r = await api('/api/extensions/market/publish-verify', 'POST', { githubToken, repo });
-    if (!r?.ok) {
-      await uiAlert(r?.error || 'GitHub 认证校验失败');
-      return r;
-    }
-    if (remember && githubToken) {
-      const savedCfg = await api('/api/extensions/market/publish-config', 'POST', { repo, githubToken });
-      updateModPublishAuthUi(savedCfg, r);
-      const tokenEl = document.getElementById('modPubTokenInput');
-      if (tokenEl) tokenEl.value = '';
-    } else {
-      updateModPublishAuthUi(null, r);
-    }
-    showConsoleToast(`GitHub 账号 @${r.login} 验证成功${r.canDirectPush ? '（可直推 mods-registry）' : '（将通过 Fork 发起 PR）'}`);
-    return r;
-  } finally {
-    if (btn) btn.disabled = false;
-  }
-}
-
-async function submitModToGithub({ allowVersionBumpPrompt = true } = {}) {
-  ensureMarketVarsInit();
-  const id = document.getElementById('modPubPluginSelect')?.value || modPublishState.currentId;
-  if (!id || modPublishState.busy) return null;
-  modPublishState.busy = true;
-  const submitBtn = document.getElementById('modPubSubmitBtn');
-  if (submitBtn) submitBtn.disabled = true;
-  hideModPublishResultBanner();
-
-  try {
-    const mode = document.getElementById('modPubMode')?.value === 'direct' ? 'direct' : 'pr';
-    const repo = document.getElementById('modPubRepo')?.value?.trim() || '';
-    const githubToken = document.getElementById('modPubTokenInput')?.value?.trim() || '';
-    const rememberToken = Boolean(document.getElementById('modPubRememberToken')?.checked);
-    const patch = collectModPublishFormPatch();
-
-    const r = await api('/api/extensions/market/publish-github', 'POST', {
-      id,
-      mode,
-      repo,
-      patch,
-      autoFix: true,
-      githubToken,
-      rememberToken,
-    });
-
-    if (r?.needVersionBump && r?.suggestedVersion && allowVersionBumpPrompt) {
-      const okBump = await uiConfirm(
-        `${r.error}\n\n是否自动将版本号升级为 v${r.suggestedVersion} 并立即提交？`,
-      );
-      if (okBump) {
-        const verInput = document.getElementById('modPubVersion');
-        if (verInput) verInput.value = r.suggestedVersion;
-        modPublishState.busy = false;
-        if (submitBtn) submitBtn.disabled = false;
-        return submitModToGithub({ allowVersionBumpPrompt: false });
-      }
-    }
-
-    if (!r?.ok) {
-      if (r?.audit) {
-        renderModPublishAuditResult({
-          ok: true,
-          zipFileName: `${id}-v${patch.version || '1.0.0'}.zip`,
-          sizeBytes: 0,
-          sha256: '',
-          fileList: [],
-          registryEntry: patch,
-          audit: r.audit,
-        });
-      }
-      showModPublishResultBanner(`<strong>提交未成功：</strong>${esc(r?.error || '未知错误')}`, true);
-      return r;
-    }
-
-    if (rememberToken && githubToken) {
-      const tokenEl = document.getElementById('modPubTokenInput');
-      if (tokenEl) tokenEl.value = '';
-    }
-
-    await refreshAfterMarketChange(r, [id], { force: r.mode === 'direct' });
-    await inspectModForPublish(id, { autoFix: false, persistChanges: false, useFormPatch: false });
-
-    if (r.mode === 'direct') {
-      showModPublishResultBanner(
-        `<strong>已直接发布上架至 <code>${esc(r.repo)}@${esc(r.branch)}</code>！</strong><br>`
-        + `提交记录：<a href="${esc(r.commitUrl)}" target="_blank" rel="noopener noreferrer" style="font-weight:600">${esc(String(r.commitSha || '').slice(0, 7))} ↗</a>`
-        + ` · <button type="button" class="small primary" data-mod-pub-refresh-mkt="1" style="margin-left:6px">立即回商店查看</button>`,
-      );
-    } else {
-      showModPublishResultBanner(
-        `<strong>${esc(r.message || '已发起 MOD 投稿 Pull Request！')}</strong><br>`
-        + `PR 地址：<a href="${esc(r.prUrl)}" target="_blank" rel="noopener noreferrer" style="font-weight:600">点击在 GitHub 查看 PR #${esc(r.prNumber)} ↗</a>`,
-      );
-    }
-    showConsoleToast(r.message || `已提交 ${id} 到 GitHub MOD 仓库`);
-    return r;
-  } catch (err) {
-    showModPublishResultBanner(`<strong>提交异常：</strong>${esc(err?.message || String(err))}`, true);
-    return null;
-  } finally {
-    modPublishState.busy = false;
-    if (submitBtn) submitBtn.disabled = false;
-  }
+function isRemoteExtensionSpecClient(raw) {
+  const txt = String(raw || '').trim();
+  return /^(?:pr\s*[:#]?\s*\d+|#\d+|[a-z]+:\/\/)/i.test(txt);
 }
 
 async function openExtensionMarket({ tab = 'browse', module = '', highlightId = '' } = {}) {
@@ -2328,8 +2497,7 @@ window.refreshExtensionMarket = refreshExtensionMarket;
 window.uninstallMarketExtension = uninstallMarketExtension;
 window.installLocalExtension = installLocalExtension;
 window.openLocalInstallModal = openLocalInstallModal;
-window.openModPublishModal = openModPublishModal;
-window.submitModToGithub = submitModToGithub;
+window.isRemoteExtensionSpecClient = isRemoteExtensionSpecClient;
 window.renderMarketPage = renderMarketPage;
 window.setMarketTab = setMarketTab;
 
@@ -2373,13 +2541,17 @@ document.getElementById('localInstallDirInput')?.addEventListener?.('change', (e
   if (files.length) void handleBrowserFileInstall(files.map((file) => ({ relPath: file.webkitRelativePath || file.name, file })));
 });
 document.getElementById('localInstallByPathBtn')?.addEventListener?.('click', () => {
-  const localPath = document.getElementById('localInstallPathInput')?.value?.trim() || '';
-  if (!localPath) {
-    setLocalInstallStatus('请先输入本机插件文件夹、.zip 或 .mjs 的完整路径', true);
+  const specVal = document.getElementById('localInstallPathInput')?.value?.trim() || '';
+  if (!specVal) {
+    setLocalInstallStatus('请输入本机路径、pr:编号（如 pr:78）或 GitHub/HTTPS 插件链接', true);
     return;
   }
   const overrides = collectLocalInstallModalOverrides();
-  void installLocalExtension({ localPath, ...overrides });
+  if (isRemoteExtensionSpecClient(specVal)) {
+    void installLocalExtension({ remoteUrl: specVal, ...overrides });
+  } else {
+    void installLocalExtension({ localPath: specVal, ...overrides });
+  }
 });
 
 const __localDropZone = document.getElementById('localInstallDropZone');
@@ -2409,54 +2581,6 @@ if (__localDropZone) {
     }
   });
 }
-
-// GitHub MOD 发布台弹窗事件绑定
-document.getElementById('modPubCloseTopBtn')?.addEventListener?.('click', closeModPublishModal);
-document.getElementById('modPubCancelBtn')?.addEventListener?.('click', closeModPublishModal);
-document.getElementById('modPublishModalOverlay')?.addEventListener?.('click', (ev) => {
-  if (ev.target?.id === 'modPublishModalOverlay') closeModPublishModal();
-});
-document.getElementById('modPubPluginSelect')?.addEventListener?.('change', (ev) => {
-  const nextId = ev.target?.value || '';
-  if (nextId) void inspectModForPublish(nextId, { autoFix: false, persistChanges: false, useFormPatch: false });
-});
-document.getElementById('modPubReinspectBtn')?.addEventListener?.('click', () => {
-  const curId = document.getElementById('modPubPluginSelect')?.value || modPublishState?.currentId || '';
-  if (curId) void inspectModForPublish(curId, { autoFix: false, persistChanges: false, useFormPatch: true });
-});
-document.getElementById('modPubAutoFixBtn')?.addEventListener?.('click', async () => {
-  const curId = document.getElementById('modPubPluginSelect')?.value || modPublishState?.currentId || '';
-  if (!curId) return;
-  const r = await inspectModForPublish(curId, { autoFix: true, persistChanges: true, useFormPatch: true });
-  if (r?.ok) {
-    showConsoleToast(`已为 ${curId} 自动补齐标准目录清单与权限声明`);
-  }
-});
-document.getElementById('modPubRepo')?.addEventListener?.('input', (ev) => {
-  if (ev.target?.dataset) ev.target.dataset.userEdited = '1';
-});
-document.getElementById('modPubMode')?.addEventListener?.('change', (ev) => {
-  if (ev.target?.dataset) ev.target.dataset.userEdited = '1';
-});
-document.getElementById('modPubVerifyBtn')?.addEventListener?.('click', () => {
-  void verifyModGithubAuth();
-});
-document.getElementById('modPubClearTokenBtn')?.addEventListener?.('click', async () => {
-  const r = await api('/api/extensions/market/publish-config', 'POST', { clearToken: true });
-  if (r?.ok) {
-    updateModPublishAuthUi(r);
-    showConsoleToast('已清除本机保存的 GitHub Token');
-  }
-});
-document.getElementById('modPubExportZipBtn')?.addEventListener?.('click', () => {
-  void exportModZipPackage({ openIssuePage: false });
-});
-document.getElementById('modPubWebIssueBtn')?.addEventListener?.('click', () => {
-  void exportModZipPackage({ openIssuePage: true });
-});
-document.getElementById('modPubSubmitBtn')?.addEventListener?.('click', () => {
-  void submitModToGithub({ allowVersionBumpPrompt: true });
-});
 
 const __marketSourcePill = document.getElementById('marketSourcePill');
 if (__marketSourcePill) {

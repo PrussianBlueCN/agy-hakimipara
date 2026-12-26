@@ -33,7 +33,7 @@ export const CONSERVATIVE_AUTO_ALLOW_TOOLS = new Set([
   'update_steps',
 ]);
 
-// 宽松无感策略（默认）：在非猫猫的日常对话中无感放行文件读写、MCP、子代理与规划/任务工具，避免弹窗打断日常开发；命令执行与删文件仍返回 ask
+// 宽松无感策略（默认）：在非猫猫的日常对话中无感放行文件读写、MCP、内置浏览器、子代理与规划/任务工具，避免弹窗打断日常开发；命令执行与删文件仍返回 ask
 export const PERMISSIVE_AUTO_ALLOW_TOOLS = new Set([
   ...CONSERVATIVE_AUTO_ALLOW_TOOLS,
   'write_file',
@@ -58,6 +58,10 @@ export const PERMISSIVE_AUTO_ALLOW_TOOLS = new Set([
   'run_workflow',
   'schedule',
   'swarm',
+  'read_board',
+  'post_message',
+  'swarm_wait',
+  'webview_browser',
 ]);
 
 function getCandidateDataDirs() {
@@ -94,7 +98,8 @@ export function resolveNormalSessionPolicy(extraDataDirs = []) {
   return 'permissive';
 }
 
-const PRIVATE_BILI_DOUYIN_TOOL_RE = /(?:^|[_/])(bili_get_inbox|bili_get_dm_messages|bili_send_dm|bili_reply_comment|douyin_[a-z0-9_]+|ncm_room_join|ncm_queue_control)$/i;
+const PRIVATE_BILI_DOUYIN_TOOL_RE = /(?:^|[_/])(bili_get_inbox|bili_get_dm_messages|bili_send_dm|bili_reply_comment|douyin_[a-z0-9_]+|ncm_room_join|ncm_queue_control|qq_file_bridge_status|qq_list_recent_files|qq_download_file|qq_send_file)$/i;
+const QQ_FILE_BRIDGE_PRIVATE_TOOL_RE = /^(?:qq_file_bridge_status|qq_list_recent_files|qq_download_file|qq_send_file)$/i;
 
 export function resolveCatConversationSession(conversationId, extraDataDirs = []) {
   const cid = String(conversationId || '').trim();
@@ -168,8 +173,15 @@ function evaluatePrivateBiliDouyinHookAccess(bareTool, ctx, args = {}) {
   const ownerQQ = String(ctx?.ownerQQ || '').trim();
   const ownerMid = String(ctx?.ownerMid || '').trim();
   const ownerRe = ownerQQ ? new RegExp(`^qqb-p-${ownerQQ.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}-[0-9a-f]{8,}$`, 'i') : null;
+  const isQqOwnerPrivateSession = Boolean(
+    ownerQQ && (sk === `private:${ownerQQ}` || sk === `qq:private:${ownerQQ}` || (ownerRe && ownerRe.test(sk)))
+  );
+  if (QQ_FILE_BRIDGE_PRIVATE_TOOL_RE.test(bareTool)) {
+    if (isQqOwnerPrivateSession) return null;
+    return '安全边界：QQ 文件桥 (qq-file-bridge) 仅限主人 QQ 私聊会话调用，群聊及非主人会话禁止访问本机文件收发工具。';
+  }
   const isOwnerSession = Boolean(
-    (ownerQQ && (sk === `private:${ownerQQ}` || sk === `qq:private:${ownerQQ}` || (ownerRe && ownerRe.test(sk))))
+    isQqOwnerPrivateSession
     || (ownerMid && sk === `bili-dm:${ownerMid}`)
   );
   if (isOwnerSession) return null;

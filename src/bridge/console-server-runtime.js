@@ -1,6 +1,14 @@
+import { verifyExtensionVoiceDeliveryTicket } from '../routes/route-guards.js';
+import { evaluateChatQuotaBrake } from './quota-brake.js';
+import { classifyExternalSessionRequest } from './external-session-authorization.js';
 import { createDomainContextFacade } from './domain-context-facade.js';
+import { createRoleCoCreateLlmRunner } from '../role-cocreate-and-share.js';
 import { assembleConsoleTemplate } from '../console-template-assembler.js';
 import { readConsoleHtmlCached } from '../console-template-assembler.js';
+import { isAllowedDockerBridgeHostHeader, isWhaleProtocolPath } from '../whale-wechat-adapter.js';
+import { syncLiveFfmpegPathFromDisk } from '../voice-core.js';
+import { botConfigStore } from '../bot-credentials.js';
+import { platforms } from '../chat-bots.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
@@ -10,6 +18,62 @@ import zlib from 'node:zlib';
 const STATIC_ASSET_GZIP_CACHE = new Map();
 const MAX_STATIC_GZIP_ENTRIES = 64;
 const STATIC_ASSET_STAT_TTL_MS = 1500;
+
+const CONSOLE_INDEX_PAYLOAD_CACHE = new Map();
+const MAX_CONSOLE_INDEX_CACHE_ENTRIES = 8;
+
+export function getCachedConsoleIndexPayload(htmlString, cacheKey = '') {
+  const htmlStr = String(htmlString ?? '');
+  const contentHash = crypto.createHash('sha1').update(htmlStr, 'utf8').digest('hex').slice(0, 16);
+  const fullKey = `${cacheKey}|${contentHash}`;
+  const hit = CONSOLE_INDEX_PAYLOAD_CACHE.get(fullKey);
+  if (hit) return hit;
+  const raw = Buffer.from(htmlStr, 'utf8');
+  const gz = raw.length >= 1024 ? zlib.gzipSync(raw, { level: 6 }) : null;
+  let br = null;
+  if (raw.length >= 1024 && typeof zlib.brotliCompressSync === 'function') {
+    try {
+      br = zlib.brotliCompressSync(raw, {
+        params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 },
+      });
+    } catch {}
+  }
+  const entry = {
+    etag: `W/"${contentHash}"`,
+    hash: contentHash,
+    raw,
+    gz,
+    br,
+  };
+  if (CONSOLE_INDEX_PAYLOAD_CACHE.size >= MAX_CONSOLE_INDEX_CACHE_ENTRIES) {
+    const oldest = CONSOLE_INDEX_PAYLOAD_CACHE.keys().next().value;
+    if (oldest !== undefined) CONSOLE_INDEX_PAYLOAD_CACHE.delete(oldest);
+  }
+  CONSOLE_INDEX_PAYLOAD_CACHE.set(fullKey, entry);
+  return entry;
+}
+
+export function ifNoneMatchHit(ifNoneMatchHeader, entry) {
+  if (!ifNoneMatchHeader || !entry?.hash) return false;
+  const raw = String(ifNoneMatchHeader).trim();
+  if (!raw) return false;
+  if (raw === '*') return true;
+  return raw.split(',').some((part) => {
+    const clean = part.trim().replace(/^W\//i, '').replace(/^"|"$/g, '');
+    return clean === entry.hash;
+  });
+}
+
+export function selectPrecompressedConsolePayload(req, entry) {
+  const acceptEnc = String(req?.headers?.['accept-encoding'] || '');
+  if (entry?.br && /\bbr\b/i.test(acceptEnc) && !/\bbr\s*;\s*q=0(?:\.0+)?\b/i.test(acceptEnc)) {
+    return { body: entry.br, encoding: 'br' };
+  }
+  if (entry?.gz && /\bgzip\b/i.test(acceptEnc) && !/\bgzip\s*;\s*q=0(?:\.0+)?\b/i.test(acceptEnc)) {
+    return { body: entry.gz, encoding: 'gzip' };
+  }
+  return { body: entry.raw, encoding: '' };
+}
 
 export function negotiateGzipPayload(req, rawPayload, minBytes = 1024) {
   const buf = Buffer.isBuffer(rawPayload) ? rawPayload : Buffer.from(String(rawPayload ?? ''), 'utf8');
@@ -201,6 +265,8 @@ export function startConsoleServerRuntime(deps) {
     semanticAux,
     sharedMemory,
     genericAdapter,
+    whaleWechatAdapter = null,
+    ownerContext = null,
     biliClient,
     BiliAuthError,
     companionState,
@@ -221,6 +287,7 @@ export function startConsoleServerRuntime(deps) {
     refImageStore,
     trpgStore,
     factCheckStore,
+    idiomHistoryStore,
     reminderStore,
     musicClient,
     ncmTogether,
@@ -236,6 +303,8 @@ export function startConsoleServerRuntime(deps) {
     embedSingleFactQuietly,
     currentEmbeddingModelLabel,
     getMemContactsCached,
+    getContactsCacheControls,
+    setContactsCachePaused,
     dismissFriendProfile,
     undismissFriendProfile,
     sanitizeDisplayName,
@@ -248,6 +317,7 @@ export function startConsoleServerRuntime(deps) {
     isOwnerChatSessionKey = isOwnerQqSessionKey,
     isOwnerPrivateSessionKey = isOwnerQqSessionKey,
     isOwnerUser = () => false,
+    resolveWechatUid = () => '',
     resolveOwnerWechatUid = () => '',
     getResolvedIdentityLinks = () => [],
     resolveLinkedPeer = () => null,
@@ -354,6 +424,7 @@ export function startConsoleServerRuntime(deps) {
     formatParticipationV2,
     resolveSessionPromptHintsV2,
     resolveSessionWakeOverrideV2,
+    resolveSessionWakeCustomV2,
     applySessionWakeOverrideNowV2,
     defaultWakeConfigV2,
     forwardMediaKey,
@@ -371,6 +442,8 @@ export function startConsoleServerRuntime(deps) {
     modeAllowed,
     normalizeModeInput,
     normalizeOwnerQQ,
+    normalizeAdminQQs,
+    normalizeAccessMode,
     normalizeReasoningEffort,
     normalizeSpeakerIdsV2,
     noteModelMessagesV2,
@@ -427,6 +500,7 @@ export function startConsoleServerRuntime(deps) {
     getOwnerProactiveStatusV2,
     scheduleOwnerProactiveV2,
     runOwnerProactiveCheckNowV2,
+    runFriendProactiveCheckNowV2,
     enterOwnerSleepModeV2,
     cancelOwnerSleepModeV2,
     wakeResetOwnerProactiveV2,
@@ -438,6 +512,8 @@ export function startConsoleServerRuntime(deps) {
     normalizeOwnerProactiveSchedule,
     stripHiddenProactiveTags,
     sendWebImageV2,
+    sendExtractedVideoV2,
+    sendBiliDigestForwardV2,
     resolveSessionRole,
     setSessionRoleOverride,
     setInitialPrompt,
@@ -617,6 +693,8 @@ export function startConsoleServerRuntime(deps) {
     embedSingleFactQuietly,
     currentEmbeddingModelLabel,
     getMemContactsCached,
+    getContactsCacheControls,
+    setContactsCachePaused,
     dismissFriendProfile,
     undismissFriendProfile,
     sanitizeDisplayName,
@@ -628,6 +706,8 @@ export function startConsoleServerRuntime(deps) {
     normalizeSharedMemoryConfig,
     normalizeGenericChannelConfig,
     genericAdapter,
+    whaleWechatAdapter,
+    ownerContext,
     biliRuntime,
     getAllowedBiliMids,
     isOwnerBiliSessionKey,
@@ -642,6 +722,7 @@ export function startConsoleServerRuntime(deps) {
     isOwnerChatSessionKey,
     isOwnerPrivateSessionKey,
     isOwnerUser,
+    resolveWechatUid,
     resolveOwnerWechatUid,
     getResolvedIdentityLinks,
     resolveLinkedPeer,
@@ -673,9 +754,23 @@ export function startConsoleServerRuntime(deps) {
     normalizeDouyinConfig,
     qzoneClient: deps.qzoneClient,
     runAutonomousQzonePost: deps.runAutonomousQzonePost,
+    resolveDynamicQzoneImages: deps.resolveDynamicQzoneImages,
     syncQzoneAutoScheduler: deps.syncQzoneAutoScheduler,
     desktopPetRuntime: deps.desktopPetRuntime,
     chatWithDesktopPet: deps.chatWithDesktopPet,
+    roleCoCreateLlmFn: deps.roleCoCreateLlmFn || createRoleCoCreateLlmRunner({
+      getCfg,
+      getDshReady,
+      getIsAgyBackend,
+      getApi,
+      semanticAux,
+      genericChannelLocks: deps.genericChannelLocks,
+      learnerSessions: deps.learnerSessions,
+      learnerCollectors: deps.learnerCollectors,
+      waitLearnerTurn: deps.waitLearnerTurn,
+      ensureChatModel: deps.ensureChatModel,
+      log,
+    }),
     resolveSelfAvatarPath: deps.resolveSelfAvatarPath,
     getConsoleToken,
     appendActivity,
@@ -749,6 +844,7 @@ export function startConsoleServerRuntime(deps) {
     get VoiceRateLimitError() { return VoiceRateLimitError; },
     get WAKE_TRIGGER_KEYS() { return WAKE_TRIGGER_KEYS; },
     acknowledgeMessagesV2,
+    get activeTurnReadOnlyLeases() { return activeTurnReadOnlyLeases; },
     get activeWaits() { return activeWaits; },
     get agentMemberView() { return agentMemberView; },
     get agentTokenOk() { return agentTokenOk; },
@@ -770,6 +866,7 @@ export function startConsoleServerRuntime(deps) {
     get wechatLauncher() { return getWechatLauncher(); },
     get wechatHealth() { return wechatHealth; },
     wechatHealthSnapshot,
+    resolveOwnerWechatUid,
     resolveWechatLauncherConfig,
     normalizeWechatConfig,
     isWechatKey,
@@ -840,6 +937,7 @@ export function startConsoleServerRuntime(deps) {
     formatParticipationV2,
     resolveSessionPromptHintsV2,
     resolveSessionWakeOverrideV2,
+    resolveSessionWakeCustomV2,
     applySessionWakeOverrideNowV2,
     defaultWakeConfigV2,
     forwardMediaKey,
@@ -870,6 +968,8 @@ export function startConsoleServerRuntime(deps) {
     set modelSelectionEpoch(v) { setModelSelectionEpoch(v); },
     normalizeModeInput,
     normalizeOwnerQQ,
+    normalizeAdminQQs,
+    normalizeAccessMode,
     normalizeReasoningEffort,
     normalizeSpeakerIdsV2,
     noteModelMessagesV2,
@@ -946,6 +1046,7 @@ export function startConsoleServerRuntime(deps) {
     synthesizeSpeech,
     trpgStore,
     factCheckStore,
+    idiomHistoryStore,
     reminderStore,
     triggerReminderNow,
     musicClient,
@@ -957,6 +1058,7 @@ export function startConsoleServerRuntime(deps) {
     getOwnerProactiveStatusV2,
     scheduleOwnerProactiveV2,
     runOwnerProactiveCheckNowV2,
+    runFriendProactiveCheckNowV2,
     enterOwnerSleepModeV2,
     cancelOwnerSleepModeV2,
     wakeResetOwnerProactiveV2,
@@ -968,6 +1070,8 @@ export function startConsoleServerRuntime(deps) {
     normalizeOwnerProactiveSchedule,
     stripHiddenProactiveTags,
     sendWebImageV2,
+    sendExtractedVideoV2,
+    sendBiliDigestForwardV2,
     resolveSessionRole,
     setSessionRoleOverride,
     get sessionEpoch() { return getSessionEpoch(); },
@@ -1088,7 +1192,7 @@ export function startConsoleServerRuntime(deps) {
         && typeof v === 'object'
         && !Array.isArray(v)
         && typeof maskTtsConfig === 'function'
-        && ('fishApiKey' in v || 'doubaoApiKey' in v || 'geminiApiKey' in v || 'googlecloudApiKey' in v || 'breezeApiKey' in v || 'openaiApiKey' in v)
+        && ('fishApiKey' in v || 'dashscopeApiKey' in v || 'doubaoApiKey' in v || 'geminiApiKey' in v || 'googlecloudApiKey' in v || 'breezeApiKey' in v || 'openaiApiKey' in v)
           ? maskTtsConfig(v)
           : v
       );
@@ -1186,14 +1290,18 @@ export function startConsoleServerRuntime(deps) {
     const boundBridgePort = server.address()?.port ?? port;
     const boundPort = isSidecarReq ? (req.socket?.localPort ?? boundBridgePort) : boundBridgePort;
     const allowedHosts = [`127.0.0.1:${boundPort}`, `localhost:${boundPort}`, `[::1]:${boundPort}`];
+    const isWhaleReq = Boolean(whaleWechatAdapter && isWhaleProtocolPath(url.pathname));
     const hostAllowed = allowedHosts.includes(hostHeader.toLowerCase())
-      || (isSidecarReq && /^agy-hakimipara--cat_studio(?:-\d+)?$/i.test(hostHeader));
+      || (isSidecarReq && /^agy-hakimipara--cat_studio(?:-\d+)?$/i.test(hostHeader))
+      || (isWhaleReq && getCfg()?.wechat?.whaleWebhook?.allowDockerHost !== false && isAllowedDockerBridgeHostHeader(hostHeader, boundPort));
     if (!hostAllowed) {
       sendJson({ ok: false, error: `Host 头不被允许（${hostHeader || '缺失'}）：控制台只接受本机回环访问` }, 403);
       return;
     }
 
     const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    const isWallpaperWebSiteReq = (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS')
+      && /^\/api\/ui-prefs\/wallpaper\/web-site\/[0-9a-f]{48}(?:\/|$)/i.test(url.pathname);
     const isTrustedPluginOrigin = /^(?:plugin:\/\/agy-hakimipara(?:--|$|[/:])|vscode-webview:\/\/[a-z0-9._-]+$)/i.test(reqOrigin);
     const isSelfLocalOrigin = (() => {
       if (!reqOrigin || reqOrigin === 'null') return false;
@@ -1208,12 +1316,22 @@ export function startConsoleServerRuntime(deps) {
         return false;
       }
     })();
-    if (reqOrigin && !isTrustedPluginOrigin && !isSelfLocalOrigin) {
+    if (reqOrigin && !isTrustedPluginOrigin && !isSelfLocalOrigin && !(isWallpaperWebSiteReq && reqOrigin === 'null')) {
       sendJson({ ok: false, error: 'Origin 不被允许：拒绝跨域访问本机控制台' }, 403);
       return;
     }
 
     if (req.method === 'OPTIONS') {
+      if (isWallpaperWebSiteReq) {
+        res.writeHead(204, {
+          'access-control-allow-origin': '*',
+          'access-control-allow-methods': 'GET, HEAD, OPTIONS',
+          'access-control-allow-headers': 'Range, Content-Type',
+          'x-content-type-options': 'nosniff',
+        });
+        res.end();
+        return;
+      }
       if (isSidecarReq || isTrustedPluginOrigin || isSelfLocalOrigin) {
         const optHeaders = {
           ...(reqOrigin ? { 'access-control-allow-origin': reqOrigin, vary: 'Origin' } : {}),
@@ -1365,6 +1483,19 @@ export function startConsoleServerRuntime(deps) {
       return;
     }
 
+    // Web 交互壁纸能力隔离静态站点（sandbox="allow-scripts" 内子资源无控制台令牌，由 192-bit 随机能力令牌与工程目录围栏保护）
+    if (isWallpaperWebSiteReq) {
+      if (req.headers['x-agent-token'] || req.headers['x-agent-call'] !== undefined) {
+        sendJson({ ok: false, error: '该接口仅控制台管理员可用' }, 403);
+        return;
+      }
+      if (await bridgeRouter(req, res, url, { readBody, sendJson, closedAgentMedia: false, isLoopback })) {
+        return;
+      }
+      sendJson({ ok: false, error: '无效或已过期的 Web 壁纸访问会话' }, 404);
+      return;
+    }
+
     const consoleToken = getConsoleToken();
     const suppliedSidecarToken = String(
       req.headers['x-sidecar-token']
@@ -1395,7 +1526,43 @@ export function startConsoleServerRuntime(deps) {
       await genericAdapter.handleHttpMessage(req, res, url, readBody, sendJson);
       return;
     }
-    if (consoleToken && !tokenMatches) {
+    if (isWhaleReq) {
+      if (req.headers['x-agent-token'] || req.headers['x-agent-call'] !== undefined) {
+        sendJson({ ok: false, error: '禁止内部会话代理调用外部微信桥接网关端点' }, 403);
+        return;
+      }
+      if (req.method !== 'GET') {
+        const hasBody = req.headers['transfer-encoding'] !== undefined || Number(req.headers['content-length'] ?? 0) > 0;
+        const ctype = String(req.headers['content-type'] ?? '');
+        if (hasBody && !ctype.toLowerCase().includes('application/json')) {
+          sendJson({ ok: false, error: '请求必须是 application/json' }, 415);
+          return;
+        }
+      }
+      try {
+        const handled = await whaleWechatAdapter.handleHttpRequest(req, res, url, { readBody, sendJson, isLoopback });
+        if (!handled) sendJson({ ok: false, error: 'not found' }, 404);
+      } catch (err) {
+        sendJson({ ok: false, error: err?.message ?? String(err) }, Number(err?.statusCode) || 500, { safeError: true });
+      }
+      return;
+    }
+    const { allowed: externalSessionAuth, externalBiliDm } = classifyExternalSessionRequest(req, url.pathname, {
+      isLoopback,
+      isSidecarReq,
+      lookupSocialSession: lookupV2SessionByAgentToken,
+      lookupBiliSession: lookupBiliSessionByAgentToken,
+    });
+    if (externalBiliDm && (socialV2.paused || !externalSessionAuth)) {
+      sendJson({ ok: false, error: '当前不允许通过备用模型回复 B 站私信' }, 403);
+      return;
+    }
+    const extVoiceTicketAuth = isLoopback
+      && req.method === 'POST'
+      && url.pathname === '/api/socialV2/ext-deliver-voice'
+      && Boolean(req.headers['x-ext-delivery-ticket'])
+      && verifyExtensionVoiceDeliveryTicket(String(req.headers['x-ext-delivery-ticket']), { consume: false }).ok;
+    if (consoleToken && !tokenMatches && !externalSessionAuth && !extVoiceTicketAuth) {
       if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/pet' || url.pathname === '/pet.html')) {
         res.writeHead(401, { 'content-type': 'text/html; charset=utf-8', ...SECURITY_HEADERS });
         res.end(renderConsoleAuthHtml(suppliedToken));
@@ -1445,6 +1612,7 @@ export function startConsoleServerRuntime(deps) {
         '/api/socialV2/sticker-list', '/api/socialV2/sticker-image',
         '/api/socialV2/send-sticker', '/api/socialV2/self-image',
         '/api/socialV2/shared-memory', '/api/socialV2/shared-memory-add',
+        '/api/socialV2/qq-faces',
       ].includes(url.pathname);
       const biliSharedMemPass = (url.pathname === '/api/socialV2/shared-memory' || url.pathname === '/api/socialV2/shared-memory-add')
         && isBiliAgentToken(String(req.headers['x-agent-token'] || ''));
@@ -1452,11 +1620,11 @@ export function startConsoleServerRuntime(deps) {
         sendJson({ ok: false, error: 'agent token 不能为空' }, 403);
         return;
       }
-      if (!closedAgentMedia && !biliSharedMemPass && socialV2.paused && req.headers['x-agent-token'] && (url.pathname.startsWith('/api/socialV2/') || url.pathname.startsWith('/api/send/') || url.pathname.startsWith('/api/images/') || url.pathname === '/api/music/agent/share')) {
+      if (!closedAgentMedia && !biliSharedMemPass && socialV2.paused && req.headers['x-agent-token'] && (url.pathname.startsWith('/api/socialV2/') || url.pathname.startsWith('/api/send/') || url.pathname.startsWith('/api/images/') || (url.pathname.startsWith('/api/music/agent/') || url.pathname.startsWith('/api/ncm/agent/')))) {
         sendJson({ ok: false, error: 'AI 已暂停，当前不允许执行 v2 工具' }, 403);
         return;
       }
-      if (!closedAgentMedia && !biliSharedMemPass && cfg.socialV2?.enabled === false && req.headers['x-agent-token'] && (url.pathname.startsWith('/api/socialV2/') || url.pathname.startsWith('/api/send/') || url.pathname.startsWith('/api/images/') || url.pathname === '/api/music/agent/share')) {
+      if (!closedAgentMedia && !biliSharedMemPass && cfg.socialV2?.enabled === false && req.headers['x-agent-token'] && (url.pathname.startsWith('/api/socialV2/') || url.pathname.startsWith('/api/send/') || url.pathname.startsWith('/api/images/') || (url.pathname.startsWith('/api/music/agent/') || url.pathname.startsWith('/api/ncm/agent/')))) {
         sendJson({ ok: false, error: '二代模式已关闭，当前不允许执行 v2 工具' }, 403);
         return;
       }
@@ -1517,6 +1685,8 @@ export function startConsoleServerRuntime(deps) {
           || url.pathname === '/api/slang/clear'
           || url.pathname === '/api/slang/extract'
           || url.pathname === '/api/slang/research'
+          || url.pathname === '/api/slang/import'
+          || url.pathname === '/api/slang/lookup-online'
           || url.pathname.startsWith('/api/slang/batch-')
           || url.pathname === '/api/socialV2/slang/submit')) ? '黑话库'
           : (!getStickerStoreWritable() && (url.pathname === '/api/stickers/sync'
@@ -1559,8 +1729,18 @@ export function startConsoleServerRuntime(deps) {
               pageHeaders['set-cookie'] = `__cat_sidecar_tok=${encodeURIComponent(runtimeSidecarToken)}; HttpOnly; SameSite=Strict; Path=/`;
             }
           }
-          const { body: htmlOut, gzipped: htmlGz } = negotiateGzipPayload(req, html, 1024);
-          res.writeHead(200, { ...pageHeaders, vary: 'Accept-Encoding', ...(htmlGz ? { 'content-encoding': 'gzip' } : {}) });
+          const entry = getCachedConsoleIndexPayload(html, `${verSuffix}:${isSidecarReq ? 1 : 0}:${boundBridgePort}`);
+          const hasSetCookie = Boolean(pageHeaders['set-cookie']);
+          const cacheHeaders = hasSetCookie
+            ? pageHeaders
+            : { ...pageHeaders, 'cache-control': 'no-cache, must-revalidate', etag: entry.etag };
+          if (!hasSetCookie && ifNoneMatchHit(req.headers['if-none-match'], entry)) {
+            res.writeHead(304, { ...cacheHeaders, vary: 'Accept-Encoding' });
+            res.end();
+            return;
+          }
+          const { body: htmlOut, encoding } = selectPrecompressedConsolePayload(req, entry);
+          res.writeHead(200, { ...cacheHeaders, vary: 'Accept-Encoding', ...(encoding ? { 'content-encoding': encoding } : {}) });
           res.end(htmlOut);
         } catch {
           res.writeHead(500, pageHeaders);
@@ -1620,24 +1800,39 @@ export function startConsoleServerRuntime(deps) {
           dshConnected: isAgyBackend ? agyReady : dshReady,
           agy: agyStatus,
           ownerQQ: cfg.ownerQQ ?? null,
+          adminQQs: cfg.adminQQs ?? [],
+          accessMode: cfg.accessMode === 'blacklist' ? 'blacklist' : 'whitelist',
+          groupAccessMode: (cfg.groupAccessMode ?? cfg.accessMode) === 'blacklist' ? 'blacklist' : 'whitelist',
+          privateAccessMode: (cfg.privateAccessMode ?? cfg.accessMode) === 'blacklist' ? 'blacklist' : 'whitelist',
           allowGroups: cfg.allow?.groups ?? [],
           allowPrivate: cfg.allow?.private ?? [],
+          denyGroups: cfg.deny?.groups ?? [],
+          denyPrivate: cfg.deny?.private ?? [],
           socialV2Paused: socialV2.paused,
           onebot: onebotHealthSnapshot(),
           wechat: wechatHealthSnapshot(),
           ...(() => {
-            const ffmpegInfo = probeFfmpegExecutable({ ffmpegPath: cfg.socialV2?.voice?.ffmpegPath || null });
+            const liveFfmpegPath = syncLiveFfmpegPathFromDisk(cfg, STATE_DIR ? path.dirname(STATE_DIR) : '');
+            const ffmpegInfo = probeFfmpegExecutable({
+              ffmpegPath: liveFfmpegPath || null,
+              extraRoots: [cfg.wechat?.whaleWebhook?.managedLauncher?.installDir || ''],
+            });
             return {
               ffmpeg: ffmpegInfo,
-              observability: runtimeMetrics.getSnapshot({
-                silenceJudgeStats: silenceJudge.getStats(),
-                onebot: { ...onebotHealthSnapshot(), mode: cfg.onebot?.mode || 'hybrid' },
-                agy: agyStatus,
-                ffmpeg: ffmpegInfo,
-                sseClients: globalThis.__catActiveLiveSseStreams?.size || 0,
-                sqliteDbPath: path.join(STATE_DIR, 'memory-v2.sqlite'),
-                activeSessions: Object.keys(getState().sessions || {}).length,
-              }),
+              observability: {
+                ...runtimeMetrics.getSnapshot({
+                  silenceJudgeStats: silenceJudge.getStats(),
+                  onebot: { ...onebotHealthSnapshot(), mode: cfg.onebot?.mode || 'hybrid' },
+                  agy: agyStatus,
+                  ffmpeg: ffmpegInfo,
+                  sseClients: globalThis.__catActiveLiveSseStreams?.size || 0,
+                  sqliteDbPath: path.join(STATE_DIR, 'memory-v2.sqlite'),
+                  activeSessions: Object.keys(getState().sessions || {}).length,
+                }),
+                quotaBrake: evaluateChatQuotaBrake({
+                  api, cfg, route: agyStatus?.quotaRouting, stateDir: STATE_DIR,
+                }),
+              },
             };
           })(),
           bilibili: {
@@ -1708,6 +1903,15 @@ export function startConsoleServerRuntime(deps) {
       try { socket.destroy(); } catch {}
     }
   });
+  server.once('listening', () => {
+    for (const key of platforms) {
+      try {
+        const file = path.join(ROOT, 'state', key + '-bot.json');
+        if (fs.existsSync(file)) genericAdapter.bots.apply(key, botConfigStore({ readConfigObject, atomicWriteJson }).load(file, key));
+      } catch { log('[bots] ' + key + ' 配置读取失败，未启动'); }
+    }
+  });
+  server.once('close', () => genericAdapter.bots?.close());
   server.listen(port, '127.0.0.1', () => {
     const actual = server.address()?.port ?? port;
     deps.desktopPetRuntime?.bindServerPort?.(actual, (boundP) => {
@@ -1750,8 +1954,9 @@ export function startConsoleServerRuntime(deps) {
   });
 
   const sidecarPort = parseInt(process.env.QQ_CAT_SIDECAR_PORT || '', 10);
+  let sidecarServer = null;
   if (Number.isFinite(sidecarPort) && sidecarPort > 0 && sidecarPort !== port) {
-    const sidecarServer = http.createServer((req, res) => {
+    sidecarServer = http.createServer((req, res) => {
       req.__isSidecarPort = true;
       server.emit('request', req, res);
     });
@@ -1771,5 +1976,11 @@ export function startConsoleServerRuntime(deps) {
       log(`Sidecar 面板监听异常: ${err?.message ?? err}`);
     });
   }
+  globalThis.__qqCatCloseConsoleServers = () => {
+    try { sidecarServer?.closeAllConnections?.(); } catch {}
+    try { sidecarServer?.close?.(); } catch {}
+    try { server?.closeAllConnections?.(); } catch {}
+    try { server?.close?.(); } catch {}
+  };
   return server;
 }

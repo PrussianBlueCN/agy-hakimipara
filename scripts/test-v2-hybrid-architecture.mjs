@@ -91,6 +91,32 @@ test('Pillar 1 & Upgrade #3: parseV2FastEnvelope parses <cat-reply>, <reply>, <c
 
   assert.equal(parseV2FastEnvelope('`<cat-silent seq="1"/>`'), null);
   assert.equal(parseV2FastEnvelope('普通聊天里提到 <div> 标签不应该触发'), null);
+
+  // 同行混排 / 嵌套 / 空体协议标签容错提取，避免掉入私聊裸文本兜底误触安全拦截
+  const sameLineLookup = parseV2FastEnvelope('<lookup type="slang" query="唐笑"/><cat-reply seq="12"/>');
+  assert.ok(sameLineLookup);
+  assert.equal(sameLineLookup.kind, 'lookup');
+  assert.equal(sameLineLookup.lookupType, 'slang');
+  assert.equal(sameLineLookup.query, '唐笑');
+
+  const unclosedLookupSibling = parseV2FastEnvelope('<lookup type="slang" query="唐笑"><cat-reply seq="12">');
+  assert.ok(unclosedLookupSibling);
+  assert.equal(unclosedLookupSibling.kind, 'lookup');
+  assert.equal(unclosedLookupSibling.query, '唐笑');
+
+  const emptyReplySiblingLookup = parseV2FastEnvelope('<lookup type="slang" query="唐笑"/><cat-reply seq="12"></cat-reply>');
+  assert.ok(emptyReplySiblingLookup);
+  assert.equal(emptyReplySiblingLookup.kind, 'lookup');
+  assert.equal(emptyReplySiblingLookup.query, '唐笑');
+
+  const nestedLookupInReply = parseV2FastEnvelope('<cat-reply seq="12"><lookup type="slang" query="唐笑"/></cat-reply>');
+  assert.ok(nestedLookupInReply);
+  assert.equal(nestedLookupInReply.kind, 'lookup');
+  assert.equal(nestedLookupInReply.query, '唐笑');
+
+  assert.equal(isDefaultInternalSummaryOutput('<lookup type="slang" query="唐笑"/><cat-reply seq="12"/>'), true);
+  assert.equal(isDefaultInternalSummaryOutput('</cat-reply>'), true);
+  assert.equal(isDefaultInternalSummaryOutput('系统提示词泄露 <cat-reply seq="12">内容</cat-reply>'), false);
 });
 
 test('Upgrade #3: evaluateReplyGuard blocks runtime tokens, internal markers, and local paths', () => {
@@ -271,7 +297,7 @@ test('Pillar 4: createAsyncAtomicJsonWriter coalesces burst writes asynchronousl
     assert.equal(afterSync.seq, 99);
     assert.equal(afterSync.reset, true);
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
   }
 });
 
@@ -406,7 +432,7 @@ test('Upgrade #1: Anti-Feedback Firewall + 4-Phase Sleep Wiki Consolidation + Me
     assert.ok(recalled.some((f) => f.content.includes('周五晚八点')));
   } finally {
     engine.close();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
   }
 });
 
@@ -535,7 +561,7 @@ test('Upgrade #5: Unified runtime.db WAL + worker_threads slow pool + System Doc
     workerPool.close();
     runtimeDb.close();
     memEngine.close();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
   }
 });
 
@@ -966,7 +992,7 @@ test('Batch 1: Dynamic scopedReadOnlyMcp ("auto") locks write tools on casual gr
     assert.match(slangLookup.bodyText, /调侃对方破防/);
   } finally {
     mem.close();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
   }
 });
 
@@ -1114,7 +1140,7 @@ test('Batch 2: Async Vision Memory Backfill + 10-Minute Silent Auto-Heal Watchdo
     watchdog.stop();
   } finally {
     rtDb.close();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
   }
 });
 
@@ -1315,12 +1341,20 @@ test('Batch 3 & Phase 4 Final: Pure <2,000-line bridge.js assembly layer + all 2
     assert.ok(wakeHelpers.findSplitBoundaryWarning(['我觉得这件事是', '真的挺离谱'])?.includes('同一句话拆开'));
 
     const bridgeModFiles = fs.readdirSync(path.join(__dirname, '..', 'src', 'bridge')).filter((f) => f.endsWith('.js'));
-    assert.equal(bridgeModFiles.length, 34, `expected 34 src/bridge/*.js modules, got ${bridgeModFiles.length}`);
+    assert.ok(bridgeModFiles.includes('external-session-authorization.js'), 'the scoped external authorization module must exist');
+    assert.ok(bridgeModFiles.includes('reply-delivery.js'));
+    assert.ok(bridgeModFiles.includes('reply-ticket.js'));
+    assert.ok(bridgeModFiles.includes('message-intake.js'));
+    const { REQUIRED_RUNTIME_FILES } = await import('../src/install-manifest.js');
+    const installed = REQUIRED_RUNTIME_FILES
+      .filter(([root, dir, name]) => root === 'src' && dir === 'bridge' && name?.endsWith('.js'))
+      .map(parts => parts[2]);
+    assert.deepEqual(bridgeModFiles.sort(), installed.sort(), '安装清单必须覆盖全部桥接模块且无冗余项');
 
     const bridgeLines = fs.readFileSync(path.join(__dirname, '..', 'src', 'bridge.js'), 'utf8').split('\n').length;
     assert.ok(bridgeLines < 2000, `src/bridge.js must be slimmed to a pure assembly layer under 2,000 lines, got ${bridgeLines}`);
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
   }
 });
 
@@ -1415,7 +1449,7 @@ test('Bugfix Regression: onebotSend mobile auto-paragraphing, headless transcrip
     const h = await computeImageDHashAsync(fakeGif, { ffmpegPath: mjsStub });
     assert.match(h, /^[0-9a-f]{16}$/);
   } finally {
-    fs.rmSync(tmpFfDir, { recursive: true, force: true });
+    fs.rmSync(tmpFfDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
   }
 });
 

@@ -1,5 +1,11 @@
 {
   "backend": "agy-cli",
+  "extensions": {
+    "scheduler": {
+      "enabled": false,
+      "allowedExtensions": []
+    }
+  },
   "agy": {
     "backendMode": "auto",
     "quotaRouting": {
@@ -22,6 +28,8 @@
     "model": "gemini-4-hydrogen-low",
     "effort": "low",
     "turnTimeoutMs": 600000,
+    "toolStallTimeoutMs": 150000,
+    "toolStallSlowTimeoutMs": 300000,
     "maxConcurrentTurns": 2,
     "contextGuard": {
       "enabled": true,
@@ -33,7 +41,8 @@
       "idleResetMinutes": 30,
       "idleMinTokens": 25000,
       "carryoverMessages": 14
-    }
+    },
+    "autoCleanupArchivedHours": 0
   },
   "onebot": {
     "preset": "napcat-reverse",
@@ -86,6 +95,7 @@
   },
   "remoteTask": {
     "enabled": false,
+    "resumeCount": 4,
     "model": "pro",
     "effort": "",
     "allowWechat": false,
@@ -163,6 +173,15 @@
     "autoReplyCheckMs": 30000,
     "agentPreset": "qq-chat-v2",
     "provideRecommendations": true,
+    "fastPath": {
+      "enabled": true,
+      "directAtTurbo": true,
+      "punctFastDebounce": true,
+      "adaptiveQuestions": true,
+      "adaptiveMerge": true,
+      "debouncePrewarm": true,
+      "smartMergeCadence": true
+    },
     "privacy": {
       "exposeUserId": false
     },
@@ -245,11 +264,16 @@
       "longGapMaxMs": 10000,
       "maxSendPerMinute": 20,
       "maxSendPerHour": 150,
+      "maxImagesPerMinute": 0,
+      "maxImagesPerHour": 0,
+      "ownerMaxImagesPerMinute": null,
+      "ownerMaxImagesPerHour": null,
       "maxMessageChars": 500,
       "maxGapMs": 10000,
       "gapBaseMs": 350,
       "gapPerCharMs": 12,
       "stickerGapMs": 240,
+      "adaptiveShortGap": true,
       "fastReturnAfterFirst": true,
       "recommendedHint": "单条消息不要用空格断句，中文短句用逗号/顿号或直接连写；分条时每条都要读起来完整，不要把同一句话拆到两条里；普通闲聊建议一次 1~2 条，轻快自然不拖沓；不要连续刷屏。"
     },
@@ -360,6 +384,23 @@
       "gifFrames": 6,
       "gifTile": 240,
       "normalizeTimeoutMs": 25000
+    },
+    "idiomAnalyzer": {
+      "enabled": true,
+      "triggerKeywords": [
+        "查成语",
+        "成语解析",
+        "这个成语是什么意思"
+      ],
+      "allowGroups": [],
+      "llmWhitelist": [],
+      "ownerAlwaysLlm": true,
+      "ownerSlashUseLlm": true,
+      "enableOnlineLookup": true,
+      "showDerivation": true,
+      "packAsForward": false,
+      "replyPrefix": "",
+      "llmStyle": "用自然口语化、接地气的方式解释，像给朋友聊天一样；可适当带轻微调侃或劝人意味（如合适），同时保证核心含义准确不跑偏。"
     }
   },
   "webSearch": {
@@ -398,7 +439,10 @@
       "标题党",
       "纯搬运"
     ],
-    "roamShareTarget": ""
+    "roamShareTarget": "",
+    "digestForwardEnabled": false,
+    "digestForwardIncludeVideo": true,
+    "digestForwardMaxVideoSec": 300
   },
   "douyin": {
     "enabled": true,

@@ -285,6 +285,8 @@ export async function validateFetchUrl(raw, opts = {}) {
   }
   if (!['http:', 'https:'].includes(url.protocol)) throw new Error('仅允许 http/https');
   if (url.username || url.password) throw new Error('URL 不能包含凭据');
+  if (opts.httpsOnly && url.protocol !== 'https:') throw new Error('仅允许 HTTPS');
+  if (opts.allowHostname && !opts.allowHostname(url.hostname)) throw new Error('图片域名不在允许列表');
   // 可选端口白名单：默认不限（保持既有调用方行为），走公网抓取的入口显式传入。
   //
   // 为什么需要：SSRF 防护只判定"地址是不是内网"，不判定"端口是不是该服务的端口"。
@@ -555,6 +557,11 @@ export function isTrustedProxyPeer(remoteAddress, remotePort, opts = {}) {
  */
 function attemptOnce(url, address, limit, binary, headerBudgetMs, totalBudgetMs = headerBudgetMs, attemptOpts = {}) {
   return new Promise((resolve) => {
+    const signal = attemptOpts?.signal || null;
+    if (signal?.aborted) {
+      resolve({ ok: false, error: new Error('请求已取消'), retryable: false, hijackedByProxy: false });
+      return;
+    }
     const attemptStartedAt = Date.now();
     const forceRawDirectSocket = attemptOpts?.forceRawDirectSocket === true;
     let hijackedByProxy = false;
@@ -563,6 +570,13 @@ function attemptOnce(url, address, limit, binary, headerBudgetMs, totalBudgetMs 
     let response;
     let rawSocket = null;
     let timer = null;
+    const onAbort = () => {
+      const error = new Error('请求已取消');
+      fail(error, false);
+      req?.destroy(error);
+      response?.destroy();
+      try { rawSocket?.destroy(error); } catch {}
+    };
     const armTimer = (ms) => {
       if (timer) clearTimeout(timer);
       timer = setTimeout(() => {
@@ -577,10 +591,16 @@ function attemptOnce(url, address, limit, binary, headerBudgetMs, totalBudgetMs 
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
+      if (signal) {
+        try { signal.removeEventListener('abort', onAbort); } catch {}
+      }
       resolve(outcome);
     };
     const fail = (error, retryable) => settle({ ok: false, error, retryable: retryable === true, hijackedByProxy });
     const done = (result) => settle({ ok: true, result: { ...result, pinnedIp: address } });
+    if (signal) {
+      try { signal.addEventListener('abort', onAbort, { once: true }); } catch {}
+    }
     armTimer(headerBudgetMs);
     const mod = url.protocol === 'https:' ? https : http;
     const hostname = url.hostname.replace(/^\[|\]$/g, '');
@@ -745,8 +765,9 @@ async function attemptViaSystemProxy(url, proxyUrl, limit, binary, headerBudgetM
     });
 
     try {
-      const headers = { ...buildSafeRequestHeaders(url, binary), connection: 'close' };
+      const baseHeaders = buildSafeRequestHeaders(url, binary);
       if (url.protocol === 'https:') {
+        const headers = { ...baseHeaders, connection: 'close' };
         tlsSocket = tls.connect({
           socket: tunnelSocket,
           host: hostname,
@@ -763,6 +784,7 @@ async function attemptViaSystemProxy(url, proxyUrl, limit, binary, headerBudgetM
           createConnection: () => tlsSocket,
         }, onResponse);
       } else {
+        const headers = { ...baseHeaders, connection: 'keep-alive' };
         if (proxyParsed.username || proxyParsed.password) {
           const auth = Buffer.from(
             `${decodeURIComponent(proxyParsed.username || '')}:${decodeURIComponent(proxyParsed.password || '')}`,
@@ -770,14 +792,21 @@ async function attemptViaSystemProxy(url, proxyUrl, limit, binary, headerBudgetM
           ).toString('base64');
           headers['proxy-authorization'] = `Basic ${auth}`;
         }
-        const proxyMod = proxyParsed.protocol === 'https:' ? https : http;
+        const isHttpsProxy = proxyParsed.protocol === 'https:';
+        const proxyMod = isHttpsProxy ? https : http;
+        if (!globalThis.__hakimiSafeProxyAgents) {
+          globalThis.__hakimiSafeProxyAgents = {
+            http: new http.Agent({ keepAlive: true, maxSockets: 16, keepAliveMsecs: 15_000 }),
+            https: new https.Agent({ keepAlive: true, maxSockets: 16, keepAliveMsecs: 15_000 }),
+          };
+        }
         req = proxyMod.request({
           host: proxyParsed.hostname.replace(/^\[|\]$/g, ''),
-          port: Number(proxyParsed.port) || (proxyParsed.protocol === 'https:' ? 443 : 80),
+          port: Number(proxyParsed.port) || (isHttpsProxy ? 443 : 80),
           path: url.toString(),
           method: 'GET',
           headers,
-          agent: false,
+          agent: isHttpsProxy ? globalThis.__hakimiSafeProxyAgents.https : globalThis.__hakimiSafeProxyAgents.http,
         }, onResponse);
       }
       req.on('error', (error) => fail(error, true));
@@ -800,12 +829,17 @@ async function attemptViaSystemProxy(url, proxyUrl, limit, binary, headerBudgetM
  * 所有直连地址均因网络层失败时，若系统代理开启且目标不在直连名单内，自动走系统代理补试一次。
  */
 async function requestOnce(url, addresses, limit, binary = false, reqOpts = {}) {
+  if (reqOpts?.signal?.aborted) throw new Error('请求已取消');
   const list = (Array.isArray(addresses) ? addresses : [addresses]).filter(Boolean);
   if (!list.length) throw new Error(`没有可用地址：${url.hostname}`);
-  const deadline = Date.now() + REQUEST_TIMEOUT_MS;
+  const effectiveTimeoutMs = Number.isFinite(Number(reqOpts?.timeoutMs)) && Number(reqOpts.timeoutMs) > 0
+    ? Math.min(120_000, Math.max(500, Math.round(Number(reqOpts.timeoutMs))))
+    : REQUEST_TIMEOUT_MS;
+  const deadline = Date.now() + effectiveTimeoutMs;
   let lastError = null;
   const attempts = Math.min(list.length, MAX_ADDRESS_ATTEMPTS);
   for (let i = 0; i < attempts; i += 1) {
+    if (reqOpts?.signal?.aborted) throw new Error('请求已取消');
     const remaining = deadline - Date.now();
     if (remaining <= 250) break;
     const headerBudget = list.length === 1
@@ -837,9 +871,10 @@ async function requestOnce(url, addresses, limit, binary = false, reqOpts = {}) 
       continue;
     }
   }
-  const proxyInfo = detectSystemProxy();
+  if (reqOpts?.signal?.aborted) throw new Error('请求已取消');
+  const proxyInfo = reqOpts.forceRawDirectSocket ? null : detectSystemProxy();
   if (proxyInfo?.proxyUrl && !shouldBypassProxy(url, proxyInfo.noProxy)) {
-    const proxyBudget = Math.max(ATTEMPT_TIMEOUT_MS, Math.min(REQUEST_TIMEOUT_MS, deadline - Date.now() + ATTEMPT_TIMEOUT_MS));
+    const proxyBudget = Math.max(ATTEMPT_TIMEOUT_MS, Math.min(effectiveTimeoutMs, deadline - Date.now() + ATTEMPT_TIMEOUT_MS));
     const proxyOutcome = await attemptViaSystemProxy(url, proxyInfo.proxyUrl, limit, binary, proxyBudget, proxyBudget);
     if (proxyOutcome.ok) return proxyOutcome.result;
     if (!proxyOutcome.retryable) throw proxyOutcome.error;
@@ -887,11 +922,20 @@ export function looksLikeImageBuffer(buf) {
 /** 抓取媒体字节并返回 Buffer（带 SSRF 防护；默认严格校验为图片，传入 requireImage: false 可抓取音视频流）。 */
 export async function safeFetchBuffer(urlString, maxBytes = 8 * 1024 * 1024, opts = {}) {
   validateLimit(maxBytes, 'maxBytes');
+  if (opts?.signal?.aborted) throw new Error('请求已取消');
   const MAX_REDIRECTS = 5;
   let { url, addresses } = await validateFetchUrl(urlString, opts);
+  const reqOpts = {
+    // 对不允许代理重新解析目标的媒体，只使用已校验的公网地址建立连接。
+    ...(opts.directOnly ? { forceRawDirectSocket: true } : {}),
+    ...(opts?.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+    ...(opts?.signal ? { signal: opts.signal } : {}),
+    ...(opts?.proxyPeerOpts ? { proxyPeerOpts: opts.proxyPeerOpts } : {}),
+  };
   for (let i = 0; i <= MAX_REDIRECTS; i++) {
-    const result = await requestOnce(url, addresses, maxBytes, true);
+    const result = await requestOnce(url, addresses, maxBytes, true, reqOpts);
     if ([301, 302, 303, 307, 308].includes(result.statusCode)) {
+      if (opts.followRedirects === false) throw new Error('此媒体请求不允许重定向');
       if (!result.redirect) throw new Error(`重定向缺少 Location: ${result.statusCode}`);
       const next = new URL(result.redirect, url).toString();
       ({ url, addresses } = await validateFetchUrl(next, opts));

@@ -17,6 +17,11 @@ import {
   sanitizeDisplayName,
 } from './text-and-member-heuristics.js';
 
+// 北京时间 06:00 换日，按最后一条真人消息归档。补跑或机器人跨日回复不应改变归档日期。
+export function wikiDiaryDate(lastHumanMs) {
+  return getAffectionBeijingDate(lastHumanMs - 6 * 3600_000);
+}
+
 export function createWikiDlqAndRelationMethods({
   db,
   isClosed = () => false,
@@ -55,12 +60,14 @@ export function createWikiDlqAndRelationMethods({
       LIMIT ?
     `).all(Math.max(5, Math.floor(maxPages / 2))).map((r) => r.scope);
     for (const sc of groupScopes) {
+      const compatSc = expandQqCompatibleScopes(sc);
+      const scHolders = compatSc.map(() => '?').join(', ');
       const facts = db.prepareCached(`
         SELECT category, content, importance, hits FROM memory_facts
-        WHERE scope = ? AND archived = 0 AND COALESCE(visibility, 'public') <> 'dm'
+        WHERE scope IN (${scHolders}) AND archived = 0 AND NOT (kind = 'habit' AND category = '候选习惯') AND COALESCE(visibility, 'public') <> 'dm'
         ORDER BY importance DESC, hits DESC, updated_at DESC LIMIT 18
-      `).all(sc);
-      const gm = db.prepareCached(`SELECT summary FROM group_memories WHERE scope = ?`).get(sc);
+      `).all(...compatSc);
+      const gm = db.prepareCached(`SELECT summary FROM group_memories WHERE scope IN (${scHolders}) ORDER BY (CASE WHEN summary <> '' THEN 0 ELSE 1 END), updated_at DESC LIMIT 1`).get(...compatSc);
       if (!facts.length && !gm?.summary) continue;
       const mdLines = [`# 群组知识页 (${sc})`, ''];
       if (gm?.summary) {
@@ -87,7 +94,7 @@ export function createWikiDlqAndRelationMethods({
     }
     // 2) 活跃成员结构化 Wiki 页
     const topProfiles = db.prepareCached(`
-      SELECT group_id, user_id, nickname, summary, dm_summary, tags_json, aliases_json, relation, affinity
+      SELECT group_id, user_id, nickname, summary, dm_summary, tags_json, aliases_json, relation, dm_relation, affinity
       FROM member_profiles
       WHERE user_id <> '' AND (msg_count >= 2 OR summary <> '' OR dm_summary <> '')
       ORDER BY updated_at DESC LIMIT ?
@@ -95,27 +102,36 @@ export function createWikiDlqAndRelationMethods({
     for (const p of topProfiles) {
       const scopeKey = formatProfileScope(p.group_id, p.user_id);
       const isPriv = isPrivateProfileGroupId(p.group_id);
+      const wcFlag = String(p.group_id || '').toLowerCase().startsWith('wechat:') ? 1 : 0;
+      const compatScopes = expandQqCompatibleScopes(scopeKey);
+      const scopeHolders = compatScopes.map(() => '?').join(', ');
       const facts = isPriv
         ? db.prepareCached(`
             SELECT category, content, importance FROM memory_facts
-            WHERE archived = 0 AND (owner_uid = ? OR scope = ?) AND COALESCE(visibility, 'public') = 'dm'
+            WHERE archived = 0 AND NOT (kind = 'habit' AND category = '候选习惯')
+              AND (owner_uid = ? OR scope IN (${scopeHolders}))
+              AND COALESCE(visibility, 'public') = 'dm'
+              AND ((? = 1 AND LOWER(scope) LIKE 'wechat:%') OR (? = 0 AND LOWER(scope) NOT LIKE 'wechat:%'))
             ORDER BY importance DESC, updated_at DESC LIMIT 14
-          `).all(p.user_id, scopeKey)
+          `).all(p.user_id, ...compatScopes, wcFlag, wcFlag)
         : db.prepareCached(`
             SELECT category, content, importance FROM memory_facts
-            WHERE archived = 0 AND owner_uid = ? AND COALESCE(visibility, 'public') <> 'dm'
+            WHERE archived = 0 AND NOT (kind = 'habit' AND category = '候选习惯')
+              AND owner_uid = ? AND scope IN (${scopeHolders})
+              AND COALESCE(visibility, 'public') <> 'dm'
             ORDER BY importance DESC, updated_at DESC LIMIT 14
-          `).all(p.user_id);
+          `).all(p.user_id, ...compatScopes);
       const tags = safeParseJsonArray(p.tags_json, 8);
       const aliases = safeParseJsonArray(p.aliases_json, 8);
       const summaryTxt = String((isPriv ? p.dm_summary : p.summary) || p.summary || '').trim();
+      const relationTxt = String((isPriv ? p.dm_relation : p.relation) || p.relation || '').trim();
       if (!facts.length && !summaryTxt && !tags.length) continue;
       const display = p.nickname || p.user_id;
       const md = [
         `# 人物档案 Wiki · ${display} (${p.user_id})`,
         '',
         `- **作用域**: ${scopeKey}`,
-        p.relation ? `- **关系定位**: ${p.relation}` : '',
+        relationTxt ? `- **关系定位**: ${relationTxt}` : '',
         aliases.length ? `- **常用称呼**: ${aliases.join('、')}` : '',
         tags.length ? `- **兴趣标签**: ${tags.join(' / ')}` : '',
         `- **当前好感度**: ${Number(p.affinity) || 0}`,
@@ -139,11 +155,10 @@ export function createWikiDlqAndRelationMethods({
         updated += 1;
       }
     }
-    // 3) 猫的记忆 0-Token 每日轻量日记页
+    // 3) 近 24 小时的轻量日记。没有可见事实时不生成空页。
     const dayWindowStart = nowMs - 24 * 3600_000;
-    const todayStr = getAffectionBeijingDate(nowMs);
     const activeDayScopes = db.prepareCached(`
-      SELECT scope, COUNT(*) AS cnt FROM raw_events
+      SELECT scope, COUNT(*) AS cnt, MAX(created_at) AS last_human_ms FROM raw_events
       WHERE created_at >= ? AND is_self = 0 AND (
         scope LIKE 'group:%' OR scope LIKE 'private:%'
         OR scope LIKE 'qq:group:%' OR scope LIKE 'qq:private:%'
@@ -156,7 +171,8 @@ export function createWikiDlqAndRelationMethods({
     for (const row of activeDayScopes) {
       const sc = String(row.scope || '').trim();
       if (!sc) continue;
-      const diaryKey = `diary:${sc}:${todayStr}`;
+      const diaryDate = wikiDiaryDate(row.last_human_ms);
+      const diaryKey = `diary:${sc}:${diaryDate}`;
       const existingDiary = db.prepareCached(`SELECT wiki_key, markdown FROM memory_wiki WHERE wiki_key = ?`).get(diaryKey);
       if (existingDiary && String(existingDiary.markdown || '').includes('<!-- llm-diary -->')) {
         continue;
@@ -169,29 +185,30 @@ export function createWikiDlqAndRelationMethods({
       const speakers = [...new Set(evs.map((e) => sanitizeDisplayName(e.nickname, 24) || e.user_id).filter(Boolean))].slice(0, 8);
       const hotTags = extractInterestTagsFromTexts(evs.map((e) => e.text), 6);
       const isPriv = /^(?:(?:qq|wechat):)?private:/i.test(sc);
+      const diaryScopes = expandQqCompatibleScopes(sc);
+      const diaryHolders = diaryScopes.map(() => '?').join(', ');
       const dayFacts = db.prepareCached(`
         SELECT category, content FROM memory_facts
-        WHERE scope = ? AND archived = 0 AND updated_at >= ?
+        WHERE scope IN (${diaryHolders}) AND archived = 0 AND updated_at >= ? AND NOT (kind = 'habit' AND category = '候选习惯')
           AND (${isPriv ? '1 = 1' : "COALESCE(visibility, 'public') <> 'dm'"})
         ORDER BY importance DESC, updated_at DESC LIMIT 8
-      `).all(sc, dayWindowStart);
+      `).all(...diaryScopes, dayWindowStart);
+      if (dayFacts.length === 0) continue;
       const md = [
-        `# ${todayStr} · ${isPriv ? '私聊日记' : '群聊日常纪要'} (${sc})`,
+        `# ${diaryDate} · ${isPriv ? '私聊日记' : '群聊日常纪要'} (${sc})`,
         '',
         `- **活跃发言**: ${evs.length} 条（${speakers.length ? `主要参与：${speakers.join('、')}` : '日常互动'}）`,
         hotTags.length ? `- **高频话题词**: ${hotTags.join(' / ')}` : '',
         '',
       ].filter(Boolean);
-      if (dayFacts.length > 0) {
-        md.push('## 当日沉淀事实');
-        for (const df of dayFacts) md.push(`- [${df.category || '记录'}] ${df.content}`);
-        md.push('');
-      }
+      md.push('## 当日沉淀事实');
+      for (const df of dayFacts) md.push(`- [${df.category || '记录'}] ${df.content}`);
+      md.push('');
       if (upsertWikiPageRow({
         wikiKey: diaryKey,
         kind: 'diary',
         scope: sc,
-        title: `${todayStr} · ${isPriv ? '私聊日记' : '群聊纪要'} (${sc})`,
+        title: `${diaryDate} · ${isPriv ? '私聊日记' : '群聊纪要'} (${sc})`,
         markdown: md.join('\n'),
         factCount: dayFacts.length,
         nowMs,
@@ -199,6 +216,21 @@ export function createWikiDlqAndRelationMethods({
         updated += 1;
       }
     }
+    // 4) 清理孤儿 Wiki 页（已删成员对应的 member:* 页与 0-fact 空壳自动日记）
+    try {
+      db.prepareCached(`
+        DELETE FROM memory_wiki
+        WHERE kind = 'member'
+          AND NOT EXISTS (
+            SELECT 1 FROM member_profiles mp
+            WHERE memory_wiki.wiki_key = ('member:' || mp.group_id || ':' || mp.user_id)
+          )
+      `).run();
+      db.prepareCached(`
+        DELETE FROM memory_wiki
+        WHERE kind = 'diary' AND fact_count <= 0 AND markdown NOT LIKE '%<!-- llm-diary -->%'
+      `).run();
+    } catch {}
     return updated;
   }
 
@@ -399,6 +431,11 @@ export function createWikiDlqAndRelationMethods({
         const sc = row.scope || payload.scope || '';
         const fw = filterEventsWithAntiFeedbackFirewall(payload.events || []);
         const out = await llmConsolidate({ scope: sc, events: fw.events });
+        // A profile deletion may remove the task or redact its source events
+        // while the model is running. Do not commit a stale model response.
+        const currentJob = db.prepareCached(`SELECT payload_json, status FROM memory_dlq WHERE id = ?`).get(Number(id));
+        if (!currentJob || currentJob.status === 'discarded') return { ok: true, id: Number(id), discarded: true, factsAdded: 0 };
+        if (currentJob.payload_json !== row.payload_json) return { ok: false, id: Number(id), error: 'dlq_source_changed_retry' };
         const privM = /^(?:(?:qq|wechat):)?private:(\d+)/i.exec(sc);
         const isPriv = Boolean(privM);
         const ownerUid = privM ? privM[1] : '';
@@ -437,7 +474,15 @@ export function createWikiDlqAndRelationMethods({
           nowMs,
           llmConsolidate: fn,
           recordDlqOnError: false,
+          expectedProfileGen: String(payload.profileGen || ''),
         });
+        if (cr?.ok === false && (cr.reason === 'profile_not_found' || cr.reason === 'profile_replaced')) {
+          db.prepareCached(`
+            UPDATE memory_dlq SET status = 'discarded', retry_count = retry_count + 1, error_message = ?, updated_at = ?
+            WHERE id = ?
+          `).run(String(cr.error || cr.reason).slice(0, 500), nowMs, Number(id));
+          return { ok: true, id: Number(id), discarded: true, factsAdded: 0 };
+        }
         if (cr?.llmFallbackReason) throw new Error(cr.llmFallbackReason);
         factsAdded = Number(cr?.factsAdded) || 0;
       } else {
@@ -462,15 +507,17 @@ export function createWikiDlqAndRelationMethods({
   async function replayAllPendingDlq({ llmConsolidate = null, llmMemberConsolidate = null, limit = 20, nowMs = Date.now() } = {}) {
     const items = listDlq({ status: 'pending', limit });
     let replayed = 0;
+    let discarded = 0;
     let failed = 0;
     const results = [];
     for (const item of items) {
       const r = await replayDlqItem(item.id, { llmConsolidate, llmMemberConsolidate, nowMs });
       results.push(r);
-      if (r.ok) replayed += 1;
+      if (r.discarded) discarded += 1;
+      else if (r.ok) replayed += 1;
       else failed += 1;
     }
-    return { ok: true, total: items.length, replayed, failed, results };
+    return { ok: true, total: items.length, replayed, discarded, failed, results };
   }
 
   function getWikiPage(wikiKey) {

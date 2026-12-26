@@ -1,5 +1,8 @@
 import { isExternalChatBackendMode } from '../external-chat-backend.js';
 import { canBudgetHistory } from './simple-question-budget.js';
+import { attachReplyTicket } from './reply-ticket.js';
+import { attachQqVideoTurn, resolveQqVideoTurn } from './qq-video-turn.js';
+import { attachRoleDiaryTurn, resolveRoleDiarySpeaker } from './role-diary-turn.js';
 import { passesMemoryQueryGate } from '../bm25-search.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { GEN1_ROLE_LINE_RE } from '../role-card.js';
@@ -21,11 +24,22 @@ import {
   isGroupSessionKey,
   isPrivateSessionKey,
 } from '../platform-key.js';
-import { classifyWakeVision } from '../async-vision-backfill.js';
+import { canBackfillVision, classifyWakeVision } from '../async-vision-backfill.js';
 import { requestsSelfImage } from '../v2-hybrid-speedup.js';
 import { SENSITIVE_RE } from '../sensitive.js';
 import { looksLikeUnfinished } from '../v2-wait.js';
 import { sanitizeUntrustedText } from '../qq-model-view.js';
+import {
+  buildProviderMemoryBlock,
+  buildProviderPersonaBlock,
+} from '../owner-context.js';
+import {
+  downgradeQqFacesForPlain,
+  isQqFaceEnabled,
+  lookupQqFaceById,
+  normalizeQqFaceConfig,
+  parseQqFaceSegments,
+} from '../qq-faces.js';
 import { escapeCqText, sleep, withTimeout } from './bootstrap-fs-and-lock.js';
 
 // 仅使用桥接层判定的唤醒原因；关键词或消息正文不能自行抬高队列优先级。
@@ -105,9 +119,11 @@ export function createSendChainAndPromptQueue(deps) {
     roleCardSignature,
     roleInjectStore,
     saveRoleInjectStore,
-    roleHintForMode,
+    roleHintForMode, resolveRoleAnchorText = () => '',
     convertExampleSpacesToComma,
     beforeAiTextSend = null,
+    retireSession,
+    ownerContext = null,
     appendActivity,
     log,
   } = deps;
@@ -192,7 +208,7 @@ export function createSendChainAndPromptQueue(deps) {
     return false;
   }
 
-  async function trySendGroupForward(groupId, rawText, sessionKey = '') {
+  async function trySendGroupForward(groupId, rawText, sessionKey = '', onSentMessageId = null) {
     const fwdKey = sessionKey || `group:${groupId}`;
     if (String(fwdKey).startsWith('wechat:') || (typeof isWechatKey === 'function' && isWechatKey(fwdKey))) return false;
     const pFwd = botPermissions.evaluate({ action: 'sendForward', actorRole: 'autonomous', groupId: String(groupId), sessionKey: fwdKey, commit: true });
@@ -209,11 +225,17 @@ export function createSendChainAndPromptQueue(deps) {
       });
       if (!nodes.length) return false;
       const targetBot = typeof getBotForKey === 'function' ? getBotForKey(fwdKey) : liveBot;
-      await withTimeout(
+      const fwdRes = await withTimeout(
         targetBot.call('send_group_forward_msg', { group_id: Number(groupId), messages: nodes }, { timeoutMs: SEND_TIMEOUT_MS }),
         SEND_TIMEOUT_MS,
         `QQ合并转发 ${fwdKey}`,
       );
+      if (fwdRes?.message_id != null) {
+        rememberSelfSentMessageId(fwdKey, fwdRes.message_id);
+        if (typeof onSentMessageId === 'function') {
+          try { onSentMessageId(fwdRes.message_id); } catch {}
+        }
+      }
       log(`[long_forward] 群 ${groupId} 超长回复（${String(rawText || '').length} 字）已打包为合并转发卡片发送`);
       return true;
     } catch (err) {
@@ -226,7 +248,7 @@ export function createSendChainAndPromptQueue(deps) {
     }
   }
 
-  function sendToQQ(key, msg, { ai = false, segments = null } = {}) {
+  function sendToQQ(key, msg, { ai = false, segments = null, checkCurrentTarget = null, forwardMode = 'auto', onSentMessageId = null } = {}) {
     const safeMsg = redactKnownTokensOnly(msg);
     const parsedTarget = typeof parsePlatformKey === 'function' ? parsePlatformKey(key) : null;
     const kind = parsedTarget ? parsedTarget.kind : key.split(':')[0];
@@ -241,7 +263,11 @@ export function createSendChainAndPromptQueue(deps) {
       try { beforeAiTextSend(key); } catch {}
     }
     let sendChain = sendChainFor(key);
-    const assertSendAllowed = captureSendGuard(key, { ai });
+    const checkSendPolicy = captureSendGuard(key, { ai });
+    const assertSendAllowed = () => {
+      if (checkCurrentTarget && checkCurrentTarget() !== true) throw new Error('发送目标已不再获准');
+      return checkSendPolicy();
+    };
     let thisCallFailed = false;
     // 最后一段确认后即可返回结果，后续同会话发送仍排在冷却之后。
     // 嵌套发送由外层链串行化，必须在本次调用内等完间隔。
@@ -255,14 +281,33 @@ export function createSendChainAndPromptQueue(deps) {
       rememberSendChain(key, paced);
       return result;
     }
+    const qqFaceCfg = typeof normalizeQqFaceConfig === 'function'
+      ? normalizeQqFaceConfig(cfg.socialV2?.qqFace)
+      : { enabled: true, maxPerBubble: 5, nonQqFallback: 'emoji' };
+    const plainFallback = (s) => (typeof downgradeQqFacesForPlain === 'function'
+      ? downgradeQqFacesForPlain(s, qqFaceCfg.nonQqFallback)
+      : s);
+    const buildPartSegments = (partText) => {
+      const escaped = escapeCqText(partText);
+      if (typeof isQqFaceEnabled === 'function' && typeof parseQqFaceSegments === 'function' && isQqFaceEnabled(cfg, key)) {
+        const parsed = parseQqFaceSegments(escaped, {
+          mode: 'qq',
+          maxPerBubble: qqFaceCfg.maxPerBubble,
+          nonQqFallback: qqFaceCfg.nonQqFallback,
+        });
+        if (parsed.hasFace) return parsed.segments;
+        return text(parsed.downgradedCount > 0 || parsed.invalidCount > 0 ? parsed.plainText : escaped);
+      }
+      return text(plainFallback(escaped));
+    };
     const safeSegments = [];
     if (Array.isArray(segments) && segments.length > 0) {
       for (const seg of segments) {
         if (seg?.type === 'text') {
           const cleanTxt = escapeCqText(redactKnownTokensOnly(String(seg.data?.text ?? '')));
           if (cleanTxt) safeSegments.push({ type: 'text', data: { text: cleanTxt } });
-        } else if (seg?.type === 'face' && /^\d{1,6}$/.test(String(seg.data?.id ?? '').trim())) {
-          safeSegments.push({ type: 'face', data: { id: String(seg.data.id).trim() } });
+        } else if (seg?.type === 'face' && typeof lookupQqFaceById === 'function' && lookupQqFaceById(seg.data?.id)) {
+          safeSegments.push({ type: 'face', data: { id: String(lookupQqFaceById(seg.data.id).id) } });
         }
       }
     }
@@ -275,6 +320,9 @@ export function createSendChainAndPromptQueue(deps) {
             ? await withTimeout(targetBot.sendPrivateMessage(Number(id), safeSegments), SEND_TIMEOUT_MS, `QQ发送 ${kind}:${id}`)
             : await withTimeout(targetBot.sendGroupMessage(Number(id), safeSegments), SEND_TIMEOUT_MS, `QQ发送 ${kind}:${id}`);
           rememberSelfSentMessageId(key, sent?.message_id);
+          if (typeof onSentMessageId === 'function' && sent?.message_id != null) {
+            try { onSentMessageId(sent.message_id); } catch {}
+          }
         })
         .catch((error) => {
           thisCallFailed = true;
@@ -287,19 +335,31 @@ export function createSendChainAndPromptQueue(deps) {
         });
       return finishSend(sendChain);
     }
-    const useForward = kind === 'group' && shouldPackLongForward(safeMsg, cfg.socialV2?.longForward);
+    const isQqGroup = kind === 'group'
+      && (!parsedTarget?.platform || parsedTarget.platform === 'qq')
+      && !String(key).startsWith('wechat:');
+    const fwdMode = String(forwardMode || 'auto').trim().toLowerCase();
+    const useForward = isQqGroup && (
+      fwdMode === 'force'
+        ? true
+        : (fwdMode === 'never' ? false : shouldPackLongForward(safeMsg, cfg.socialV2?.longForward))
+    );
     const parts = splitForQQ(safeMsg);
     lastSendFailed.delete(key);
     if (useForward) {
       sendChain = sendChain
         .then(async () => {
           assertSendAllowed();
-          const packed = await trySendGroupForward(id, safeMsg, key);
+          const packed = await trySendGroupForward(id, plainFallback(safeMsg), key, onSentMessageId);
           if (!packed) {
             for (const [index, part] of parts.entries()) {
               if (index > 0) await sleep(cfg.sendDelayMs);
               assertSendAllowed();
-              await withTimeout(targetBot.sendGroupMessage(Number(id), text(escapeCqText(part))), SEND_TIMEOUT_MS, `QQ发送 ${kind}:${id}`);
+              const sent = await withTimeout(targetBot.sendGroupMessage(Number(id), buildPartSegments(part)), SEND_TIMEOUT_MS, `QQ发送 ${kind}:${id}`);
+              rememberSelfSentMessageId(key, sent?.message_id);
+              if (typeof onSentMessageId === 'function' && sent?.message_id != null) {
+                try { onSentMessageId(sent.message_id); } catch {}
+              }
             }
           }
         })
@@ -319,8 +379,14 @@ export function createSendChainAndPromptQueue(deps) {
       sendChain = sendChain
         .then(async () => {
           assertSendAllowed();
-          if (kind === 'private') await withTimeout(targetBot.sendPrivateMessage(Number(id), text(escapeCqText(part))), SEND_TIMEOUT_MS, `QQ发送 ${kind}:${id}`);
-          else await withTimeout(targetBot.sendGroupMessage(Number(id), text(escapeCqText(part))), SEND_TIMEOUT_MS, `QQ发送 ${kind}:${id}`);
+          const outSegs = buildPartSegments(part);
+          const sent = kind === 'private'
+            ? await withTimeout(targetBot.sendPrivateMessage(Number(id), outSegs), SEND_TIMEOUT_MS, `QQ发送 ${kind}:${id}`)
+            : await withTimeout(targetBot.sendGroupMessage(Number(id), outSegs), SEND_TIMEOUT_MS, `QQ发送 ${kind}:${id}`);
+          rememberSelfSentMessageId(key, sent?.message_id);
+          if (typeof onSentMessageId === 'function' && sent?.message_id != null) {
+            try { onSentMessageId(sent.message_id); } catch {}
+          }
         })
         .catch((error) => {
           thisCallFailed = true;
@@ -562,9 +628,12 @@ export function createSendChainAndPromptQueue(deps) {
   function getSelfNickCandidates(sessionKey = '') {
     const liveSelfNick = typeof getSelfNickname === 'function' ? getSelfNickname() : selfNickname;
     const k = String(sessionKey || '').trim().toLowerCase();
+    const groupCard = !k.startsWith('wechat:') && isGroupSessionKey(sessionKey) && typeof deps.getCachedSelfGroupCard === 'function'
+      ? String(deps.getCachedSelfGroupCard(sessionKey) || '').trim()
+      : '';
     const rawList = k.startsWith('wechat:')
       ? [wechatHealth?.nickname, cfg.wechat?.selfName, liveSelfNick]
-      : [liveSelfNick];
+      : [groupCard, liveSelfNick];
     return [...new Set(rawList.map((n) => String(n || '').trim().toLowerCase()).filter(Boolean))];
   }
 
@@ -590,7 +659,7 @@ export function createSendChainAndPromptQueue(deps) {
     return JSON.stringify([!!owner, owner?.ownerQq ?? owner?.ownerQQ, owner?.ownerWechatId]);
   }
 
-  function inputPlan(key, st, context, reason) {
+  function inputPlan(key, st, context, reason, visionRows = st?.unread) {
     // Context includes sender names and earlier replies. Classify only new user text.
     const incoming = (st?.unread || []).filter(m => m && !m.isSelf).slice(-8);
     const texts = incoming.map(m => String(m.plain || m.text || '').trim());
@@ -604,7 +673,7 @@ export function createSendChainAndPromptQueue(deps) {
     const hasAnyMedia = incoming.some(m => m.hasMedia || m.media?.length || m.hasForward);
     const skipRemoteEmbed = Boolean(fast?.shortChatSkipRemoteEmbed !== false && !deepFactCue && !hasAnyMedia && query.length > 0 && query.length <= 24);
     const { explicit, defer } = classifyWakeVision({
-      isGroup: isGroupSessionKey(key), wakeReason: reason, unreadMessages: st?.unread,
+      isGroup: isGroupSessionKey(key), wakeReason: reason, unreadMessages: visionRows,
     });
     const recall = history ? Number(cfg.semanticAux?.historyEmbedTimeoutMs) || 1200
       : Number(cfg.semanticAux?.wakeEmbedTimeoutMs) || 150;
@@ -612,7 +681,8 @@ export function createSendChainAndPromptQueue(deps) {
       : Number(fast?.preCacheTimeoutMs) || 250;
     const cap = Number(fast?.wakePrepareTimeoutMs) || Math.max(recall, image);
     const ownerInterop = wakeAccess(key);
-    return { start: Date.now(), deferVision: !isActiveExternalBackend() && fast?.asyncVisionBackfill !== false && defer, access: accessKey(ownerInterop), ownerInterop, recallQuery, skipRemoteEmbed,
+    const deferVision = defer && !isActiveExternalBackend() && canBackfillVision(cfg);
+    return { start: Date.now(), deferVision, access: accessKey(ownerInterop), ownerInterop, recallQuery, skipRemoteEmbed,
       recall: Math.max(1, Math.min(cap, recall)), image: Math.max(1, Math.min(cap, image)) };
   }
 
@@ -685,16 +755,22 @@ export function createSendChainAndPromptQueue(deps) {
   }
 
   function startWakeInputs(key, reason, st, snapshotLimit) {
-    const recall = cfg.semanticAux?.enabled && cfg.semanticAux?.embeddingEnabled
+    const recall = !ownerContext?.isTargetKey?.(key) && cfg.semanticAux?.enabled && cfg.semanticAux?.embeddingEnabled
       && cfg.socialV2?.memoryV2?.enabled !== false && typeof sqliteMemory?.recallAsync === 'function';
-    const hasMedia = st.unread?.some(m => m?.hasMedia);
+    const hasMedia = st.unread?.some(m => m?.hasMedia || m?.media?.length);
     if (!recall && !hasMedia) return null;
     const query = extractContextQueryV2(st);
     const plan = inputPlan(key, st, query, reason);
     const wantImage = hasMedia && !plan.deferVision;
     if (!recall && !wantImage) return null;
     const facts = recall ? recallWakeFacts(key, st, plan) : null;
-    const snapshot = wantImage ? buildWakeSnapshotV2(key, { snapshotLimit }) : null;
+    const snapshot = wantImage
+      ? buildWakeSnapshotV2(key, {
+          snapshotLimit,
+          wakeReason: reason,
+          ...(Number(st.pendingWakeTriggerSeq) > 0 ? { triggerSeq: Number(st.pendingWakeTriggerSeq) } : {}),
+        })
+      : null;
     const images = snapshot && typeof preCacheWakeSnapshotImages === 'function'
       ? cacheWakeImages(key, snapshot, plan) : null;
     return { st, access: plan.access, token: st.agentToken, seq: st.lastUnreadSeq, query, facts, images, messages: snapshot?.messages };
@@ -728,7 +804,17 @@ export function createSendChainAndPromptQueue(deps) {
         items.shift();
         log(`队列满（${QUEUE_MAX}），丢弃最旧消息 (${key})`);
       }
-      items.push({ promptText, farewell: !!opts.farewell, silent: !!opts.silent, media: opts.media ?? [], wakeReason: opts.wakeReason, promptPreview: opts.promptPreview || '' });
+      items.push({
+        promptText,
+        farewell: !!opts.farewell,
+        silent: !!opts.silent,
+        media: opts.media ?? [],
+        wakeReason: opts.wakeReason,
+        promptPreview: opts.promptPreview || '',
+        ...(opts.eventId ? { eventId: opts.eventId } : {}),
+        ...(opts.userText !== undefined ? { userText: opts.userText } : {}),
+        ...(opts.selfUserId ? { selfUserId: opts.selfUserId } : {}),
+      });
       queued.set(key, items);
       return { ok: true, queued: true };
     }
@@ -758,10 +844,74 @@ export function createSendChainAndPromptQueue(deps) {
     let wakeState;
     let wakeToken;
     let wakeSnapshot;
+    let roleBondSpeakerId, diaryTriggerSeq, qqVideoTurn;
     const sessionReadyAt = Date.now();
     let wakeTiming;
     let rotatedReason = pendingCarryoverReasons.get(key) || '';
     if (rotatedReason) pendingCarryoverReasons.delete(key);
+    let providerTurn = null;
+    if (ownerContext?.isTargetKey?.(key) && !opts.skipProvider) {
+      if (opts.isProviderContinuation) {
+        const activeTurn = ownerContext.getActiveTurn?.(key);
+        const latestCtx = activeTurn?.context || ownerContext.getLatestContext?.(key);
+        if (!latestCtx) {
+          return { ok: false, error: '外部角色续写上下文已失效' };
+        }
+        providerTurn = { active: true, ok: true, context: latestCtx, scopeChanged: false, turn: activeTurn || null };
+      } else {
+        providerTurn = await ownerContext.prepareTurnForPrompt(key, {
+          sessionId,
+          wakeReason: opts.wakeReason || '',
+          eventId: opts.eventId || '',
+          userText: opts.userText || '',
+          selfUserId: opts.selfUserId || '',
+        });
+        if (providerTurn.active && !providerTurn.ok) {
+          log(`[owner-context] ${key} 获取假面上下文失败（已阻止降级到其他人格）: ${providerTurn.error}`);
+          appendActivity(`${key} [owner-context] 假面上下文不可用，已安全中止本轮`);
+          if (!opts.silent) {
+            await reportTurnFailure(key, 'error', { message: '假面上下文暂不可用' }, true);
+          }
+          return { ok: false, error: providerTurn.error || '外部角色上下文不可用' };
+        }
+        if (providerTurn.active && providerTurn.ok && providerTurn.scopeChanged) {
+          const stSwitch = getSocialV2State(key);
+          if (stSwitch) {
+            stSwitch.carryoverSummary = '';
+            delete stSwitch._promptDietCursor;
+          }
+          social.silentContext?.delete?.(key);
+          social.pendingSummaries?.delete?.(key);
+          if (social.recentMessages?.has?.(key)) {
+            const curMsgId = opts.eventId ? String(opts.eventId) : '';
+            const curList = social.recentMessages.get(key) || [];
+            const kept = curMsgId ? curList.filter((m) => m && String(m.messageId || '') === curMsgId) : [];
+            if (kept.length > 0) social.recentMessages.set(key, kept);
+            else social.recentMessages.delete(key);
+          }
+          if (typeof elasticRollover?.clearPreWashedSummary === 'function') {
+            elasticRollover.clearPreWashedSummary(key);
+          }
+          if (isAgyBackend && typeof api.rotateSessionConversation === 'function') {
+            const rot = api.rotateSessionConversation(sessionId, 'provider_scope_switch');
+            if (rot?.rotated) {
+              rotatedReason = 'provider_scope_switch';
+            } else if (rot?.queued && typeof retireSession === 'function') {
+              retireSession(key);
+              sessionId = await ensureSession(key);
+              rotatedReason = 'provider_scope_switch';
+            }
+          } else if (typeof retireSession === 'function') {
+            retireSession(key);
+            sessionId = await ensureSession(key);
+            rotatedReason = 'provider_scope_switch';
+          }
+          if (providerTurn.turn) providerTurn.turn.sessionId = sessionId;
+          log(`[owner-context] ${key} 假面切换 -> ${providerTurn.context.scopeId}，已隔离旧会话与本地上下文`);
+        }
+      }
+    }
+    const providerActive = Boolean(providerTurn?.active && providerTurn.ok);
     const liveState = typeof getState === 'function' ? getState() : (typeof state !== 'undefined' ? state : { sessions: {} });
     if (typeof elasticRollover !== 'undefined' && elasticRollover && typeof isGroupSessionKey === 'function') {
       elasticRollover.touchGroupActivity(key, {
@@ -777,8 +927,14 @@ export function createSendChainAndPromptQueue(deps) {
       if (autoRot.rotated) {
         rotatedReason = autoRot.reason;
         const stPre = getSocialV2State(key);
+        const stPreForSummary = providerActive
+          ? {
+              ...stPre,
+              recentMessages: ownerContext.filterMessagesForScope(key, stPre.recentMessages, providerTurn.context.scopeId),
+            }
+          : stPre;
         const preWarmed = (typeof elasticRollover !== 'undefined' && elasticRollover)
-          ? elasticRollover.consumePreWashedSummary(key, stPre, {
+          ? elasticRollover.consumePreWashedSummary(key, stPreForSummary, {
               rotationEpoch: Number.isInteger(autoRot.rotationCount) ? autoRot.rotationCount - 1 : undefined,
               sanitize: typeof sanitizeUntrustedText === 'function' ? sanitizeUntrustedText : ((s) => String(s ?? '')),
             })
@@ -856,10 +1012,13 @@ export function createSendChainAndPromptQueue(deps) {
         && wakeState?.modelSeenSeqs instanceof Set
         && wakeState.modelSeenSeqs.size > 0,
       );
+      const effectiveWakeTriggerSeq = Number(opts.triggerSeq || opts.retry?.triggerSeq || (typeof wakeReasonSeq === 'function' ? wakeReasonSeq(opts.wakeReason) : 0) || 0) || 0;
       wakeSnapshot = buildWakeSnapshotV2(
         key,
         {
           snapshotLimit,
+          wakeReason: opts.wakeReason,
+          ...(effectiveWakeTriggerSeq > 0 ? { triggerSeq: effectiveWakeTriggerSeq } : {}),
           minRecentAfterSeq: dietEligible ? Number(dietCursor.lastDeliveredSeq) || 0 : 0,
           ...(useDeltaSeenFilter ? { deltaSeenSeqs: wakeState.modelSeenSeqs, deltaAnchorRecent: 2 } : {}),
         },
@@ -883,7 +1042,8 @@ export function createSendChainAndPromptQueue(deps) {
         }
       }
       const wantRecallAsync = Boolean(
-        cfg.semanticAux?.enabled
+        !providerActive
+        && cfg.semanticAux?.enabled
         && cfg.semanticAux?.embeddingEnabled
         && cfg.socialV2?.memoryV2?.enabled !== false
         && typeof sqliteMemory?.recallAsync === 'function',
@@ -892,7 +1052,11 @@ export function createSendChainAndPromptQueue(deps) {
         ? extractContextQueryV2(wakeState)
         : '';
       slangContextQuery = wakeContextQuery || (typeof extractContextQueryV2 === 'function' ? extractContextQueryV2(wakeState) : '');
-      const plan = inputPlan(key, wakeState, wakeContextQuery, opts.wakeReason);
+      // Vision must only classify messages actually included in this turn, not
+      // arrivals after the snapshot window. Keep raw media metadata for classification.
+      const visionSeqs = new Set(wakeSnapshot?.messages?.map(msg => msg.seq));
+      const visionRows = (wakeState.unread || []).filter(msg => visionSeqs.has(msg.seq));
+      const plan = inputPlan(key, wakeState, wakeContextQuery, opts.wakeReason, visionRows);
       const deferVision = !wakeSnapshot || plan.deferVision;
       const reuse = early && early.access === plan.access && early.st === wakeState && early.seq === wakeState.lastUnreadSeq
         && early.token === wakeToken && early.query === wakeContextQuery;
@@ -948,11 +1112,20 @@ export function createSendChainAndPromptQueue(deps) {
         if (preCachedImages.length) {
           wakeSnapshot.preCachedImages = preCachedImages;
         }
+        const hasImageInSnapshot = visionRows.some(row => Array.isArray(row.media) && row.media.length
+          ? row.media.some(item => ['image', 'face', 'sticker'].includes(item?.kind || item?.type))
+          : row.hasMedia);
+        const uncachedImageHint = preCachedImages.length === 0 && hasImageInSnapshot && cfg.socialV2?.tools?.getImages !== false
+          ? ' 若需看图，请对快照中对应消息调用 qq_get_message_images，传入当前 key 和该消息的 messageId，按本轮只读工具参数说明调用；不要用其他消息或猜测替代。'
+          : '';
+        const skippedNote = Number(wakeSnapshot.skippedOlderUnreadCount) > 0
+          ? `（已聚焦含触发消息的最新窗口，略过更早 ${wakeSnapshot.skippedOlderUnreadCount} 条潜水期未读；如需翻更早上下文可查最近消息/历史）`
+          : '';
         if (guidedWake) {
           const visionDirectNote = externalNativeVisionReady ? '图片已作为原生多模态画面直接附带，无需额外调看图工具，可直接流式回复。' : '';
-          snapBlock = `\n\n【本次消息快照】\n${JSON.stringify(wakeSnapshot)}\n快照已完整，无需再查未读或等待。${visionDirectNote}仅确认已处理的本地 seq=${wakeSnapshot.readThroughSeq}，新消息留待下轮。`;
+          snapBlock = `\n\n【本次消息快照】\n${JSON.stringify(wakeSnapshot)}\n快照已完整${skippedNote}，无需再查未读或等待。${visionDirectNote}仅确认已处理的本地 seq=${wakeSnapshot.readThroughSeq}，新消息留待下轮。`;
         } else if (dietEligible && !preCachedImages.length) {
-          snapBlock = `\n\n【本次消息快照】\n${JSON.stringify(wakeSnapshot)}\n（接续本会话：上方为本轮增量消息，partial=true 可调 qq_get_unread_messages(afterSeq=readThroughSeq)，收尾请用快照 readThroughSeq）`;
+          snapBlock = `\n\n【本次消息快照】\n${JSON.stringify(wakeSnapshot)}\n（接续本会话：上方为本轮增量消息${skippedNote}，partial=true 可调 qq_get_unread_messages(afterSeq=readThroughSeq)，收尾请用快照 readThroughSeq）${uncachedImageHint}`;
         } else {
           const activeAgyMode = String(api?.getEffectiveBackend?.() || api?.backendMode || cfg?.agy?.backendMode || cfg?.agy?.mode || '').trim().toLowerCase();
           const waitCallableInSnap = Boolean(
@@ -962,7 +1135,13 @@ export function createSendChainAndPromptQueue(deps) {
           const waitSnapGuide = waitCallableInSnap
             ? '先处理当前消息；回复前若对方明显话没说完，可用 qq_wait_for_messages(purpose="reply") 补足短静默，已安静够久会立即返回，不要先长等。'
             : '请直接处理当前消息并一步收尾，无需额外等待。';
-          snapBlock = `\n\n【本次消息快照】\n${JSON.stringify(wakeSnapshot)}\n以上消息已提供，无需重复查询；partial=true 时用 qq_get_unread_messages(afterSeq=readThroughSeq) 继续读取。${waitSnapGuide}收尾只确认你已处理的 readThroughSeq（本地 seq，非 QQ messageId），传给 qq_mark_read 或 qq_set_wake_config 的 throughSeq；新到消息留待处理。`;
+          // Cached images are described after dequeue, once the actual backend is known.
+          snapBlock = `\n\n【本次消息快照】\n${JSON.stringify(wakeSnapshot)}\n以上消息已提供${skippedNote}，无需重复查询；partial=true 时用 qq_get_unread_messages(afterSeq=readThroughSeq) 继续读取。${waitSnapGuide}${uncachedImageHint}收尾只确认你已处理的 readThroughSeq（本地 seq，非 QQ messageId），传给 qq_mark_read 或 qq_set_wake_config 的 throughSeq；新到消息留待处理。`;
+        }
+        const hasFoldedInSnapshot = [...(wakeSnapshot.messages || []), ...(wakeSnapshot.recent || [])]
+          .some((m) => m && m.folded === true);
+        if (hasFoldedInSnapshot && cfg.socialV2?.tools?.getMessageDetail !== false) {
+          snapBlock += '\n提示：快照中含 folded:true 的长消息已自动折叠预览；若需看完整原文再回应，请调用 qq_get_message_detail(key, messageId) 读取全文。';
         }
         auditSections.snapshot = snapBlock;
       }
@@ -971,7 +1150,7 @@ export function createSendChainAndPromptQueue(deps) {
       const shownRows = (wakeState.unread || []).filter(m => shownSeqs.has(m.seq) && !m.isSelf);
       const question = shownRows.findLast(m => /上午|下午|早上|昨天|前天|记得|之前|说过|答应|当时|上次/.test(m.plain || m.text)) || shownRows.at(-1);
       let episode = null;
-      if (cfg.socialV2?.memoryV2?.enabled !== false && cfg.socialV2?.memoryV2?.groupEpisodes !== false
+      if (!providerActive && cfg.socialV2?.memoryV2?.enabled !== false && cfg.socialV2?.memoryV2?.groupEpisodes !== false
           && question && typeof sqliteMemory?.episodes?.recall === 'function') {
         const hit = sqliteMemory.episodes.recall({
           key, query: question.plain || question.text || '', speaker: String(question.userId || ''),
@@ -980,7 +1159,13 @@ export function createSendChainAndPromptQueue(deps) {
         if (hit && (hit.explicit || !dietEligible || hit.block !== dietCursor?.lastEpisode)) episode = hit;
       }
       dietMeta.episode = episode;
+      diaryTriggerSeq = Number(opts.triggerSeq || opts.retry?.triggerSeq || 0);
+      roleBondSpeakerId = resolveRoleDiarySpeaker(key, wakeState, wakeSnapshot, diaryTriggerSeq);
+      qqVideoTurn = resolveQqVideoTurn({ key, st: wakeState, snapshot: wakeSnapshot, triggerSeq: effectiveWakeTriggerSeq,
+        selfNames: [resolveSessionRole?.(key), ...getSelfNickCandidates(key)].filter(Boolean) });
       promptText = buildWakePromptV2(key, opts.wakeReason, {
+        qqVideoTurn, roleBondSpeakerId,
+        providerScopeContext: providerActive ? providerTurn.context : null,
         compactHistory: Boolean(cfg.socialV2?.fastPath?.simpleQuestionCompact === true
           && dietEligible && guidedWake && !activeSessionStats?.running && !episode?.explicit
           && canBudgetHistory(key, wakeState, wakeSnapshot, dietCursor, opts, getSelfUserId?.())),
@@ -1037,6 +1222,21 @@ export function createSendChainAndPromptQueue(deps) {
           livePromptPreview = summarizePromptForLivePreview(promptText);
         }
       }
+    } else if (providerActive && !opts.isProviderContinuation && !opts.isSilentSummary) {
+      if (!livePromptPreview && typeof summarizePromptForLivePreview === 'function') {
+        livePromptPreview = summarizePromptForLivePreview(promptText);
+      }
+      const personaBlock = buildProviderPersonaBlock(providerTurn.context);
+      const memoryBlock = buildProviderMemoryBlock(providerTurn.context);
+      const ctxBlock = (rotatedReason && !providerTurn.scopeChanged && typeof buildContextBlock === 'function')
+        ? buildContextBlock(key)
+        : '';
+      promptText = [
+        personaBlock,
+        memoryBlock,
+        ctxBlock ? `【前情对话接力】\n${ctxBlock}` : '',
+        promptText,
+      ].filter(Boolean).join('\n\n');
     } else if (!opts.silent) {
       if (!livePromptPreview && typeof summarizePromptForLivePreview === 'function') {
         livePromptPreview = summarizePromptForLivePreview(promptText);
@@ -1049,9 +1249,10 @@ export function createSendChainAndPromptQueue(deps) {
       slangContextQuery = `${String(promptText || '').slice(0, 600)} ${recentPlainQuery}`.trim();
       const sharedMemBlock = typeof sharedMemory?.buildPromptInjection === 'function'
         ? sharedMemory.buildPromptInjection({
-            isOwnerSession: isOwnerNow,
+            isOwnerSession: isOwnerNow, sessionKey: key, qzoneMemberIds: deps.qzoneMembersForPrompt?.(key),
             isGroupSession: typeof isGroupSessionKey === 'function' ? isGroupSessionKey(key) : false,
-            contextQuery: `${promptText.slice(0, 300)} ${recentPlainQuery}`.trim(),
+            contextQuery: recentPlainQuery,
+            qzoneQuery: (social.recentMessages?.get?.(key) || []).filter(m => m && !m.isSelf && !m.recalled && !m.kind).slice(-1).map(m => m.plain || m.text || "").join(" "),
           })
         : '';
       const curMode = typeof getCurrentMode === 'function' ? getCurrentMode() : currentMode;
@@ -1073,6 +1274,20 @@ export function createSendChainAndPromptQueue(deps) {
       }
     } else if (!livePromptPreview && typeof summarizePromptForLivePreview === 'function') {
       livePromptPreview = summarizePromptForLivePreview(promptText);
+    }
+    if (!slangContextQuery) {
+      try {
+        const v2St = typeof getSocialV2State === 'function' ? getSocialV2State(key) : null;
+        const unreadMsgs = Array.isArray(v2St?.unread) ? v2St.unread : [];
+        const recentMsgs = Array.isArray(v2St?.recentMessages) ? v2St.recentMessages : [];
+        const pool = unreadMsgs.length > 0 ? unreadMsgs.slice(-12) : recentMsgs.slice(-6);
+        slangContextQuery = pool
+          .filter((m) => m && !m.isSelf)
+          .map((m) => String(m.plain || m.text || ''))
+          .filter(Boolean)
+          .join('\n')
+          .trim();
+      } catch {}
     }
     const rawWithSlang = withSlangContext(promptText, key, { contextQuery: slangContextQuery });
     const slangFits = rawWithSlang.length <= promptCharBudget || rawWithSlang.length === promptText.length;
@@ -1105,6 +1320,26 @@ export function createSendChainAndPromptQueue(deps) {
       return opts.wakeReason ? skipWake() : { ok: true, skipped: true };
     }
     if (opts.farewell) social.exitingSessions.add(sessionId);
+    const snapshotIntactInPrompt = Boolean(wakeSnapshot && auditSections?.snapshot
+      && finalPromptWithSlang.endsWith(auditSections.snapshot));
+    if (snapshotIntactInPrompt && !opts.silent && !opts.lookupContinuation && wakeState.agentToken === wakeToken) {
+      attachQqVideoTurn(wakeTiming, qqVideoTurn, sessionId);
+    }
+    if (roleBondSpeakerId && snapshotIntactInPrompt && !opts.silent && !opts.lookupContinuation
+        && !providerActive && cfg.socialV2?.memoryV2?.enabled !== false && wakeState.agentToken === wakeToken) {
+      attachRoleDiaryTurn(wakeTiming, { key, sessionId, st: wakeState, triggerSeq: diaryTriggerSeq,
+        userId: roleBondSpeakerId, roleName: dietMeta.roleDiaryName });
+    }
+    if (opts.replyDelivery && wakeTiming && !opts.silent && !opts.lookupContinuation && !providerActive) {
+      const seq = opts.replyDelivery.source.seq;
+      attachReplyTicket({
+        key, sessionId, delivery: opts.replyDelivery, wakeTiming, snapshot: wakeSnapshot, st: wakeState,
+        intact: !!suffix && finalPromptWithSlang.endsWith(suffix),
+        current: () => !wakeBlocked() && isCurrentSession(key, sessionId) && isOwnerQqSessionKey?.(key)
+          && isSessionAllowedInCurrentMode(key) && socialV2.conversations.get(canonicalV2Key(key)) === wakeState
+          && wakeState.agentToken === wakeToken && wakeState.lastUnreadSeq === seq,
+      });
+    }
     let accepted;
     try {
       accepted = await api.sessions.prompt({
@@ -1117,7 +1352,7 @@ export function createSendChainAndPromptQueue(deps) {
           : {}),
         // auto 和配额切换都可能在排队后改变后端。看图指令由实际执行本轮的后端生成。
         ...(isAgyBackend && (wakeSnapshot?.preCachedImages?.length
-          || wakeSnapshot?.messages?.some(m => m.media?.some(item => item?.kind === 'image' || item?.kind === 'sticker')))
+          || wakeSnapshot?.messages?.some(m => m.media?.some(item => ['image', 'sticker'].includes(item?.kind || item?.type))))
           ? { hasWakeImages: true } : {}),
         ...(wakeTiming ? { wakeTiming } : {}),
         ...(isAgyBackend && opts.lookupContinuation ? {
@@ -1129,10 +1364,12 @@ export function createSendChainAndPromptQueue(deps) {
       });
     } catch (error) {
       if (opts.farewell) social.exitingSessions.delete(sessionId);
+      if (providerActive && !opts.isProviderContinuation) ownerContext?.clearActiveTurn?.(key);
       throw error;
     }
     if (!accepted.result.ok) {
       if (opts.farewell) social.exitingSessions.delete(sessionId);
+      if (providerActive && !opts.isProviderContinuation) ownerContext?.clearActiveTurn?.(key);
       const errText = `${accepted.result.error.code}: ${accepted.result.error.message}`;
       const safeErrText = shouldAuditKey(key) && SENSITIVE_RE.test(errText) ? '（含敏感信息，已隐藏）' : errText;
       await reportTurnFailure(key, 'error', { message: errText }, !opts.silent);
@@ -1143,13 +1380,14 @@ export function createSendChainAndPromptQueue(deps) {
         && wakeState.agentToken === wakeToken) {
       if (!dietMeta.sqliteSkipped) dietMeta.confirmMemory?.(finalPromptWithSlang);
       // 直接比较本轮组装的完整快照，避免消息中的伪标记或相似序号导致错误确认。
-      const snapshotIntactInPrompt = Boolean(wakeSnapshot && auditSections.snapshot
-        && finalPromptWithSlang.endsWith(auditSections.snapshot));
       const deliveredUnreadMsgs = snapshotIntactInPrompt ? wakeSnapshot.messages : [];
       const deliveredRecentMsgs = snapshotIntactInPrompt ? wakeSnapshot.recent : [];
       const injected = snapshotIntactInPrompt && dietMeta.episode && finalPromptWithSlang.includes(dietMeta.episode.block);
       if (injected) sqliteMemory.episodes.track(dietMeta.episode);
-      if (snapshotIntactInPrompt) noteModelMessagesV2(wakeState, [...deliveredUnreadMsgs, ...deliveredRecentMsgs]);
+      const skippedUnreadMsgs = (snapshotIntactInPrompt && Array.isArray(wakeSnapshot._skippedUnreadMsgs))
+        ? wakeSnapshot._skippedUnreadMsgs
+        : [];
+      if (snapshotIntactInPrompt) noteModelMessagesV2(wakeState, [...skippedUnreadMsgs, ...deliveredUnreadMsgs, ...deliveredRecentMsgs]);
       if (isAgyBackend && cfg.socialV2?.fastPath?.promptDiet !== false) {
         let snapMaxSeq = snapshotIntactInPrompt ? (Number(wakeSnapshot?.readThroughSeq) || 0) : (Number(dietCursor?.lastDeliveredSeq) || 0);
         for (const list of [deliveredUnreadMsgs, deliveredRecentMsgs]) {
@@ -1218,7 +1456,14 @@ export function createSendChainAndPromptQueue(deps) {
     const curModeAfter = typeof getCurrentMode === 'function' ? getCurrentMode() : currentMode;
     if (accepted.result.value.command?.text && !opts.silent && curModeAfter !== 'reserved2') {
       if (opts.farewell) social.exitingSessions.delete(sessionId);
-      await auditAndSend(key, mdToPlain(accepted.result.value.command.text));
+      const plainCmd = mdToPlain(accepted.result.value.command.text);
+      const sentCmd = await auditAndSend(key, plainCmd);
+      if (sentCmd && lastSendSucceeded(key)) {
+        ownerContext?.recordDeliveredText?.(key, [plainCmd]);
+        ownerContext?.markTurnCompleted?.(key);
+      } else {
+        ownerContext?.clearActiveTurn?.(key);
+      }
     } else if (accepted.result.value.command?.text && opts.silent && opts.farewell) {
       social.exitingSessions.delete(sessionId);
     }
@@ -1279,35 +1524,31 @@ export function createSendChainAndPromptQueue(deps) {
     promptQueues.clear();
   }
 
-  function roleForWake(key, { allowStub = true, forceFull = false } = {}) {
+  function roleForWake(key, { allowStub = true, forceFull = false, readOnly = false } = {}) {
     const activeRole = resolveSessionRole(key);
     if (!activeRole) return { text: '', full: false };
+    if (readOnly && forceFull) return { text: currentRoleHintV2(key), full: true };
     const every = Math.max(1, Number(cfg.role?.injectEveryNWakes) || 12);
-    const liveState = typeof getState === 'function' ? getState() : (typeof state !== 'undefined' ? state : { sessions: {} });
-    const sessionTag = key ? String(liveState.sessions[key] ?? '') : '';
-    const cs = (sessionTag && isAgyBackend && typeof api.getSessionContextStats === 'function')
-      ? api.getSessionContextStats(sessionTag)
-      : null;
+    const liveState = getState ? getState() : state;
+    const sessionTag = key ? String(liveState?.sessions?.[key] ?? '') : '';
+    const cs = (sessionTag && isAgyBackend && api.getSessionContextStats) ? api.getSessionContextStats(sessionTag) : null;
     const rotTag = cs ? `:r${Number(cs.rotationCount) || 0}` : '';
     const curConvId = String(cs?.conversationId || '').trim();
     const sig = `${roleCardSignature(activeRole)}@${sessionTag}${rotTag}`;
-    const fullText = () => currentRoleHintV2(key);
     let full = true;
     if (key && allowStub) {
       const store = roleInjectStore();
-      const rec = store[key] && typeof store[key] === 'object' ? store[key] : { sig: '', n: 0 };
+      const base = store[key] && typeof store[key] === 'object' ? store[key] : { sig: '', n: 0 };
+      const rec = readOnly ? { ...base } : base;
       const n = Math.max(0, Number(rec.n) || 0);
       const now = Date.now();
       const dedupeMs = Number.isFinite(Number(cfg.role?.injectDedupeWindowMs)) ? Number(cfg.role.injectDedupeWindowMs) : 8000;
       const sameWake = dedupeMs > 0 && rec.lastAt && now - Number(rec.lastAt) < dedupeMs && rec.sig === sig;
+      if (rec.lastAt && now - Number(rec.lastAt) >= Math.max(60_000, Number(cfg.role?.reanchorIdleMs) || 2700_000)) rec.sig = '';
       const freshUnderlying = Boolean(cs && !curConvId);
       const convSwitched = Boolean(rec.convId && curConvId && rec.convId !== curConvId);
       if (forceFull || freshUnderlying || convSwitched || rec.sig !== sig) {
-        rec.sig = sig;
-        rec.convId = curConvId;
-        rec.n = 1;
-        rec.lastFull = true;
-        rec.lastAt = now;
+        Object.assign(rec, { sig, convId: curConvId, n: 1, lastFull: true, lastAt: now });
         full = true;
       } else if (sameWake) {
         if (curConvId && !rec.convId) rec.convId = curConvId;
@@ -1316,25 +1557,25 @@ export function createSendChainAndPromptQueue(deps) {
         if (curConvId && !rec.convId) rec.convId = curConvId;
         const lockPrefix = Boolean(curConvId) && cfg.role?.lockPrefixInActiveConv !== false;
         full = every <= 1 ? true : (lockPrefix ? false : (n % every === 0));
-        rec.n = n + 1;
-        rec.lastFull = full;
-        rec.lastAt = now;
+        Object.assign(rec, { n: n + 1, lastFull: full, lastAt: now });
       }
-      store[key] = rec;
-      saveRoleInjectStore();
+      if (!readOnly) { store[key] = rec; saveRoleInjectStore(); }
     }
     if (!full) {
+      const anchor = resolveRoleAnchorText?.(activeRole, key) || '';
       return {
-        text: `【当前角色】${activeRole}（角色卡已在本会话前面完整给过，继续按它说话；需要回顾请调用 qq_get_prompt(section="role")）`,
+        text: anchor
+          ? `【当前角色】${activeRole}（灵魂锚点：${anchor}；完整角色卡已在本会话前面给过，需要回顾请调用 qq_get_prompt(section="role")）`
+          : `【当前角色】${activeRole}（角色卡已在本会话前面完整给过，继续按它说话；需要回顾请调用 qq_get_prompt(section="role")）`,
         full: false,
       };
     }
-    return { text: fullText(), full: true };
+    return { text: currentRoleHintV2(key), full: true };
   }
 
   function currentRoleHintV2(key = null) {
     const targetRole = key ? resolveSessionRole(key) : readRoleState().role;
-    const raw = roleHintForMode('v2', targetRole);
+    const raw = roleHintForMode('v2', targetRole, key);
     if (!raw) return '';
     const lines = raw.split('\n');
     const kept = [];

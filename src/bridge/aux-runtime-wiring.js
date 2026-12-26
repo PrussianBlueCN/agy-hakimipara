@@ -11,9 +11,11 @@ import {
   executeAgyCliPrintTurn,
   resolveAgyBinary,
   resolveEffectiveContextGuard,
+  validateSafeAgyBinaryPath,
 } from '../agy-client.js';
 import {
   archiveClientConversationQuietly,
+  discoverClientLanguageServer,
   executeClientLsTurn,
 } from '../client-ls-runner.js';
 import {
@@ -24,6 +26,9 @@ import {
 } from '../external-chat-backend.js';
 import { createSemanticAuxClient } from '../semantic-backend.js';
 import { createElasticRolloverManager } from '../v2-hybrid-speedup.js';
+import { createDecisionTraceStore } from '../decision-trace.js';
+import { createConfigSnapshotManager } from '../config-snapshots.js';
+import { registerConfigSnapshotHook } from './bootstrap-fs-and-lock.js';
 
 /**
  * 解析 semanticAux 实际生效配置：
@@ -82,6 +87,8 @@ export function createSemanticAndRolloverRuntime({
   slowWorkerPool,
   proxyAwareFetch,
   compressPrivateSessionSummaryV2,
+  resolveSessionRole,
+  getSelfDisplayName,
   sanitizeUntrustedText,
   truncateText,
   log,
@@ -90,12 +97,63 @@ export function createSemanticAndRolloverRuntime({
   try { fs.mkdirSync(SEMANTIC_AUX_WS_DIR, { recursive: true }); } catch {}
   let activeSemanticAuxTurns = 0;
 
+  // 初始化控制台运维中心共享设施：决策追踪环形缓冲 & config.json 自动快照回滚器
+  const decisionTrace = createDecisionTraceStore({ maxEntries: 120 });
+  const configSnapshots = createConfigSnapshotManager({
+    dataDir: ROOT,
+    stateDir: STATE_DIR,
+    maxSnapshots: 5,
+    log,
+  });
+  registerConfigSnapshotHook(path.join(ROOT, 'config.json'), (fp, reason) => {
+    configSnapshots.captureBeforeWrite(fp, reason);
+  });
+  globalThis.__hakimiDecisionTrace = decisionTrace;
+  globalThis.__hakimiConfigSnapshots = configSnapshots;
+
+  // 探测与实际启动使用同一个路径。裸命令查 PATH，相对路径以子进程的工作目录为准。
+  function availableCliPath(bin) {
+    const check = validateSafeAgyBinaryPath(bin);
+    if (!check.ok || !check.value) return '';
+    const command = check.value;
+    const dirs = path.basename(command) === command
+      ? (process.env.PATH ?? (process.platform === 'win32' ? '' : '/usr/bin:/bin')).split(path.delimiter)
+      : [''];
+    // spawn 不经过 shell，Windows 的裸命令对应 .exe，不能直接运行 .cmd。
+    const name = process.platform === 'win32' && !path.extname(command) ? command + '.exe' : command;
+    if (process.platform === 'win32' && !/\.exe$/i.test(name)) return '';
+    for (const dir of dirs) {
+      const file = path.resolve(SEMANTIC_AUX_WS_DIR, dir.replace(/^"(.*)"$/, '$1'), name);
+      if (!validateSafeAgyBinaryPath(file).ok) continue;
+      try {
+        fs.accessSync(file, fs.constants.X_OK);
+        if (fs.statSync(file).isFile()) return file;
+      } catch { /* 继续查找 PATH 中的下一项 */ }
+    }
+    return '';
+  }
+
   const semanticAux = createSemanticAuxClient({
     getConfig: () => {
       const cfg = getCfg();
       const api = getApi();
       const rawExt = api?.getExternalApiConfig?.({ maskSecret: false }) || cfg?.agy?.externalApi;
       return resolveEffectiveSemanticAuxConfig(cfg, rawExt);
+    },
+    antigravityReadyFn: async ({ force }) => {
+      const cfg = getCfg();
+      const api = getApi();
+      const mode = String(cfg.agy?.backendMode || 'auto').toLowerCase();
+      if (isExternalChatBackendMode(mode)) {
+        return isExternalProviderConfigured(api?.getExternalApiConfig?.({ maskSecret: false }), mode);
+      }
+      if (mode !== 'client-ls' && availableCliPath(resolveAgyBinary(cfg.agy?.binaryPath || '', { dataDir: ROOT }))) return true;
+      if (mode === 'agy-cli') return false;
+      if (mode !== 'client-ls' && api?.getFallbackExternalBackend?.()) return true;
+      if (typeof api?.refreshClientLsStatus === 'function') {
+        return (await api.refreshClientLsStatus({ force }))?.connected === true;
+      }
+      return Boolean(await discoverClientLanguageServer({ force }));
     },
     antigravityChatFn: async ({ model, prompt, timeoutMs }) => {
       const cfg = getCfg();
@@ -105,8 +163,8 @@ export function createSemanticAndRolloverRuntime({
         const targetModel = model || cfg.agy?.model || DEFAULT_AGY_MODEL;
         const backendMode = String(cfg.agy?.backendMode || 'auto').toLowerCase();
         const cliBin = resolveAgyBinary(cfg.agy?.binaryPath || '', { dataDir: ROOT });
-        const runCliFallback = () => executeAgyCliPrintTurn({
-          binaryPath: cliBin,
+        const runCliFallback = binaryPath => executeAgyCliPrintTurn({
+          binaryPath,
           dataDir: ROOT,
           workspaceDir: SEMANTIC_AUX_WS_DIR,
           botAgyHome: cfg.agy?.botAgyHome || process.env.BOT_AGY_HOME || '',
@@ -117,22 +175,32 @@ export function createSemanticAndRolloverRuntime({
         });
         const runClientLs = async () => {
           let convId = '';
+          let settledCleanly = false;
+          const rawPrompt = String(prompt ?? '');
+          const sandboxPrompt = rawPrompt.startsWith('<!-- qq-cat-sandbox -->')
+            ? rawPrompt
+            : `<!-- qq-cat-sandbox -->\n${rawPrompt}`;
           try {
             try { fs.mkdirSync(SEMANTIC_AUX_WS_DIR, { recursive: true }); } catch {}
             const res = await executeClientLsTurn({
               workspaceDir: SEMANTIC_AUX_WS_DIR,
               stateDir: STATE_DIR,
               sessionKey: 'semantic-aux',
+              deleteCompletedSemanticTurn: cfg.semanticAux?.deleteCompletedSemanticTurn === true,
               model: targetModel,
-              promptText: prompt,
+              promptText: sandboxPrompt,
+              rawEnvelope: true,
+              registerSandbox: true,
+              customTags: ['qq-cat', 'semantic-aux'],
               timeoutMs: timeoutMs || 45_000,
               log: () => {},
               onConversationId: (id) => { convId = id; },
             });
             convId = res?.conversationId || convId;
-            return res?.response || '';
+            settledCleanly = true;
+            return res;
           } finally {
-            if (convId) {
+            if (convId && !settledCleanly) {
               void archiveClientConversationQuietly(convId, { tags: ['qq-cat', 'semantic-aux'] }).catch(() => {});
             }
           }
@@ -149,18 +217,19 @@ export function createSemanticAndRolloverRuntime({
           fetchImpl: proxyAwareFetch,
         });
         try { fs.mkdirSync(SEMANTIC_AUX_WS_DIR, { recursive: true }); } catch {}
-        if (isExternalChatBackendMode(backendMode)) return (await runExt(backendMode, false))?.response || '';
-        if (backendMode === 'agy-cli') return (await runCliFallback())?.response || '';
+        if (isExternalChatBackendMode(backendMode)) return await runExt(backendMode, false);
+        if (backendMode === 'agy-cli') return await runCliFallback(availableCliPath(cliBin) || cliBin);
         if (backendMode === 'client-ls') return await runClientLs();
         try {
           return await runClientLs();
         } catch (lsErr) {
-          if (cliBin) {
+          const available = availableCliPath(cliBin);
+          if (available) {
             log(`[semantic-aux] 客户端 LS 不可用 (${lsErr?.message ?? lsErr})，自动回退 agy --print 单轮执行`);
-            return (await runCliFallback())?.response || '';
+            return await runCliFallback(available);
           }
-          const fbExt = api.getFallbackExternalBackend?.();
-          if (fbExt) return (await runExt(fbExt, true))?.response || '';
+          const fbExt = api?.getFallbackExternalBackend?.();
+          if (fbExt) return await runExt(fbExt, true);
           throw lsErr;
         }
       } finally {
@@ -182,14 +251,20 @@ export function createSemanticAndRolloverRuntime({
       const unreadSeqs = new Set((Array.isArray(stObj?.unread) ? stObj.unread : []).map((u) => u?.seq).filter(Boolean));
       const readHist = (Array.isArray(stObj?.recentMessages) ? stObj.recentMessages : []).filter((m) => m && !unreadSeqs.has(m.seq)).slice(-28);
       if (readHist.length < 4) return '';
+      const selfRoleName = String(
+        (typeof resolveSessionRole === 'function' ? resolveSessionRole(targetKey) : '')
+        || (typeof getSelfDisplayName === 'function' ? getSelfDisplayName() : '')
+        || '当前角色',
+      ).trim().slice(0, 24) || '当前角色';
+      const ownerTag = String(cfg?.ownerTitle || '').trim() || '管理员';
       const lines = readHist.map((m) => {
-        const who = m.isSelf ? '猫猫' : (m.isOwner ? '管理员' : sanitizeUntrustedText(m.sender || '群友'));
+        const who = m.isSelf ? selfRoleName : (m.isOwner ? ownerTag : sanitizeUntrustedText(m.sender || '群友'));
         const txt = truncateText(sanitizeUntrustedText(String(m.plain || m.text || '')), 140);
         return txt ? `${who}: ${txt}` : '';
       }).filter(Boolean);
       if (lines.length < 4) return '';
       const res = await semanticAux.chatJson({
-        systemPrompt: '你是群聊/私聊高密度接力摘要助手。请将下方对话浓缩为 220 字以内的中文接力摘要，输出 JSON：{"summary":"重点保留当前未完结话题、活跃发言人、双方约定与猫猫刚才的态度"}。严禁编造事实。',
+        systemPrompt: `你是群聊/私聊高密度接力摘要助手。请将下方对话浓缩为 220 字以内的中文接力摘要，输出 JSON：{"summary":"重点保留当前未完结话题、活跃发言人、双方约定与${selfRoleName}刚才的态度"}。严禁编造事实。`,
         userPrompt: `会话: ${targetKey}\n近期对话:\n${lines.join('\n')}`,
         timeoutMs: 3500,
       });
@@ -214,6 +289,8 @@ export function createSemanticAndRolloverRuntime({
   return {
     semanticAux,
     elasticRollover,
+    decisionTrace,
+    configSnapshots,
     hasActiveSemanticAuxTurns: () => activeSemanticAuxTurns > 0,
   };
 }
@@ -299,6 +376,7 @@ const adminOnlyV2Paths = [
   '/api/socialV2/initial-prompt',
   '/api/permissions',
   '/api/silence-judge',
+  '/api/small-model-hub',
 ];
 export const ADMIN_ONLY_V2_PATHS = Object.freeze(adminOnlyV2Paths);
 

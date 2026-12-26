@@ -9,9 +9,10 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execSync } from 'node:child_process';
+import { execSync, execFileSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { copyTreeSafeSync, inferUpdateChannel, INSTALL_META_FILE, readGitHeadMeta, resolveRepoSlug, sameDependencies } from '../src/self-updater.js';
+import { PRE_MANIFEST_SYNC_ITEMS, REQUIRED_DEP_FILES, verifyPluginRuntimeFiles } from '../src/install-manifest.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
@@ -42,7 +43,7 @@ export function installLocalPlugin({ destRoot = '' } = {}) {
   }
 
   if (fs.existsSync(dstDir) && fs.lstatSync(dstDir).isSymbolicLink()) {
-    fs.rmSync(dstDir, { recursive: true, force: true });
+    fs.rmSync(dstDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
   }
   fs.mkdirSync(dstDir, { recursive: true });
 
@@ -50,32 +51,10 @@ export function installLocalPlugin({ destRoot = '' } = {}) {
   // 防止客户端目录监听器在 plugin.json 落盘瞬间立即激活插件：
   // 1) 避免尚未拷入 author-avatar.jpg 导致缓存为默认拼图图标；
   // 2) 避免客户端提前拉起 MCP 服务（报 ERR_MODULE_NOT_FOUND）及 sidecar（并发触发第二次 npm install 写坏 node_modules）。
-  const itemsToCopy = [
-    'package.json',
-    'mcp_config.json',
-    'hooks.json',
-    'LICENSE',
-    'NOTICE.md',
-    'README.md',
-    'RULES.md',
-    'SECURITY.md',
-    'config.example.json',
-    'assets',
-    'cat-workspace',
-    'desktop',
-    'hooks',
-    'market-catalog',
-    'public',
-    'roles',
-    'scripts',
-    'sidecars',
-    'skills',
-    'src',
-  ];
+  const itemsToCopy = PRE_MANIFEST_SYNC_ITEMS;
 
   const hasValidDeps = (dir) => (
-    fs.existsSync(path.join(dir, 'node_modules', '@modelcontextprotocol', 'sdk', 'package.json'))
-    && fs.existsSync(path.join(dir, 'node_modules', 'zod', 'package.json'))
+    REQUIRED_DEP_FILES.every((segs) => fs.existsSync(path.join(dir, ...segs)))
   );
   const depsReusable = hasValidDeps(dstDir)
     && sameDependencies(path.join(dstDir, 'package.json'), path.join(repoRoot, 'package.json'));
@@ -88,6 +67,9 @@ export function installLocalPlugin({ destRoot = '' } = {}) {
       skipExisting: rel === 'roles',
     });
   }
+  if (fs.existsSync(path.join(repoRoot, 'package.json'))) {
+    copyTreeSafeSync(path.join(repoRoot, 'package.json'), path.join(dstDir, 'package.json'));
+  }
   // 清理历史版本遗留的废弃微信桥脚本与已迁移为按需下载的旧版内置表情包目录（仅清理插件代码目录，绝不触碰独立数据目录）
   for (const oldWxFile of ['bridge.py', 'id_map.py', 'ws_client.py', 'wx_driver.py', 'requirements.txt']) {
     try { fs.rmSync(path.join(dstDir, 'sidecars', 'wechat-bridge', oldWxFile), { force: true }); } catch {}
@@ -97,7 +79,7 @@ export function installLocalPlugin({ destRoot = '' } = {}) {
       const stalePackDir = path.join(dstDir, 'assets', 'stickers', retiredBuiltinPack);
       try {
         if (fs.existsSync(stalePackDir) && !fs.lstatSync(stalePackDir).isSymbolicLink()) {
-          fs.rmSync(stalePackDir, { recursive: true, force: true });
+          fs.rmSync(stalePackDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
         }
       } catch {}
     }
@@ -114,13 +96,15 @@ export function installLocalPlugin({ destRoot = '' } = {}) {
     } catch {}
     try {
       if (fs.existsSync(dstNodeModules)) {
-        fs.rmSync(dstNodeModules, { recursive: true, force: true });
+        fs.rmSync(dstNodeModules, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
       }
-      execSync('npm install --omit=dev --no-audit --no-fund --prefer-offline', {
-        cwd: dstDir,
-        stdio: 'inherit',
-        timeout: 45_000,
-      });
+      // Windows 上超时结束 cmd.exe 不会结束 npm，遗留进程会和离线复制、清理争用目录。
+      const npmCli = [process.env.npm_execpath, path.join(path.dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js')]
+        .find(p => p && path.isAbsolute(p) && path.basename(p) === 'npm-cli.js' && fs.existsSync(p));
+      const opts = { cwd: dstDir, stdio: 'inherit', timeout: 120_000, windowsHide: true };
+      const args = ['install', '--omit=dev', '--no-audit', '--no-fund', '--prefer-offline'];
+      if (npmCli) execFileSync(process.execPath, [npmCli, ...args], opts);
+      else execSync('npm ' + args.join(' '), opts);
     } catch (npmErr) {
       if (hasValidDeps(repoRoot)) {
         copyTreeSafeSync(srcNodeModules, dstNodeModules);
@@ -137,108 +121,7 @@ export function installLocalPlugin({ destRoot = '' } = {}) {
   // 升级后台桥接逻辑只需平滑重启被托管的 bridge.js 子进程即可自动重连。
 
   // 安装后核心入口完整性校验
-  const requiredFiles = [
-    ['src', 'bridge.js'],
-    ['src', 'bili-client.js'],
-    ['src', 'bili-qr.js'],
-    ['src', 'shared-memory.js'],
-    ['src', 'bm25-search.js'],
-    ['src', 'qq-card-parser.js'],
-    ['src', 'generic-adapter.js'],
-    ['src', 'group-enhancements.js'],
-    ['src', 'bot-permissions.js'],
-    ['src', 'silence-judge.js'],
-    ['src', 'memory-sqlite.js'],
-    ['src', 'codex-imagegen.js'],
-    ['src', 'mcp-onebot-safe.js'],
-    ['src', 'onebot-mcp', 'extended-agent-tools.js'],
-    ['src', 'bridge', 'aux-runtime-wiring.js'],
-    ['src', 'runtime-error-telemetry.js'],
-    ['src', 'bridge', 'session-registry.js'],
-    ['src', 'bridge', 'outbound-reply-pipeline.js'],
-    ['src', 'onebot-mcp', 'runtime-config-and-http.js'],
-    ['src', 'memory', 'schema-and-migrations.js'],
-    ['src', 'memory', 'wiki-dlq-and-relations.js'],
-    ['src', 'client-ls', 'transcript-and-trajectory.js'],
-    ['src', 'client-ls', 'conversation-archiver.js'],
-    ['src', 'agy', 'prompt-budget-and-preview.js'],
-    ['src', 'agy', 'bot-home-isolation.js'],
-    ['src', 'agy', 'cli-turn-executor.js'],
-    ['src', 'agy', 'client-ls-and-external-turns.js'],
-    ['src', 'memory', 'self-promises-and-history.js'],
-    ['src', 'routes', 'console-admin-transports-and-roles.js'],
-    ['src', 'console-template-assembler.js'],
-    ['src', 'desktop-cursor-backoff.js'],
-    ['src', 'memory', 'text-and-member-heuristics.js'],
-    ['src', 'memory', 'star-map-and-backfill.js'],
-    ['src', 'wallpaper', 'scene-compositor.js'],
-    ['src', 'external-chat-tools.js'],
-    ['src', 'mcp-console-compactor.js'],
-    ['src', 'mcp-console-app.js'],
-    ['src', 'desktop-pet.js'],
-    ['src', 'douyin-im-dom.js'],
-    ['src', 'load-monitor.js'],
-    ['src', 'mux-queue.js'],
-    ['src', 'extension-modules.js'],
-    ['src', 'extension-market.js'],
-    ['src', 'wallpaper-engine.js'],
-    ['src', 'routes', 'desktop-pet.js'],
-    ['src', 'routes', 'image-response.js'],
-    ['src', 'routes', 'wallpaper-routes.js'],
-    ['desktop', 'main.mjs'],
-    ['sidecars', 'cat_studio', 'main.mjs'],
-    ['sidecars', 'pet', 'main.mjs'],
-    ['public', 'console.html'],
-    ['public', 'views', 'studio-and-shared-ops.js'],
-    ['public', 'views', 'social-v2-proactive-and-groups.js'],
-    ['public', 'views', 'liquid-glass-enhancers.js'],
-    ['public', 'views', 'liquid-glass-optics.js'],
-    ['src', 'onebot', 'presets-and-local-discovery.js'],
-    ['src', 'onebot-mcp', 'read-and-history-tools.js'],
-    ['src', 'memory', 'sleep-consolidation.js'],
-    ['src', 'memory', 'recall-explainer.js'],
-    ['src', 'routes', 'social-v2-wait-and-inspect.js'],
-    ['src', 'routes', 'social-v2-route-helpers.js'],
-    ['public', 'partials', '08-access-ops-market.html'],
-    ['public', 'partials', '07-social-engine.html'],
-    ['public', 'partials', '06-cat-memory.html'],
-    ['public', 'partials', '05-persona-studio.html'],
-    ['public', 'partials', '04-live-and-sessions.html'],
-    ['public', 'partials', '03-media-platforms.html'],
-    ['public', 'partials', '02-onboarding.html'],
-    ['public', 'partials', '01-overview-and-doctor.html'],
-    ['public', 'views', 'memory-starmap.js'],
-    ['public', 'views', 'overview-dashboard.js'],
-    ['public', 'views', 'poll-scheduler.js'],
-    ['src', 'memory', 'affection-and-profiles.js'],
-    ['src', 'routes', 'social-v2-wake-and-wait.js'],
-    ['src', 'bridge', 'domain-context-facade.js'],
-    ['src', 'tts-short-phrase-cache.js'],
-    ['public', 'pet.html'],
-    ['public', 'views', 'view-registry.js'],
-    ['public', 'views', 'core.js'],
-    ['public', 'views', 'router.js'],
-    ['public', 'views', 'memory.js'],
-    ['public', 'views', 'memory-audit-wiki.js'],
-    ['public', 'views', 'social-v2.js'],
-    ['public', 'views', 'social-v2-addons.js'],
-    ['public', 'views', 'updater-shared.js'],
-    ['public', 'views', 'market.js'],
-    ['public', 'views', 'sidebar-nav-logic.js'],
-    ['public', 'views', 'sidebar-nav.js'],
-    ['public', 'views', 'sticker-manager.js'],
-    ['public', 'views', 'liquid-glass.js'],
-    ['public', 'views', 'pet-stage.js'],
-    ['public', 'views', 'wallpaper-prism.js'],
-    ['node_modules', '@modelcontextprotocol', 'sdk', 'package.json'],
-    ['node_modules', 'zod', 'package.json'],
-  ];
-  for (const segs of requiredFiles) {
-    const f = path.join(dstDir, ...segs);
-    if (!fs.existsSync(f) || fs.statSync(f).size === 0) {
-      throw new Error(`安装完整性校验失败：缺失或空文件 ${segs.join('/')}`);
-    }
-  }
+  verifyPluginRuntimeFiles(dstDir, { requireFull: true, includeDeps: true, errorPrefix: '安装完整性校验失败' });
 
   // 写入安装版本指纹 (.install-meta.json)，供控制台「在线更新」精确比对远端 Commit SHA
   try {
@@ -283,7 +166,25 @@ async function hotReloadInstalledRuntime(dstDir, dataDir) {
       if (Number.isInteger(lockPid) && lockPid > 1 && lockPid !== process.pid) {
         let cmdLine = '';
         let parentCmd = '';
-        if (process.platform !== 'win32') {
+        if (process.platform === 'win32') {
+          try {
+            const psOut = execFileSync(
+              'powershell.exe',
+              [
+                '-NoProfile',
+                '-NonInteractive',
+                '-WindowStyle',
+                'Hidden',
+                '-Command',
+                `$p = Get-CimInstance Win32_Process -Filter "ProcessId = ${lockPid}" -ErrorAction SilentlyContinue; if ($p) { $pp = if ($p.ParentProcessId) { Get-CimInstance Win32_Process -Filter "ProcessId = $($p.ParentProcessId)" -ErrorAction SilentlyContinue } else { $null }; [Console]::Out.WriteLine([string]$p.CommandLine); [Console]::Out.WriteLine([string]($pp.CommandLine)) }`,
+              ],
+              { encoding: 'utf8', windowsHide: true, timeout: 3000 },
+            );
+            const lines = psOut.split(/\r?\n/);
+            cmdLine = String(lines[0] || '').trim();
+            parentCmd = String(lines[1] || '').trim();
+          } catch {}
+        } else {
           try {
             cmdLine = execFileSync('ps', ['-p', String(lockPid), '-o', 'command='], { encoding: 'utf8', timeout: 2000 }).trim();
             const ppid = Number(execFileSync('ps', ['-p', String(lockPid), '-o', 'ppid='], { encoding: 'utf8', timeout: 2000 }).trim());
@@ -292,7 +193,7 @@ async function hotReloadInstalledRuntime(dstDir, dataDir) {
             }
           } catch {}
         }
-        if (cmdLine && /(?:^|[\\/])bridge\.js\b/.test(cmdLine)) {
+        if (cmdLine && /(?:^|[\\/\s"'])bridge\.js\b/i.test(cmdLine)) {
           const managedBySidecar = /sidecars[\\/]cat_studio[\\/]main\.mjs\b/.test(parentCmd);
           try { process.kill(lockPid, 'SIGTERM'); } catch {}
           for (let i = 0; i < 20; i += 1) {

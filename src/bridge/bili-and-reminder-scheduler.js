@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { summarizePromptForLivePreview } from '../agy-client.js';
-import { parseRoamShareTargets } from '../bili-client.js';
+import { buildBoundGroupMemberBiliMemoryBlock, findBiliMemberBindingByMid, normalizeBiliConfig, parseRoamShareTargets } from '../bili-client.js';
 import {
   parsePlatformKey,
   makePlatformKey,
@@ -48,6 +48,9 @@ export function createBiliAndReminderRuntime(deps) {
     currentRoleHint,
     selfIdentityTextV2,
     noteReceiveHealth,
+    activeTurnReadOnlyLeases = null,
+    canonicalV2Key = null,
+    ownerContext = null,
     appendActivity,
     log,
   } = deps;
@@ -234,27 +237,84 @@ export function createBiliAndReminderRuntime(deps) {
         cmPreview,
       ].filter(Boolean);
 
+      const clearReadOnlyLeaseForTarget = (targetKey) => {
+        if (!(activeTurnReadOnlyLeases instanceof Map) || !targetKey) return;
+        activeTurnReadOnlyLeases.delete(targetKey);
+        const canon = typeof canonicalV2Key === 'function' ? canonicalV2Key(targetKey) : '';
+        if (canon) activeTurnReadOnlyLeases.delete(canon);
+        const parsed = parsePlatformKey(targetKey);
+        if (parsed && (!parsed.platform || parsed.platform === 'qq')) {
+          activeTurnReadOnlyLeases.delete(parsed.bareKey);
+          activeTurnReadOnlyLeases.delete(`qq:${parsed.bareKey}`);
+        }
+      };
+      const armActiveRoamTurn = (targetKey, bvid, url) => {
+        if (!biliRuntime || !targetKey) return;
+        if (!(biliRuntime.activeRoamTurns instanceof Map)) {
+          biliRuntime.activeRoamTurns = new Map();
+        }
+        const entry = {
+          bvid: String(bvid || ''),
+          url: String(url || ''),
+          expiresAt: Date.now() + 5 * 60_000,
+        };
+        biliRuntime.activeRoamTurns.set(targetKey, entry);
+        const canon = typeof canonicalV2Key === 'function' ? canonicalV2Key(targetKey) : '';
+        if (canon && canon !== targetKey) biliRuntime.activeRoamTurns.set(canon, entry);
+      };
+      const fastTagEnabled = cfg.socialV2?.fastPath?.enabled !== false;
+
       for (const rawTarget of validQqTargets) {
         const shouldStageCover = Boolean(bCfg.roamShareCover !== false && v.coverUrl);
         if (shouldStageCover) {
           coverSentTargets.push(rawTarget);
         }
-        const shareHint = shouldStageCover
-          ? `说明：你刚刚自己闲逛 B 站刷到了上面这条视频（封面图已就绪，**仅当你决定开口分享时宿主才会自动随首条消息附上封面**）。若确实有趣值得分享，请用你自己的角色语气自然地发 1~2 句分享感受并带上链接 ${v.url}（严禁客服式摘要或自动点赞）；若平平无奇或刚聊过类似内容，${isV2 ? '直接结束回合保持潜水即可（不会发封面图）' : '直接输出 [SILENT]（不会发封面图）'}。`
-          : `说明：你刚刚自己闲逛 B 站刷到了上面这条视频。如果觉得确实有趣、有槽点值得分享，请用你自己的角色语气自然地发到当前会话（带上视频标题或链接 ${v.url}，严禁做客服式摘要，严禁尝试自动点赞）；如果觉得平平无奇不值得水群，${isV2 ? '直接结束回合保持潜水即可' : '直接输出 [SILENT]'}。`;
+        const useProvider = Boolean(ownerContext?.isTargetKey?.(rawTarget));
+        const activeRole = useProvider ? '' : (typeof resolveSessionRole === 'function' ? resolveSessionRole(rawTarget) : '');
+        let roleLine = '';
+        if (!useProvider && activeRole) {
+          if (isV2 && typeof roleForWake === 'function') {
+            const rolePick = roleForWake(rawTarget);
+            roleLine = rolePick?.full
+              ? `【当前角色】${activeRole}\n【角色卡 —— 以下是你的设定，必须按它说话，不要复述这份卡】\n${rolePick.text || ''}\n【角色卡结束】\n\n`
+              : (rolePick?.text ? `${rolePick.text}\n\n` : '');
+          } else if (typeof currentRoleHint === 'function') {
+            const h = currentRoleHint(rawTarget);
+            if (h) roleLine = `${h}\n\n`;
+          }
+        }
         let tokenLine = `【目标会话】${rawTarget}\n\n`;
+        let stV2 = null;
         if (isV2) {
-          const stV2 = getSocialV2State(rawTarget);
+          stV2 = getSocialV2State(rawTarget);
           tokenLine = buildV2TargetTokenHeader(rawTarget, stV2.agentToken);
         }
+        let shareHint = '';
+        if (isV2 && fastTagEnabled) {
+          shareHint = shouldStageCover
+            ? `说明：你刚刚自己闲逛 B 站刷到了上面这条视频（封面图已就绪，**仅当你决定开口分享时宿主才会自动随首条消息附上封面**）。若确实有趣值得分享，请直接单轮输出 \`<cat-reply seq="0">你的 1~2 句自然分享感受 ${v.url}</cat-reply>\`（多条气泡用 \`||\` 分隔，由宿主代发并自动附封面；严禁在标签外裸写正文，否则不会被转发到群里，严禁客服式摘要或自动点赞）；若平平无奇或刚聊过类似内容，直接输出 \`<cat-silent seq="0"/>\` 保持潜水即可（不会发封面图，也不会误标群内未读）。`
+            : `说明：你刚刚自己闲逛 B 站刷到了上面这条视频。若确实有趣、有槽点值得分享，请直接单轮输出 \`<cat-reply seq="0">你的 1~2 句自然分享感受 ${v.url}</cat-reply>\`（多条气泡用 \`||\` 分隔，由宿主代发；严禁在标签外裸写正文，否则不会被转发到群里，严禁客服式摘要或自动点赞）；若觉得平平无奇不值得水群，直接输出 \`<cat-silent seq="0"/>\` 保持潜水即可（不会误标群内未读）。`;
+        } else if (isV2) {
+          shareHint = shouldStageCover
+            ? `说明：你刚刚自己闲逛 B 站刷到了上面这条视频（封面图已就绪，**仅当你决定开口分享时宿主才会自动随首条消息附上封面**）。若确实有趣值得分享，请调用 \`qq_send_message(key="${rawTarget}", token="${stV2.agentToken}", messages=["你的 1~2 句自然分享感受 ${v.url}"])\` 发出（勿传 throughSeq 以免误标未读，发完仅输出「。」；严禁客服式摘要或自动点赞）；若平平无奇，仅输出「。」保持潜水即可（不会发封面图）。`
+            : `说明：你刚刚自己闲逛 B 站刷到了上面这条视频。若确实有趣值得分享，请调用 \`qq_send_message(key="${rawTarget}", token="${stV2.agentToken}", messages=["你的 1~2 句自然分享感受 ${v.url}"])\` 发出（勿传 throughSeq，发完仅输出「。」）；若平平无奇，仅输出「。」保持潜水即可。`;
+        } else {
+          shareHint = shouldStageCover
+            ? `说明：你刚刚自己闲逛 B 站刷到了上面这条视频（封面图已就绪，**仅当你决定开口分享时宿主才会自动随首条消息附上封面**）。若确实有趣值得分享，请用你自己的角色语气自然地发 1~2 句分享感受并带上链接 ${v.url}（严禁客服式摘要或自动点赞）；若平平无奇或刚聊过类似内容，直接输出 [SILENT]（不会发封面图）。`
+            : `说明：你刚刚自己闲逛 B 站刷到了上面这条视频。如果觉得确实有趣、有槽点值得分享，请用你自己的角色语气自然地发到当前会话（带上视频标题或链接 ${v.url}，严禁做客服式摘要，严禁尝试自动点赞）；如果觉得平平无奇不值得水群，直接输出 [SILENT]。`;
+        }
         const promptText = [
-          `${tokenLine}【自主逛 B 站发现的新鲜视频（本地 0-Token 静默选题）】`,
+          `${roleLine}${tokenLine}【自主逛 B 站发现的新鲜视频（本地 0-Token 静默选题）】`,
           ...videoFacts,
           shareHint,
         ].join('\n\n');
         let armedOnDispatch = false;
-        const armPendingCover = () => {
+        const armPendingRoam = () => {
           armedOnDispatch = true;
+          armActiveRoamTurn(rawTarget, v.bvid, v.url);
+          if (isV2 && !fastTagEnabled) {
+            clearReadOnlyLeaseForTarget(rawTarget);
+          }
           if (shouldStageCover && biliRuntime?.pendingRoamCovers instanceof Map) {
             biliRuntime.pendingRoamCovers.set(rawTarget, {
               imageUrl: v.coverUrl,
@@ -266,10 +326,11 @@ export function createBiliAndReminderRuntime(deps) {
         };
         await deliverPrompt(rawTarget, promptText, {
           silent: isV2,
-          ...(shouldStageCover ? { beforeDispatch: armPendingCover } : {}),
+          promptPreview: `[B站逛片] ${v.bvid} ${String(v.title || '').slice(0, 40)}`,
+          beforeDispatch: armPendingRoam,
         });
-        if (shouldStageCover && !armedOnDispatch) {
-          armPendingCover();
+        if (!armedOnDispatch) {
+          armPendingRoam();
         }
         deliveredTargets.push(rawTarget);
         log(`[bili-roam] 已刷到视频 ${v.bvid} (${v.title.slice(0, 30)}) 并投递至 QQ 会话 ${rawTarget}${shouldStageCover ? '（开口分享时自动附封面）' : ''}`);
@@ -338,7 +399,9 @@ export function createBiliAndReminderRuntime(deps) {
     }
   }
 
-  async function dispatchBiliWakePrompt(sessionKey, promptBody, { fromAdmin = false, promptPreview = '' } = {}) {
+  async function dispatchBiliWakePrompt(sessionKey, promptBody, {
+    fromAdmin = false, promptPreview = '', incomingDmMid = '',
+  } = {}) {
     const liveReady = typeof getDshReady === 'function' ? getDshReady() : dshReady;
     if (!liveReady) return;
     if (!fromAdmin && socialV2.paused) {
@@ -367,10 +430,20 @@ export function createBiliAndReminderRuntime(deps) {
     const injectEvery = Math.max(1, Number(cfg.role?.injectEveryNWakes ?? 12) || 12);
     const needRole = isFreshConv || rot.rotated || Boolean(manualCarry) || count === 1 || (count - 1) % injectEvery === 0;
     const roleHint = needRole ? currentRoleHintV2() : '';
+    const isOwnerBili = isOwnerBiliSessionKey(sessionId);
     const sharedMemBlock = sharedMemory.buildPromptInjection({
-      isOwnerSession: isOwnerBiliSessionKey(sessionId),
+      isOwnerSession: isOwnerBili,
       isGroupSession: false,
     });
+    const boundPeerMemBlock = (() => {
+      if (isOwnerBili || cfg.socialV2?.memoryV2?.enabled === false) return '';
+      const m = /^bili-(?:dm|inbox):(\d{1,20})$/.exec(String(sessionId || '').trim());
+      if (!m) return '';
+      const bCfgNow = normalizeBiliConfig(cfg.bilibili, { ownerQQ: cfg.ownerQQ });
+      const binding = findBiliMemberBindingByMid(bCfgNow, m[1]);
+      if (!binding) return '';
+      return buildBoundGroupMemberBiliMemoryBlock(sqliteMemory, binding);
+    })();
     const biliSessionTokenLine = /^(?:bili-dm:\d{1,20}|bili-inbox:\d{1,20}|bili-roam(?:-comment)?)$/.test(sessionId)
       ? (() => {
           const tok = getBiliSessionToken(sessionId);
@@ -383,6 +456,7 @@ export function createBiliAndReminderRuntime(deps) {
     const fullPrompt = [
       roleHint ? `【当前角色设定】\n${roleHint}` : '',
       sharedMemBlock ? sharedMemBlock.trim() : '',
+      boundPeerMemBlock,
       biliSessionTokenLine,
       promptBody,
     ].filter(Boolean).join('\n\n');
@@ -407,6 +481,8 @@ export function createBiliAndReminderRuntime(deps) {
         sessionId,
         mode: 'queue',
         content: [{ type: 'text', text: fullPrompt }],
+        ...(isAgyBackend && !fromAdmin && incomingDmMid
+          && sessionId === `bili-dm:${incomingDmMid}` ? { incomingBiliDmMid: incomingDmMid } : {}),
         ...(biliPreview ? { promptPreview: biliPreview } : {}),
       });
       if (qRes?.result && qRes.result.ok === false) {
@@ -449,20 +525,23 @@ export function createBiliAndReminderRuntime(deps) {
       return { ok: false, deliveryState: 'engine_not_ready', error: 'AI 推理引擎尚未就绪' };
     }
     const isV2 = liveMode === 'reserved2';
-    const activeRole = resolveSessionRole(rem.key);
+    const useProvider = Boolean(ownerContext?.isTargetKey?.(rem.key));
+    const activeRole = useProvider ? '' : resolveSessionRole(rem.key);
     let roleLine = '';
-    if (isV2) {
-      if (activeRole) {
-        const rolePick = roleForWake(rem.key);
-        roleLine = rolePick.full
-          ? `【当前角色】${activeRole}\n【角色卡 —— 以下是你的设定，必须按它说话，不要复述这份卡】\n${rolePick.text || ''}\n【角色卡结束】\n\n`
-          : `${rolePick.text}\n\n`;
+    if (!useProvider) {
+      if (isV2) {
+        if (activeRole) {
+          const rolePick = roleForWake(rem.key);
+          roleLine = rolePick.full
+            ? `【当前角色】${activeRole}\n【角色卡 —— 以下是你的设定，必须按它说话，不要复述这份卡】\n${rolePick.text || ''}\n【角色卡结束】\n\n`
+            : `${rolePick.text}\n\n`;
+        }
+      } else {
+        const h = currentRoleHint(rem.key);
+        if (h) roleLine = `${h}\n\n`;
       }
-    } else {
-      const h = currentRoleHint(rem.key);
-      if (h) roleLine = `${h}\n\n`;
     }
-    const identityLine = isV2 ? selfIdentityTextV2() : '';
+    const identityLine = isV2 ? selfIdentityTextV2(rem.key) : '';
     const stV2 = isV2 ? getSocialV2State(rem.key) : null;
     const tokenLine = isV2 ? buildV2TargetTokenHeader(rem.key, stV2.agentToken) : `【目标会话】${rem.key}\n\n`;
     const ttsReady = cfg.socialV2?.voice?.tts?.enabled === true && v2ToolEnabled('sendVoice');
@@ -488,6 +567,11 @@ export function createBiliAndReminderRuntime(deps) {
         const curMode = typeof getCurrentMode === 'function' ? getCurrentMode() : currentMode;
         if (socialV2.paused || (curMode === 'reserved2' && cfg.socialV2?.enabled === false)) return false;
         if (!isSessionAllowedInCurrentMode(rem.key)) return false;
+        if (activeTurnReadOnlyLeases instanceof Map) {
+          activeTurnReadOnlyLeases.delete(rem.key);
+          const canon = typeof canonicalV2Key === 'function' ? canonicalV2Key(rem.key) : '';
+          if (canon) activeTurnReadOnlyLeases.delete(canon);
+        }
         return true;
       },
     });
@@ -627,12 +711,26 @@ export function createBiliAndReminderRuntime(deps) {
     reportOnebotHealth();
   }
 
+  let onebotBootTimer = null;
+  let onebotPollTimer = null;
+  let onebotReportTimer = null;
+
+  function stopOnebotWatch() {
+    if (onebotBootTimer) { clearTimeout(onebotBootTimer); onebotBootTimer = null; }
+    if (onebotPollTimer) { clearInterval(onebotPollTimer); onebotPollTimer = null; }
+    if (onebotReportTimer) { clearInterval(onebotReportTimer); onebotReportTimer = null; }
+    onebotWatchStarted = false;
+  }
+
   function startOnebotWatch() {
     if (onebotWatchStarted) return;
     onebotWatchStarted = true;
-    setTimeout(() => { void pollOnebotStatus(); }, 4000);
-    setInterval(() => { void pollOnebotStatus(); }, ONEBOT_STATUS_POLL_MS);
-    setInterval(reportOnebotHealth, 30_000);
+    onebotBootTimer = setTimeout(() => { void pollOnebotStatus(); }, 4000);
+    onebotBootTimer.unref?.();
+    onebotPollTimer = setInterval(() => { void pollOnebotStatus(); }, ONEBOT_STATUS_POLL_MS);
+    onebotPollTimer.unref?.();
+    onebotReportTimer = setInterval(reportOnebotHealth, 30_000);
+    onebotReportTimer.unref?.();
   }
 
   return {
@@ -649,6 +747,7 @@ export function createBiliAndReminderRuntime(deps) {
     onebotHealthSnapshot,
     reportOnebotHealth,
     pollOnebotStatus,
+    stopOnebotWatch,
     startOnebotWatch,
   };
 }

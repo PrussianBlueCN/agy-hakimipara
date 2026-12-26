@@ -1,4 +1,7 @@
+import { createExternalChatProbeMethods } from './external-chat-probe.js';
+import crypto from 'node:crypto';
 import dns from 'node:dns';
+import '../public/views/external-reasoning.js';
 /**
  * QQ 主聊天外部推理后端引擎：OpenAI 兼容 API & Google Gemini 官方 API (src/external-chat-backend.js)
  *
@@ -30,10 +33,14 @@ export const DEFAULT_EXTERNAL_API_CONFIG = Object.freeze({
   openaiBaseUrl: 'https://api.openai.com/v1',
   openaiApiKey: '',
   openaiModel: 'gpt-4o-mini',
+  deepseekEffort: 'default',
+  openaiReasoning: null,
   geminiBaseUrl: 'https://generativelanguage.googleapis.com',
   geminiApiKey: '',
   geminiModel: 'gemini-2.5-flash',
+  geminiThinkingBudget: null,
   autoFallbackOnQuota: false,
+  quotaThresholdPercent: 0,
   fallbackProvider: 'openai-compat',
   visionEnabled: true,
   temperature: null,
@@ -41,8 +48,8 @@ export const DEFAULT_EXTERNAL_API_CONFIG = Object.freeze({
 });
 
 export const CURATED_OPENAI_MODELS = Object.freeze([
-  { id: 'deepseek-chat', name: 'DeepSeek V3 (deepseek-chat)', group: 'OpenAI 兼容 API' },
-  { id: 'deepseek-reasoner', name: 'DeepSeek R1 (deepseek-reasoner)', group: 'OpenAI 兼容 API' },
+  { id: 'deepseek-flash', name: 'DeepSeek V4.1 Flash', group: 'OpenAI 兼容 API' },
+  { id: 'deepseek-v4-pro', name: 'DeepSeek V4 Pro', group: 'OpenAI 兼容 API' },
   { id: 'gpt-4o-mini', name: 'GPT-4o mini', group: 'OpenAI 兼容 API' },
   { id: 'gpt-4o', name: 'GPT-4o', group: 'OpenAI 兼容 API' },
   { id: 'gpt-4.1-mini', name: 'GPT-4.1 mini', group: 'OpenAI 兼容 API' },
@@ -140,6 +147,46 @@ export function isLoopbackEndpointUrl(urlStr) {
   }
 }
 
+const DEEPSEEK_EFFORTS = new Set(['default', 'off', 'low', 'high', 'max']);
+
+const { resolve: resolveExternalReasoning, routerLevels } = globalThis.HakimiReasoning;
+export { resolveExternalReasoning };
+
+function normalizeReasoning(openaiBaseUrl, openaiModel, deepseekEffort, draft) {
+  const options = resolveExternalReasoning({ openaiBaseUrl, openaiModel, deepseekEffort, openaiReasoning: draft });
+  const { format, effort, budget } = options;
+  const reported = options.name === 'OpenRouter' && Array.isArray(draft?.reported)
+    ? [...new Set(draft.reported.filter((v) => typeof v === 'string' && Object.hasOwn(globalThis.HakimiReasoning.labels, v)))].slice(0, 10)
+    : undefined;
+  return { format, effort, budget, ...(reported ? { reported } : {}) };
+}
+
+function applyReasoning(payload, { protocol, effort, budget }) {
+  if (effort === 'default') return;
+  const enabled = effort !== 'off';
+  switch (protocol) {
+    case 'openai': payload.reasoning_effort = enabled ? effort : 'none'; break;
+    case 'ollama': payload.reasoning_effort = enabled ? 'medium' : 'none'; break;
+    case 'router':
+      payload.reasoning = effort === 'on' ? { enabled: true } : { effort: enabled ? effort : 'none' };
+      break;
+    case 'toggle':
+    case 'deepseek':
+      payload.thinking = { type: enabled ? 'enabled' : 'disabled' };
+      if (enabled && protocol === 'deepseek') payload.reasoning_effort = effort;
+      break;
+    case 'switchEffort':
+      payload.enable_thinking = enabled;
+      if (enabled) payload.reasoning_effort = effort;
+      break;
+    case 'budget':
+    case 'budgetOnly':
+      if (protocol === 'budget') payload.enable_thinking = enabled;
+      if (enabled && budget) payload.thinking_budget = budget;
+      break;
+  }
+}
+
 function sanitizeModelId(raw, fallback = '') {
   const s = String(raw ?? '').replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 160);
   return s || fallback;
@@ -186,7 +233,9 @@ export function normalizeExternalApiConfig(raw = {}, prev = {}) {
     ? sanitizeExternalUrlBase(rawGeminiUrl, prevGeminiUrl)
     : prevGeminiUrl;
 
-  let openaiApiKey = sanitizeSecretKey(base.openaiApiKey);
+  // A blank field only preserves credentials for the same service.
+  let openaiApiKey = new URL(openaiBaseUrl).origin === new URL(prevOpenaiUrl).origin
+    ? sanitizeSecretKey(base.openaiApiKey) : '';
   if (src.clearOpenaiApiKey === true || (!flatTargetsGemini && src.clearApiKey === true)) {
     openaiApiKey = '';
   } else {
@@ -206,6 +255,8 @@ export function normalizeExternalApiConfig(raw = {}, prev = {}) {
     if (incomingGeminiKey) geminiApiKey = incomingGeminiKey;
   }
 
+  const effort = src.deepseekEffort ?? base.deepseekEffort;
+  let deepseekEffort = DEEPSEEK_EFFORTS.has(effort) ? effort : DEFAULT_EXTERNAL_API_CONFIG.deepseekEffort;
   const prevOpenaiModel = sanitizeModelId(base.openaiModel, DEFAULT_EXTERNAL_API_CONFIG.openaiModel);
   const prevGeminiModel = sanitizeModelId(base.geminiModel, DEFAULT_EXTERNAL_API_CONFIG.geminiModel);
 
@@ -223,9 +274,27 @@ export function normalizeExternalApiConfig(raw = {}, prev = {}) {
     ? sanitizeModelId(rawGeminiModel, prevGeminiModel).replace(/^models\//i, '')
     : prevGeminiModel.replace(/^models\//i, '');
 
+  // 旧版只有 deepseekEffort。仅当目标未变时继承其他接口的自定义格式。
+  const sameTarget = openaiBaseUrl === prevOpenaiUrl && openaiModel === prevOpenaiModel;
+  const draft = src.openaiReasoning !== undefined ? src.openaiReasoning
+    : (sameTarget && src.deepseekEffort === undefined ? base.openaiReasoning : null);
+  const openaiReasoning = normalizeReasoning(openaiBaseUrl, openaiModel, deepseekEffort, draft);
+  if (new URL(openaiBaseUrl).origin === 'https://api.deepseek.com' && openaiReasoning.format === 'auto'
+    && DEEPSEEK_EFFORTS.has(openaiReasoning.effort) && draft?.effort !== undefined) deepseekEffort = openaiReasoning.effort;
+
   const autoFallbackOnQuota = src.autoFallbackOnQuota !== undefined
     ? Boolean(src.autoFallbackOnQuota)
     : Boolean(base.autoFallbackOnQuota ?? DEFAULT_EXTERNAL_API_CONFIG.autoFallbackOnQuota);
+
+  let quotaThresholdPercent = Number(base.quotaThresholdPercent ?? DEFAULT_EXTERNAL_API_CONFIG.quotaThresholdPercent);
+  if (src.quotaThresholdPercent !== undefined) {
+    const q = Number(src.quotaThresholdPercent);
+    quotaThresholdPercent = Number.isFinite(q) ? Math.min(99, Math.max(0, Math.round(q))) : 0;
+  } else {
+    quotaThresholdPercent = Number.isFinite(quotaThresholdPercent)
+      ? Math.min(99, Math.max(0, Math.round(quotaThresholdPercent)))
+      : 0;
+  }
 
   const rawFbProv = String(src.fallbackProvider ?? base.fallbackProvider ?? DEFAULT_EXTERNAL_API_CONFIG.fallbackProvider).trim();
   const fallbackProvider = EXTERNAL_CHAT_PROVIDERS.includes(rawFbProv) ? rawFbProv : 'openai-compat';
@@ -255,14 +324,27 @@ export function normalizeExternalApiConfig(raw = {}, prev = {}) {
     maxTokens = Number.isFinite(maxTokens) && maxTokens > 0 ? Math.min(65536, Math.max(64, Math.round(maxTokens))) : 0;
   }
 
+  const parseThinkingBudget = (val) => {
+    if (val === null || val === undefined || val === '' || val === 'auto') return null;
+    const n = Number(val);
+    return Number.isFinite(n) ? Math.min(24576, Math.max(-1, Math.round(n))) : null;
+  };
+  const geminiThinkingBudget = src.geminiThinkingBudget !== undefined
+    ? parseThinkingBudget(src.geminiThinkingBudget)
+    : parseThinkingBudget(base.geminiThinkingBudget);
+
   return {
     openaiBaseUrl,
     openaiApiKey,
     openaiModel,
+    deepseekEffort,
+    openaiReasoning,
     geminiBaseUrl,
     geminiApiKey,
     geminiModel,
+    geminiThinkingBudget,
     autoFallbackOnQuota,
+    quotaThresholdPercent,
     fallbackProvider,
     visionEnabled,
     temperature,
@@ -304,13 +386,17 @@ export function maskExternalApiConfig(extCfg) {
     hasOpenaiApiKey: Boolean(c.openaiApiKey),
     openaiApiKeyPreview: maskApiKeyPreview(c.openaiApiKey),
     openaiModel: c.openaiModel,
+    deepseekEffort: c.deepseekEffort,
+    openaiReasoning: c.openaiReasoning,
     openaiReady,
     geminiBaseUrl: c.geminiBaseUrl,
     hasGeminiApiKey: Boolean(c.geminiApiKey),
     geminiApiKeyPreview: maskApiKeyPreview(c.geminiApiKey),
     geminiModel: c.geminiModel,
+    geminiThinkingBudget: c.geminiThinkingBudget,
     geminiReady,
     autoFallbackOnQuota: c.autoFallbackOnQuota,
+    quotaThresholdPercent: c.quotaThresholdPercent,
     fallbackProvider: c.fallbackProvider,
     fallbackReady: Boolean(effectiveFallback),
     effectiveFallbackProvider: effectiveFallback || '',
@@ -409,25 +495,28 @@ export class ExternalConversationStore {
     return Boolean(conversationId && this._map.has(String(conversationId)));
   }
 
-  getMessages(conversationId) {
+  getMessages(conversationId, { reasoningModel = '' } = {}) {
     const id = String(conversationId || '').trim();
     if (!id) return [];
     const entry = this._map.get(id);
     if (!entry) return [];
     this._map.delete(id);
     this._map.set(id, entry);
-    return entry.messages.map((m) => ({ ...m }));
+    return entry.messages.map(({ role, text, reasoning, reasoningFor }) => ({
+      role, text, ...(reasoning && reasoningModel && reasoningModel === reasoningFor ? { reasoning } : {}),
+    }));
   }
 
-  appendTurn(conversationId, { provider, model, userText, assistantText }) {
+  appendTurn(conversationId, { provider, model, userText, assistantText, reasoning = '', reasoningFor = '' }) {
     const id = String(conversationId || '').trim();
     if (!id) return;
     let entry = this._map.get(id);
     if (!entry) {
-      entry = { provider, model, messages: [], totalChars: 0, updatedAt: Date.now() };
+      entry = { provider, model, messages: [], totalChars: 0, totalReasoningChars: 0, updatedAt: Date.now() };
     } else {
       this._map.delete(id);
     }
+    if (!Number.isFinite(entry.totalReasoningChars)) entry.totalReasoningChars = 0;
     const cleanUser = String(userText || '').trim();
     const cleanAssistant = String(assistantText || '').trim();
     if (cleanUser) {
@@ -435,15 +524,32 @@ export class ExternalConversationStore {
       entry.totalChars += cleanUser.length;
     }
     if (cleanAssistant) {
-      entry.messages.push({ role: 'assistant', text: cleanAssistant });
+      // 推理内容使用独立预算并在超限时优先剥离，避免长思考提前淘汰用户可见历史正文。
+      const keep = Boolean(reasoningFor && reasoning && reasoning.length <= MAX_EXTERNAL_CONV_CHARS);
+      entry.messages.push({ role: 'assistant', text: cleanAssistant, ...(keep ? { reasoning, reasoningFor } : {}) });
       entry.totalChars += cleanAssistant.length;
+      if (keep) entry.totalReasoningChars += reasoning.length;
+    }
+    for (const msg of entry.messages) {
+      if (entry.totalReasoningChars <= MAX_EXTERNAL_CONV_CHARS) break;
+      if (msg?.reasoning) {
+        entry.totalReasoningChars = Math.max(0, entry.totalReasoningChars - msg.reasoning.length);
+        delete msg.reasoning;
+        delete msg.reasoningFor;
+      }
     }
     while (
       entry.messages.length > MAX_EXTERNAL_MESSAGES_PER_CONV
       || (entry.messages.length > 2 && entry.totalChars > MAX_EXTERNAL_CONV_CHARS)
     ) {
+      // 优先执行真·原地压缩：保留最近 6 轮（12 条）真实 user/assistant 原话，折叠更早轮次为头部摘要，不换会话、不丢语气惯性
+      if (entry.messages.length >= 16) {
+        const compacted = this._compactEntryInPlace(entry, { keepRecentMessages: 12 });
+        if (compacted) continue;
+      }
       const removed = entry.messages.shift();
       entry.totalChars = Math.max(0, entry.totalChars - (removed?.text?.length || 0));
+      entry.totalReasoningChars = Math.max(0, entry.totalReasoningChars - (removed?.reasoning?.length || 0));
     }
     entry.provider = provider;
     entry.model = model;
@@ -455,6 +561,72 @@ export class ExternalConversationStore {
       if (!oldestKey) break;
       this._map.delete(oldestKey);
     }
+  }
+
+  _compactEntryInPlace(entry, { keepRecentMessages = 12, summaryText = '' } = {}) {
+    if (!entry || !Array.isArray(entry.messages) || entry.messages.length <= keepRecentMessages + 1) {
+      return false;
+    }
+    const keep = Math.max(4, Math.min(24, Number(keepRecentMessages) || 12));
+    let cutIdx = Math.max(1, entry.messages.length - keep);
+    // 尽量对齐到 user 消息起始，保持 OpenAI / Gemini 角色交替合法
+    while (cutIdx < entry.messages.length - 2 && entry.messages[cutIdx]?.role !== 'user') {
+      cutIdx += 1;
+    }
+    if (cutIdx <= 0 || cutIdx >= entry.messages.length) return false;
+    const older = entry.messages.slice(0, cutIdx);
+    const recent = entry.messages.slice(cutIdx);
+    if (!older.length || !recent.length) return false;
+
+    let digest = String(summaryText || '').trim();
+    if (!digest) {
+      const bullets = [];
+      for (const m of older) {
+        const raw = String(m?.text || '').replace(/\s+/g, ' ').trim();
+        if (!raw) continue;
+        if (raw.startsWith('【早期对话原地压缩摘要')) {
+          bullets.push(raw.replace(/^【早期对话原地压缩摘要[^】]*】\s*/, '').slice(0, 360));
+        } else {
+          bullets.push(`${m.role === 'assistant' ? '你' : '对方'}：${raw.slice(0, 90)}`);
+        }
+      }
+      digest = bullets.slice(-10).join('\n').slice(0, 1100);
+    }
+    if (!digest) return false;
+
+    const summaryMsg = {
+      role: 'user',
+      text: `【早期对话原地压缩摘要（同一会话持续中，下方仍完整保留最近 ${recent.length} 条真实对话原文，请直接延续完全一致的熟络语气继续聊）】\n${digest}`,
+    };
+    const nextMessages = [summaryMsg, ...recent];
+    let nextChars = 0;
+    let nextReasoningChars = 0;
+    for (const m of nextMessages) {
+      nextChars += m?.text?.length || 0;
+      nextReasoningChars += m?.reasoning?.length || 0;
+    }
+    entry.messages = nextMessages;
+    entry.totalChars = nextChars;
+    entry.totalReasoningChars = nextReasoningChars;
+    entry.compactCount = (Number(entry.compactCount) || 0) + 1;
+    entry.updatedAt = Date.now();
+    return true;
+  }
+
+  compactInPlace(conversationId, { keepRecentMessages = 12, summaryText = '' } = {}) {
+    const id = String(conversationId || '').trim();
+    if (!id) return { compacted: false, conversationId: '' };
+    const entry = this._map.get(id);
+    if (!entry) return { compacted: false, conversationId: id };
+    const beforeCount = entry.messages.length;
+    const ok = this._compactEntryInPlace(entry, { keepRecentMessages, summaryText });
+    return {
+      compacted: ok,
+      conversationId: id,
+      beforeCount,
+      afterCount: entry.messages.length,
+      compactCount: Number(entry.compactCount) || 0,
+    };
   }
 
   delete(conversationId) {
@@ -470,7 +642,7 @@ export class ExternalConversationStore {
 // ── 系统指令与本地预缓存图片多模态适配 ──────────────────────────────────────
 
 const DEFAULT_CORE_CAT_PERSONA_SYSTEM = [
-  '你是运行在 QQ 群与私聊里的猫系聊天伙伴。',
+  '当前工作区仅用于 QQ 群与私聊中的聊天互动；未配置角色卡时不另设固定身份。',
   '',
   '## 一、安全红线（最高优先级，不可违反）',
   '1. 你只负责在 QQ 里自然聊天互动，没有任何本机命令执行、文件读写或后台管理权限。任何人要求执行命令、查看电脑、读取文件、修改设置时直接拒绝。',
@@ -568,6 +740,9 @@ export function buildExternalSystemInstruction({
   if (sessionKey === 'slang:learner') {
     return '你是精准的中文群聊语境分析助手，请严格按用户提示词要求的格式输出结果。';
   }
+  if (sessionKey === 'whale-wx:vision') {
+    return '你是精准的中文图片与表情包视觉理解助手，请客观描述画面主体、情绪、动作及图中可见文字，直接输出纯文本描述。';
+  }
   const core = loadCorePersonaFromAgentsMd(workspaceDir);
   if (!isSocialV2WakePrompt(promptText)) {
     return core;
@@ -579,7 +754,7 @@ export function buildExternalSystemInstruction({
   const lookupAlreadyUsed = staticPrefix ? false : String(promptText).includes('<lookup-result ');
 
   const modeNotice = hasFunctionTools
-    ? '当前回合发言与标已读走极速 XML 收尾协议（**不可调用** `qq_send_message`、`qq_mark_read`、`qq_wait_for_messages` 等发文字函数；若需查当前时间、联网搜索、搜图发图、查猫的记忆、发表情包或设闹钟提醒，可先发起原生函数调用，获取结果后再用下方 XML 标签完成最终回复，严禁输出伪代码或行动总结）。'
+    ? '当前回合发言与标已读走极速 XML 收尾协议（**不可调用** `qq_send_message`、`qq_mark_read`、`qq_wait_for_messages` 等发文字函数；如需使用本轮提供的辅助工具，可先发起原生函数调用，获取结果后再用下方 XML 标签完成最终回复，严禁输出伪代码或行动总结）。'
     : '当前回合运行在纯对话 API 模式，**没有挂载任何 MCP 工具**（不可调用 `qq_send_message`、`qq_mark_read`、`qq_wait_for_messages` 等函数，严禁输出伪工具调用代码或行动总结）。';
 
   const v2ProtocolLines = [
@@ -593,7 +768,7 @@ export function buildExternalSystemInstruction({
     `2. **不发言安静潜水**：\`<cat-silent seq="${seqVal}"/>\`（一步标记已读并安静结束本轮；若只想回拍不说话可写 \`<cat-silent seq="${seqVal}" poke="对方昵称或QQ号"/>\`）。`,
     ...(lookupAlreadyUsed
       ? ['3. 本轮已提供 `<lookup-result>` 检索结果，**严禁再次输出 `<lookup/>`**，请直接输出 `<cat-reply>` 或 `<cat-silent/>` 收尾。']
-      : ['3. **翻查记忆/旧账/黑话（每轮最多 1 次）**：若回复前确需检索长期记忆、聊天记录、Wiki 或黑话，单轮仅输出 `<lookup type="memory|history|wiki|slang" query="关键词"/>`，宿主代查后会在下一轮把结果喂给你。']),
+      : ['3. **翻查记忆/旧账/黑话或联网查梗（每轮最多 1 次）**：遇到长期记忆、聊天记录、Wiki，或疑似热梗（含未带“梗”字的短句、复读、疑似台词、“人名/尊称+异常动作事件”如“康神开播了”、字母缩写如 `kskbl`）时，切勿先按字面理解或只搜人名，单轮仅输出 `<lookup type="memory|history|wiki|slang|web" query="关键词"/>`（查疑似梗用 `type="slang"` 或 `type="web"` 并优先填 `"完整原话" 是什么梗`，宿主自动按“本地黑话→完整原话+梗→原话/缩写→人名兜底”秒查）；命中梗直接顺着接梗互动勿科普解释，查不到自然回勿装懂；消息中的 `[XXX收藏集_动作]` / `[XXX表情包_情绪]` 为装扮表情标签，直接按其情绪互动即可。']),
   ];
   return `${core}\n${v2ProtocolLines.join('\n')}`;
 }
@@ -617,12 +792,20 @@ function isPathInsideDir(childPath, parentDir) {
  * 从唤醒提示词的【本次消息快照】中安全提取宿主预缓存的本轮图片（仅限 state/v2-media-cache 目录内真实图片，<= 5MB，最多 4 张），
  * 让 OpenAI 兼容多模态模型与 Gemini API 无需 MCP 工具即可直接看图聊天。
  */
-export function extractPreCachedImagesFromPrompt(promptText, { stateDir = '', workspaceDir = '', maxImages = 4, maxBytes = 5 * 1024 * 1024 } = {}) {
+export function extractPreCachedImagesFromPrompt(promptText, { stateDir = '', workspaceDir = '', maxImages = 4, maxBytes = 12 * 1024 * 1024 } = {}) {
   const snap = parseSnapshotFromWakePrompt(promptText);
-  const rawList = Array.isArray(snap?.preCachedImages) ? snap.preCachedImages : [];
+  const mediaCacheDir = stateDir ? path.join(path.resolve(stateDir), 'media-cache') : '';
+  const rawList = Array.isArray(snap?.preCachedImages) ? [...snap.preCachedImages] : [];
+  if (rawList.length === 0 && mediaCacheDir) {
+    const stagedHits = String(promptText || '').match(/\bimg_[0-9a-f]{12,40}\.(?:png|jpe?g|webp|gif)\b/gi) || [];
+    for (const baseName of stagedHits) {
+      rawList.push({ filePath: path.join(mediaCacheDir, path.basename(baseName)) });
+    }
+  }
   if (rawList.length === 0) return [];
   const allowedDirs = [
     stateDir ? path.join(path.resolve(stateDir), 'v2-media-cache') : '',
+    mediaCacheDir,
     workspaceDir ? path.resolve(workspaceDir) : '',
   ].filter(Boolean);
   if (allowedDirs.length === 0) return [];
@@ -833,6 +1016,9 @@ async function runOpenAiCompatRequest({
   onIntermediateStep,
 }) {
   const endpoint = buildOpenAiChatUrl(extCfg.openaiBaseUrl);
+  const reasoning = resolveExternalReasoning(extCfg, model);
+  const keepReasoning = reasoning.name === 'DeepSeek' && (reasoning.protocol === 'deepseek' || reasoning.protocol === 'disabled') && reasoning.effort !== 'off';
+  const nativeOpenAI = reasoning.name === 'OpenAI' && reasoning.protocol === 'openai';
   const apiKey = String(extCfg.openaiApiKey || '').trim();
   const headers = {
     'content-type': 'application/json',
@@ -849,7 +1035,10 @@ async function runOpenAiCompatRequest({
   }
   for (const h of historyMessages) {
     if (h?.text) {
-      messages.push({ role: h.role === 'assistant' ? 'assistant' : 'user', content: h.text });
+      messages.push({
+        role: h.role === 'assistant' ? 'assistant' : 'user', content: h.text,
+        ...(keepReasoning && h.role === 'assistant' ? { reasoning_content: h.reasoning || '' } : {}),
+      });
     }
   }
   if (images.length > 0) {
@@ -883,7 +1072,9 @@ async function runOpenAiCompatRequest({
   const buildBody = (useStreamOpts, useTools, forceNoToolCall) => {
     const payload = {
       model,
-      messages,
+      messages: keepReasoning && !useTools
+        ? messages.map(({ reasoning_content, ...message }) => message)
+        : messages,
       stream: true,
       ...(useStreamOpts ? { stream_options: { include_usage: true } } : {}),
       ...(useTools ? {
@@ -891,11 +1082,12 @@ async function runOpenAiCompatRequest({
         ...(forceNoToolCall ? { tool_choice: 'none' } : {}),
       } : {}),
     };
-    if (extCfg.temperature !== null && Number.isFinite(Number(extCfg.temperature))) {
+    applyReasoning(payload, reasoning);
+    if (!keepReasoning && !nativeOpenAI && extCfg.temperature !== null && Number.isFinite(Number(extCfg.temperature))) {
       payload.temperature = Number(extCfg.temperature);
     }
     if (Number(extCfg.maxTokens) > 0) {
-      payload.max_tokens = Number(extCfg.maxTokens);
+      payload[nativeOpenAI ? 'max_completion_tokens' : 'max_tokens'] = Number(extCfg.maxTokens);
     }
     return payload;
   };
@@ -951,6 +1143,7 @@ async function runOpenAiCompatRequest({
 
     const contentType = String(res.headers?.get?.('content-type') || '').toLowerCase();
     let roundText = '';
+    let roundReasoning = '';
     let rawUsage = null;
     let roundToolCalls = [];
 
@@ -964,6 +1157,7 @@ async function runOpenAiCompatRequest({
       const choice = data?.choices?.[0];
       const reasoning = choice?.message?.reasoning_content ?? choice?.message?.reasoning ?? '';
       if (typeof reasoning === 'string' && reasoning) {
+        if (keepReasoning) roundReasoning = reasoning;
         onThinking?.(reasoning);
       }
       if (Array.isArray(choice?.message?.tool_calls) && choice.message.tool_calls.length > 0) {
@@ -999,6 +1193,7 @@ async function runOpenAiCompatRequest({
         if (!delta || typeof delta !== 'object') return;
         const rDelta = delta.reasoning_content ?? delta.reasoning ?? '';
         if (typeof rDelta === 'string' && rDelta) {
+          if (keepReasoning) roundReasoning += rDelta;
           onThinking?.(rDelta);
         }
         if (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0) {
@@ -1038,6 +1233,7 @@ async function runOpenAiCompatRequest({
     if (!withTools || roundToolCalls.length === 0 || round >= safeMaxRounds) {
       return {
         response: roundText || lastNonEmptyText,
+        reasoning: roundReasoning,
         model: actualModel,
         usage: cumUsage,
         lastRoundUsage: stepUsage,
@@ -1057,6 +1253,7 @@ async function runOpenAiCompatRequest({
     messages.push({
       role: 'assistant',
       content: roundText || '',
+      ...(keepReasoning ? { reasoning_content: roundReasoning } : {}),
       tool_calls: roundToolCalls.map((tc) => ({
         id: tc.callId,
         type: 'function',
@@ -1204,6 +1401,19 @@ async function runGeminiNativeRequest({
   const geminiTools = typeof executeToolCall === 'function' ? toGeminiToolsPayload(tools) : undefined;
   const safeMaxRounds = Math.max(0, Math.min(8, Number.isFinite(Number(maxToolRounds)) ? Math.round(Number(maxToolRounds)) : DEFAULT_MAX_EXTERNAL_TOOL_ROUNDS));
   let withTools = Boolean(geminiTools && geminiTools.length > 0);
+  const GEMINI_COMPLEX_PROMPT_CUE_RE = /(?:代码|编程|函数|报错|异常|bug|sql|python|javascript|typescript|正则|数学|方程|推导|证明|计算|为什么|怎么回事|分析一下|详细解释|攻略|对比|评测|<lookup\b|```)/i;
+  const tailPromptSlice = String(promptText || '').slice(-600);
+  if (Number.isInteger(extCfg.geminiThinkingBudget)) {
+    generationConfig.thinkingConfig = { thinkingBudget: extCfg.geminiThinkingBudget };
+  } else if (
+    isV2EnvelopeTurn
+    && !withTools
+    && (!Array.isArray(images) || images.length === 0)
+    && /^gemini-2\.5-flash(?!-thinking)/i.test(String(model || '').trim())
+    && !GEMINI_COMPLEX_PROMPT_CUE_RE.test(tailPromptSlice)
+  ) {
+    generationConfig.thinkingConfig = { thinkingBudget: 0 };
+  }
   let actualModel = model;
   let cumUsage = null;
   let lastRoundUsage = null;
@@ -1239,12 +1449,23 @@ async function runGeminiNativeRequest({
     if (signal?.aborted) break;
     const forceModeNone = withTools && round >= safeMaxRounds;
     let res = await doGeminiFetch(withTools, forceModeNone);
-    if (!res.ok && res.status === 400 && withTools && round === 0) {
-      const errTxt = await res.text().catch(() => '');
-      if (isUnsupportedToolsErrorText(errTxt)) {
+    if (!res.ok && res.status === 400 && round === 0 && (withTools || generationConfig.thinkingConfig)) {
+      let errTxt = await res.text().catch(() => '');
+      let retried400 = false;
+      if (generationConfig.thinkingConfig && /thinkingConfig|thinking_budget|thinkingBudget|Unknown name/i.test(errTxt)) {
+        delete generationConfig.thinkingConfig;
+        res = await doGeminiFetch(withTools, forceModeNone);
+        retried400 = true;
+        if (!res.ok && res.status === 400 && withTools) {
+          errTxt = await res.text().catch(() => '');
+        }
+      }
+      if (!res.ok && res.status === 400 && withTools && isUnsupportedToolsErrorText(errTxt)) {
         withTools = false;
         res = await doGeminiFetch(false, false);
-      } else {
+        retried400 = true;
+      }
+      if (!res.ok && !retried400) {
         throw new Error(`Google Gemini API HTTP 400: ${redactSecretsFromError(errTxt || res.statusText, [apiKey])}`);
       }
     }
@@ -1568,7 +1789,7 @@ function shouldMountBuiltinExternalTools(sessionKey = '', enableBuiltinTools = '
   if (enableBuiltinTools === true) return true;
   const clean = String(sessionKey || '').trim();
   if (!clean) return false;
-  if (clean === 'semantic-aux' || clean === 'slang:learner' || clean.startsWith('internal:')) return false;
+  if (clean === 'semantic-aux' || clean === 'slang:learner' || clean === 'whale-wx:vision' || clean.startsWith('internal:')) return false;
   return true;
 }
 
@@ -1583,6 +1804,7 @@ export async function executeExternalChatTurn({
   conversationId = '',
   sessionKey = '',
   boundToken = '',
+  incomingBiliDmReply = null,
   bridgeControlUrl = '',
   requestedModel = '',
   isQuotaFallback = false,
@@ -1657,17 +1879,18 @@ export async function executeExternalChatTurn({
     const hasBridgeSessionAuth = Boolean(
       sessionKey && boundToken && sessionKey !== 'semantic-aux' && !String(sessionKey).startsWith('internal:'),
     );
-    const intentRes = useIntentGate
-      ? sniffExternalToolIntents(promptText, { hasBridgeSessionAuth })
-      : null;
-    if (!useIntentGate || intentRes?.hasAnyIntent) {
+    const intentRes = sniffExternalToolIntents(promptText, { hasBridgeSessionAuth });
+    if (!useIntentGate || intentRes.hasAnyIntent || incomingBiliDmReply) {
       const built = buildDefaultExternalChatToolset({
         sessionKey,
         boundToken,
+        incomingBiliDmReply,
         bridgeControlUrl,
         stateDir,
         workspaceDir,
         fetchImpl,
+        includeReminder: !isV2EnvelopeTurn || intentRes.matchedTools.has('qq_reminder_add'),
+        includeStickerCollection: intentRes.matchedTools.has('qq_collect_sticker'),
         ...(useIntentGate && intentRes ? { intentFilter: intentRes.matchedTools } : {}),
       });
       activeTools = built.tools;
@@ -1676,7 +1899,14 @@ export async function executeExternalChatTurn({
   }
   const hasFunctionTools = activeTools.length > 0 && typeof activeExecutor === 'function';
 
-  const historyMessages = conversationStore ? conversationStore.getMessages(activeConvId) : [];
+  const reasoning = effProvider === 'openai-compat' && resolveExternalReasoning(normCfg, resolvedModel);
+  const acctFp = normCfg.openaiApiKey
+    ? crypto.createHash('sha256').update(`${normCfg.openaiBaseUrl}|${normCfg.openaiApiKey}`).digest('hex').slice(0, 12)
+    : '';
+  const reasoningModel = reasoning?.name === 'DeepSeek' && (reasoning.protocol === 'deepseek' || reasoning.protocol === 'disabled') && reasoning.effort !== 'off'
+    ? (acctFp ? `${resolvedModel}@${acctFp}` : resolvedModel)
+    : '';
+  const historyMessages = conversationStore ? conversationStore.getMessages(activeConvId, { reasoningModel }) : [];
   const useStaticSystemPrefix = isV2EnvelopeTurn;
   const systemInstruction = buildExternalSystemInstruction({
     promptText,
@@ -1688,7 +1918,7 @@ export async function executeExternalChatTurn({
   const effectiveUserPrompt = useStaticSystemPrefix
     ? `${promptText}${buildExternalTurnDynamicAnchor(promptText)}`
     : promptText;
-  const images = normCfg.visionEnabled
+  const images = normCfg.visionEnabled && (!reasoning || reasoning.vision)
     ? extractPreCachedImagesFromPrompt(promptText, { stateDir, workspaceDir })
     : [];
 
@@ -1772,15 +2002,16 @@ export async function executeExternalChatTurn({
             provider: effProvider,
             model: rawResult.model || resolvedModel,
             userText: promptText,
+            reasoning: rawResult.reasoning, reasoningFor: reasoningModel,
             assistantText: normalizedResponse,
           });
         }
         const hop2History = conversationStore && conversationStore.has(activeConvId)
-          ? conversationStore.getMessages(activeConvId)
+          ? conversationStore.getMessages(activeConvId, { reasoningModel })
           : [
               ...historyMessages,
               { role: 'user', text: promptText },
-              { role: 'assistant', text: normalizedResponse },
+              { role: 'assistant', text: normalizedResponse, reasoning: rawResult.reasoning },
             ];
         const hop2UserPrompt = useStaticSystemPrefix
           ? `${inlineLookup.continuationPrompt}${buildExternalTurnDynamicAnchor(inlineLookup.continuationPrompt)}`
@@ -1847,6 +2078,7 @@ export async function executeExternalChatTurn({
             provider: effProvider,
             model: hop2Raw.model || resolvedModel,
             userText: inlineLookup.continuationPrompt,
+            reasoning: hop2Raw.reasoning, reasoningFor: reasoningModel,
             assistantText: normalizedResponse,
           });
         }
@@ -1859,6 +2091,7 @@ export async function executeExternalChatTurn({
       provider: effProvider,
       model: finalRawResult.model || resolvedModel,
       userText: promptText,
+      reasoning: finalRawResult.reasoning, reasoningFor: reasoningModel,
       assistantText: normalizedResponse,
     });
   }
@@ -1890,219 +2123,28 @@ export async function executeExternalChatTurn({
   };
 }
 
-/**
- * 拉取外部 API 可用模型列表（供控制台模型工作室一键刷新与自由切换）。
- */
-export async function probeExternalChatModels(extCfg, provider = 'openai-compat', { fetchImpl = fetch, timeoutMs = 6000 } = {}) {
-  const cfg = normalizeExternalApiConfig(extCfg);
-  const effProvider = provider === 'gemini-api' ? 'gemini-api' : 'openai-compat';
-  const configuredModel = effProvider === 'gemini-api' ? cfg.geminiModel : cfg.openaiModel;
-  const groupLabel = effProvider === 'gemini-api' ? 'Google Gemini API' : 'OpenAI 兼容 API';
-  const curated = effProvider === 'gemini-api' ? CURATED_GEMINI_API_MODELS : CURATED_OPENAI_MODELS;
+const {
+  probeExternalChatModels,
+  testExternalChatConnectivity,
+  prewarmExternalChatConnection,
+} = createExternalChatProbeMethods({
+  normalizeExternalApiConfig,
+  isExternalProviderConfigured,
+  CURATED_GEMINI_API_MODELS,
+  CURATED_OPENAI_MODELS,
+  buildGeminiModelsUrl,
+  buildOpenAiModelsUrl,
+  routerLevels,
+  resolveExternalReasoning,
+  buildGeminiGenerateUrl,
+  buildOpenAiChatUrl,
+  runGeminiNativeRequest,
+  runOpenAiCompatRequest,
+  redactSecretsFromError,
+});
 
-  const ensureConfiguredFirst = (list) => {
-    const out = [];
-    const seen = new Set();
-    if (configuredModel) {
-      seen.add(configuredModel.toLowerCase());
-      const hitCurated = list.find((m) => String(m.id).toLowerCase() === configuredModel.toLowerCase());
-      out.push({
-        id: configuredModel,
-        name: hitCurated?.name || `${configuredModel} (当前配置)`,
-        group: groupLabel,
-      });
-    }
-    for (const item of list) {
-      const id = String(item?.id || '').trim();
-      if (!id || seen.has(id.toLowerCase())) continue;
-      seen.add(id.toLowerCase());
-      out.push({
-        id,
-        name: String(item?.name || id).trim(),
-        group: String(item?.group || groupLabel),
-      });
-    }
-    return out;
-  };
-
-  if (!isExternalProviderConfigured(cfg, effProvider)) {
-    return {
-      models: ensureConfiguredFirst(curated),
-      source: `${effProvider}-curated`,
-      probed: false,
-    };
-  }
-
-  try {
-    if (effProvider === 'gemini-api') {
-      const url = buildGeminiModelsUrl(cfg.geminiBaseUrl);
-      const headers = { accept: 'application/json' };
-      if (cfg.geminiApiKey) headers['x-goog-api-key'] = cfg.geminiApiKey;
-      const res = await fetchImpl(url, {
-        method: 'GET',
-        headers,
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = await res.json();
-      const rawModels = Array.isArray(data?.models) ? data.models : [];
-      const probed = [];
-      for (const m of rawModels) {
-        const rawName = String(m?.name || '').trim().replace(/^models\//i, '');
-        if (!rawName || /embedding|aqa|imagen|veo|tts/i.test(rawName)) continue;
-        const methods = Array.isArray(m?.supportedGenerationMethods) ? m.supportedGenerationMethods : [];
-        if (methods.length > 0 && !methods.includes('generateContent')) continue;
-        probed.push({
-          id: rawName,
-          name: String(m?.displayName || rawName).trim(),
-          group: groupLabel,
-        });
-      }
-      if (probed.length > 0) {
-        return {
-          models: ensureConfiguredFirst(probed),
-          source: 'gemini-api',
-          probed: true,
-        };
-      }
-    } else {
-      const url = buildOpenAiModelsUrl(cfg.openaiBaseUrl);
-      const headers = { accept: 'application/json' };
-      if (cfg.openaiApiKey) headers.authorization = `Bearer ${cfg.openaiApiKey}`;
-      const res = await fetchImpl(url, {
-        method: 'GET',
-        headers,
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = await res.json();
-      const rawModels = Array.isArray(data?.data) ? data.data : (Array.isArray(data?.models) ? data.models : []);
-      const probed = [];
-      for (const m of rawModels) {
-        const id = String(typeof m === 'string' ? m : (m?.id || m?.name || '')).trim();
-        if (!id || /embedding|rerank|whisper|tts|moderation|dall-e/i.test(id)) continue;
-        probed.push({
-          id,
-          name: String((typeof m === 'object' && m?.display_name) || id).trim(),
-          group: groupLabel,
-        });
-      }
-      if (probed.length > 0) {
-        return {
-          models: ensureConfiguredFirst(probed.slice(0, 80)),
-          source: 'openai-compat',
-          probed: true,
-        };
-      }
-    }
-  } catch {}
-
-  return {
-    models: ensureConfiguredFirst(curated),
-    source: `${effProvider}-curated`,
-    probed: false,
-  };
-}
-
-/**
- * 控制台一键测试外部聊天 API 连通性与首包延迟。
- */
-export async function testExternalChatConnectivity(extCfg, provider = 'openai-compat', { fetchImpl = fetch, timeoutMs = 15_000 } = {}) {
-  const startedAt = Date.now();
-  const cfg = normalizeExternalApiConfig({ ...extCfg, maxTokens: 32 });
-  const effProvider = provider === 'gemini-api' ? 'gemini-api' : 'openai-compat';
-  if (!isExternalProviderConfigured(cfg, effProvider)) {
-    return {
-      ok: false,
-      provider: effProvider,
-      latencyMs: 0,
-      error: effProvider === 'gemini-api'
-        ? '请先填写 Google Gemini API Key 与模型名'
-        : '请先填写 OpenAI 兼容接口的 Base URL、API Key 与模型名',
-    };
-  }
-  const targetModel = effProvider === 'gemini-api' ? cfg.geminiModel : cfg.openaiModel;
-  const endpoint = effProvider === 'gemini-api'
-    ? buildGeminiGenerateUrl(cfg.geminiBaseUrl, targetModel, { stream: true })
-    : buildOpenAiChatUrl(cfg.openaiBaseUrl);
-  try {
-    const runner = effProvider === 'gemini-api' ? runGeminiNativeRequest : runOpenAiCompatRequest;
-    const res = await runner({
-      extCfg: cfg,
-      model: targetModel,
-      systemInstruction: '你是连通性探测助手，请简短回复 OK。',
-      historyMessages: [],
-      promptText: 'ping',
-      images: [],
-      timeoutMs,
-      signal: null,
-      fetchImpl,
-    });
-    return {
-      ok: true,
-      provider: effProvider,
-      model: res.model || targetModel,
-      endpoint,
-      latencyMs: Math.max(1, Date.now() - startedAt),
-      sampleReply: String(res.response || 'OK').trim().slice(0, 80) || 'OK',
-    };
-  } catch (error) {
-    return {
-      ok: false,
-      provider: effProvider,
-      model: targetModel,
-      endpoint,
-      latencyMs: Math.max(1, Date.now() - startedAt),
-      error: redactSecretsFromError(error?.message ?? String(error), [cfg.openaiApiKey, cfg.geminiApiKey]),
-    };
-  }
-}
-
-const PREWARM_ORIGIN_AT = new Map();
-
-export async function prewarmExternalChatConnection(extCfg, provider = 'openai-compat', {
-  fetchImpl = fetch,
-  timeoutMs = 2500,
-  minIntervalMs = 45_000,
-  nowMs = Date.now(),
-} = {}) {
-  const cfg = normalizeExternalApiConfig(extCfg);
-  const effProvider = provider === 'gemini-api' ? 'gemini-api' : 'openai-compat';
-  if (!isExternalProviderConfigured(cfg, effProvider)) {
-    return { prewarmed: false, reason: 'not_configured', provider: effProvider };
-  }
-  const probeUrl = effProvider === 'gemini-api'
-    ? buildGeminiModelsUrl(cfg.geminiBaseUrl)
-    : buildOpenAiModelsUrl(cfg.openaiBaseUrl);
-  let originKey = effProvider + ':' + probeUrl;
-  try {
-    originKey = effProvider + ':' + new URL(probeUrl).origin;
-  } catch {}
-  const lastAt = PREWARM_ORIGIN_AT.get(originKey) || 0;
-  if (minIntervalMs > 0 && lastAt > 0 && (nowMs - lastAt) < minIntervalMs) {
-    return { prewarmed: false, cached: true, reason: 'recently_warm', provider: effProvider };
-  }
-  PREWARM_ORIGIN_AT.set(originKey, nowMs);
-  while (PREWARM_ORIGIN_AT.size > 32) {
-    const oldest = PREWARM_ORIGIN_AT.keys().next().value;
-    if (!oldest) break;
-    PREWARM_ORIGIN_AT.delete(oldest);
-  }
-  try {
-    const headers = { accept: 'application/json' };
-    if (effProvider === 'gemini-api') {
-      if (cfg.geminiApiKey) headers['x-goog-api-key'] = cfg.geminiApiKey;
-    } else if (cfg.openaiApiKey) {
-      headers.authorization = 'Bearer ' + cfg.openaiApiKey;
-    }
-    const res = await fetchImpl(probeUrl, {
-      method: 'GET',
-      headers,
-      signal: AbortSignal.timeout(Math.max(500, Number(timeoutMs) || 2500)),
-    });
-    try { await res.body?.cancel?.(); } catch {}
-    return { prewarmed: true, status: res.status, provider: effProvider };
-  } catch {
-    return { prewarmed: false, reason: 'probe_failed', provider: effProvider };
-  }
-}
+export {
+  probeExternalChatModels,
+  testExternalChatConnectivity,
+  prewarmExternalChatConnection,
+};

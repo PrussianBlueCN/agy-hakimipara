@@ -57,6 +57,7 @@
           <option value="event">近期动态</option>
           <option value="note">备忘笔记</option>
           <option value="group_fun">群聊趣事</option>
+          <option value="qzone">空间见闻</option>
         </select>
         <label style="display:inline-flex;align-items:center;gap:5px;margin:0;width:auto">
           <input class="u-w-auto" type="checkbox" id="smNewPinned"> <svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m15 4 5 5-3.5 2.2-.8 4.3L12 11.8 6.5 17.3M9.5 8.3l3.3-1.1L15 4"/></svg> 置顶常驻
@@ -73,6 +74,7 @@
           <button type="button" class="tag" data-sm-filter="owner"><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4.5" y="11" width="15" height="10" rx="2.2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>主人私密</button>
           <button type="button" class="tag" data-sm-filter="public"><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8"/><path d="M12 3a13.5 13.5 0 0 1 0 18M12 3a13.5 13.5 0 0 0 0 18"/></svg>公开日常</button>
           <button type="button" class="tag" data-sm-filter="group_fun"><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="5.5" r="1.8"/><circle cx="16.5" cy="7.5" r="1.8"/><circle cx="6" cy="8.5" r="1.8"/><path d="M8 16.5c0-2.4 2-4.5 4.3-4.5s4.2 2.1 4.2 4.5c0 1.8-1.4 2.8-3 2.5-.8-.2-1.7-.2-2.5 0-1.6.3-3-.7-3-2.5Z"/></svg>群聊见闻</button>
+          <button type="button" class="tag" data-sm-filter="qzone">空间见闻</button>
         </div>
         <div class="row" style="gap:8px">
           <button type="button" class="small" id="smRefreshBtn">刷新</button>
@@ -83,6 +85,14 @@
     </section>
 
     <section id="section-sqlite-memory" data-page="memory" class="card span-all mem-shell" hidden>
+      <details class="settings-group" id="personalityGrowth">
+          <summary>人格与成长 · 主人私聊与独立群聊</summary>
+          <div class="settings-content">
+            <p class="meta">在主人私聊发送 /成长 开启。群聊默认关闭，主人可在目标群发送 /成长 本群开启。每群单独汇总话题和表达类别，不记录成员原话，不联动 MOD。近 30 天内，兴趣需两天，习惯需三天。撤销会清除该项依据，下次重新积累。停用后须手动恢复。短时语气会自然消退。</p>
+            <p class="meta">联动只向已安装的 hakimi-heart 提供当前会话的主题、习惯、日期、变化和心情摘要。暂停成长会断开联动。旧手记需在插件中单独清除。</p>
+            <div id="growthProfiles" aria-live="polite"></div>
+          </div>
+      </details>
       <div class="mem-topbar">
         <div class="mem-top-tabs v2-main-tabs" id="memMainTabs" role="tablist" aria-label="长期记忆视图切换">
           <button type="button" class="mem-top-tab v2-main-tab is-active" data-mem-top="starmap" id="memTabStarmap" role="tab" aria-selected="true"><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6.5" r="2"/><circle cx="18" cy="7.5" r="2"/><circle cx="12" cy="17.5" r="2.2"/><path d="m7.8 7.3 8.4.8M7.1 8.2l3.8 7.4M16.9 9.2l-3.8 6.4"/></svg>喵星图谱 <span class="mem-tab-badge" id="memTabStarmapCnt">0</span></button>
@@ -124,11 +134,14 @@
           <aside class="mem-sidebar-pane">
             <div class="mem-search-box">
               <span class="mem-search-ico" aria-hidden="true"><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="6.8"/><path d="m20 20-3.6-3.6"/></svg></span>
-              <input type="search" id="memSearchInput" placeholder="搜索 QQ 号、备注、昵称、标签或印象…" autocomplete="off">
+              <input type="search" id="memSearchInput" placeholder="搜索账号、备注、昵称、标签或印象…" autocomplete="off">
             </div>
             <div class="mem-filter-pills" id="memFilterPills">
               <button type="button" class="mem-filter-pill is-active" data-mem-filter="all">全部</button>
               <button type="button" class="mem-filter-pill" data-mem-filter="friends">QQ 好友</button>
+              <button type="button" class="mem-filter-pill" data-mem-filter="wechat_friends">微信好友</button>
+              <button type="button" class="mem-filter-pill" data-mem-filter="qq_groups">QQ 群</button>
+              <button type="button" class="mem-filter-pill" data-mem-filter="wechat_groups">微信群</button>
               <button type="button" class="mem-filter-pill" data-mem-filter="summary">有画像</button>
               <button type="button" class="mem-filter-pill" data-mem-filter="dm">有私聊</button>
               <button type="button" class="mem-filter-pill" data-mem-filter="tags">有标签</button>
@@ -151,7 +164,7 @@
           <div class="mem-detail-pane" id="memDetailPane">
             <div class="mem-empty-detail">
               <div class="mem-empty-orb" aria-hidden="true"><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 4a3.2 3.2 0 0 0-3.1 4A3.4 3.4 0 0 0 5 14.2a3.3 3.3 0 0 0 2.5 5.3h2V4Z"/><path d="M14.5 4a3.2 3.2 0 0 1 3.1 4 3.4 3.4 0 0 1 1.4 6.2 3.3 3.3 0 0 1-2.5 5.3h-2V4Z"/></svg></div>
-              <div class="mem-empty-title">在左侧选择一位群友或 QQ 好友</div>
+              <div class="mem-empty-title">在左侧选择一位群友或好友</div>
               <div class="meta">查看与编辑群聊公开档案、私聊隔离记忆、人物关系图谱、历史归档、召回与变更审计及双栏注入预览。</div>
             </div>
           </div>
@@ -561,14 +574,16 @@
         <summary>跨平台同人身份绑定（QQ 与微信记忆互通） <span class="meta" id="memIdLinksSummaryMeta">主人双端自动互通 · 可按需绑定双平台群友或好友</span></summary>
         <div class="settings-content">
           <div class="meta" id="memIdLinksOwnerBanner" style="margin-bottom:10px">正在读取双端主人身份与绑定关系…</div>
+          <datalist id="memIdLinkQqDatalist"></datalist>
+          <datalist id="memIdLinkWxDatalist"></datalist>
           <div class="row" style="gap:8px;flex-wrap:wrap;align-items:flex-end">
             <div style="flex:1;min-width:150px">
-              <label for="memIdLinkQqInput">QQ 号（数字）</label>
-              <input type="text" id="memIdLinkQqInput" data-no-autosave="1" placeholder="例如 123456789" autocomplete="off">
+              <label for="memIdLinkQqInput">QQ 号（可搜索好友或手填）</label>
+              <input type="text" id="memIdLinkQqInput" list="memIdLinkQqDatalist" data-no-autosave="1" placeholder="搜索昵称/备注或输入 QQ 号" autocomplete="off">
             </div>
             <div style="flex:1.3;min-width:190px">
-              <label for="memIdLinkWxInput">微信会话 ID / wxid / 备注</label>
-              <input type="text" id="memIdLinkWxInput" data-no-autosave="1" placeholder="例如 800000002 或好友微信备注" autocomplete="off">
+              <label for="memIdLinkWxInput">微信会话 ID / wxid / 备注（可搜索好友）</label>
+              <input type="text" id="memIdLinkWxInput" list="memIdLinkWxDatalist" data-no-autosave="1" placeholder="搜索昵称/备注或输入微信 ID" autocomplete="off">
             </div>
             <div style="flex:1;min-width:140px">
               <label for="memIdLinkLabelInput">人物称呼备注（可选）</label>
@@ -582,35 +597,116 @@
           <div id="memIdLinkList" style="margin-top:10px;display:grid;gap:6px"></div>
         </div>
       </details>
+      <details class="settings-group u-mt-10" id="memLinkedGroupsDetails">
+        <summary>跨平台联动群记忆共享（QQ 群 ↔ 微信群 / 多群记忆互通） <span class="meta" id="memLinkedGroupsSummaryMeta">按方向、条数与字符预算受控互通群聊事实与黑话</span></summary>
+        <div class="settings-content">
+          <div class="meta" style="margin-bottom:10px">在联动群聊间共享带 <code>[联动群记忆]</code> 标记的公开事实与群黑话，严格屏蔽一切私聊记忆，并受独立字符预算与防复读冷却保护。</div>
+          <input type="hidden" id="memLgEditId" data-no-autosave="1" value="">
+          <datalist id="memLgGroupScopeDatalist"></datalist>
+          <div class="row" style="gap:8px;flex-wrap:wrap;align-items:flex-end">
+            <div style="flex:1.2;min-width:175px">
+              <label for="memLgSourceInput">源群作用域（Source）</label>
+              <input type="text" id="memLgSourceInput" list="memLgGroupScopeDatalist" data-no-autosave="1" placeholder="如 qq:group:123456" autocomplete="off">
+            </div>
+            <div style="flex:0.9;min-width:145px">
+              <label for="memLgDirectionSelect">记忆流向</label>
+              <select id="memLgDirectionSelect" data-no-autosave="1">
+                <option value="both">双向互通 (↔)</option>
+                <option value="source_to_target">单向：源群 → 目标群</option>
+                <option value="target_to_source">单向：目标群 → 源群</option>
+              </select>
+            </div>
+            <div style="flex:1.2;min-width:175px">
+              <label for="memLgTargetInput">目标群作用域（Target）</label>
+              <input type="text" id="memLgTargetInput" list="memLgGroupScopeDatalist" data-no-autosave="1" placeholder="如 wechat:group:800001" autocomplete="off">
+            </div>
+            <div style="flex:0.9;min-width:130px">
+              <label for="memLgLabelInput">联动标签（可选）</label>
+              <input type="text" id="memLgLabelInput" data-no-autosave="1" placeholder="如 主群互通" autocomplete="off">
+            </div>
+          </div>
+          <div class="row" style="gap:8px;flex-wrap:wrap;align-items:flex-end;margin-top:8px">
+            <div style="width:110px">
+              <label for="memLgMaxFactsInput">最多条数 (1-8)</label>
+              <input type="number" id="memLgMaxFactsInput" data-no-autosave="1" min="1" max="8" value="3">
+            </div>
+            <div style="width:125px">
+              <label for="memLgMaxCharsInput">字符预算 (80-400)</label>
+              <input type="number" id="memLgMaxCharsInput" data-no-autosave="1" min="80" max="400" value="240">
+            </div>
+            <div style="width:125px">
+              <label for="memLgCooldownInput">复读冷却 (分钟)</label>
+              <input type="number" id="memLgCooldownInput" data-no-autosave="1" min="0" max="1440" value="30">
+            </div>
+            <label class="row" style="flex:0 0 auto;gap:5px;align-items:center;margin:0 6px 6px 4px;cursor:pointer">
+              <input class="u-w-auto" type="checkbox" id="memLgShareSlangChk" data-no-autosave="1" checked>
+              <span>共享群黑话</span>
+            </label>
+            <label class="row" style="flex:0 0 auto;gap:5px;align-items:center;margin:0 6px 6px 0;cursor:pointer">
+              <input class="u-w-auto" type="checkbox" id="memLgIncludeRecentChk" data-no-autosave="1">
+              <span>附带近期原话</span>
+            </label>
+            <label class="row" style="flex:0 0 auto;gap:5px;align-items:center;margin:0 6px 6px 0;cursor:pointer" title="未单独填别名时，自动继承上方跨平台同人身份绑定表">
+              <input class="u-w-auto" type="checkbox" id="memLgInheritLinksChk" data-no-autosave="1" checked>
+              <span>自动继承同人绑定</span>
+            </label>
+            <div style="min-width:170px">
+              <label for="memLgNotePrioritySelect">跨群备注兜底策略</label>
+              <select id="memLgNotePrioritySelect" data-no-autosave="1">
+                <option value="manual_only">仅使用手动备注（最安全）</option>
+                <option value="qq_remark_then_wx">优先 QQ 备注 → 微信备注（带防泄露护栏）</option>
+                <option value="wx_remark_then_qq">优先微信备注 → QQ 备注（带防泄露护栏）</option>
+                <option value="card_only">仅使用群名片</option>
+              </select>
+            </div>
+          </div>
+          <div class="row" style="gap:8px;flex-wrap:wrap;align-items:flex-end;margin-top:8px">
+            <div style="flex:1;min-width:240px">
+              <label for="memLgAliasesInput">跨群成员别名备注（可选，每行一条：<code>QQ号,微信ID/wxid/备注,显示备注</code>）</label>
+              <textarea id="memLgAliasesInput" data-no-autosave="1" rows="2" placeholder="例如：10086,wxid_abc,QQ群阿明"></textarea>
+            </div>
+            <div class="row" style="flex:0 0 auto;gap:6px;margin-bottom:2px">
+              <button type="button" class="primary small" id="memLgSaveBtn">保存联动规则</button>
+              <button type="button" class="small" id="memLgResetBtn" hidden>取消编辑</button>
+            </div>
+          </div>
+          <div id="memLgCandidatesBar" class="meta" style="margin-top:6px" hidden></div>
+          <div class="meta" id="memLgStatusMsg" role="status" style="margin-top:6px"></div>
+          <div id="memLgList" style="margin-top:10px;display:grid;gap:6px"></div>
+        </div>
+      </details>
     </section>
     <section id="section-semantic-aux" data-page="memory" class="card span-all" hidden>
-      <div class="row" style="justify-content:space-between;align-items:center">
+      <div class="row" style="justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
         <div>
-          <h2 class="u-m-0">语义增强（可选）</h2>
-          <div class="meta">按需开启灰区二审、夜间语义归纳与向量检索通道，异常时无感回退纯规则。</div>
+          <h2 class="u-m-0">向量 Embedding 检索通道（可选）</h2>
+          <div class="meta">为长期记忆开启第三路向量召回（默认纯本地 256 维零 Token 向量）；对话小模型与唤醒预判已统一合并至运行总览。</div>
         </div>
-        <label class="row" style="flex:0 0 auto;gap:6px;align-items:center;margin:0">
-          <input class="u-w-auto" type="checkbox" id="semAuxEnabled">
-          <b>启用语义增强</b>
-        </label>
+        <div class="row" style="flex:0 0 auto;gap:10px;align-items:center;margin:0">
+          <button type="button" class="small" data-jump-small-model-hub="1">去配置小模型与唤醒预判 →</button>
+          <label class="row" style="flex:0 0 auto;gap:6px;align-items:center;margin:0">
+            <input class="u-w-auto" type="checkbox" id="semAuxEmbedEnabled">
+            <b>启用向量检索通道</b>
+          </label>
+        </div>
       </div>
-      <div class="apple-check-chip-grid u-mt-10">
-        <label class="apple-check-chip"><input class="u-w-auto" type="checkbox" id="semAuxSilenceLlm"><span>沉默判官灰区轻量二审（评分 0.20~0.68 触发）</span></label>
-        <label class="apple-check-chip"><input class="u-w-auto" type="checkbox" id="semAuxSleepLlm"><span>夜间 Sleep 离线语义归纳（按会话严格隔离）</span></label>
-        <label class="apple-check-chip"><input class="u-w-auto" type="checkbox" id="semAuxEmbedEnabled"><span>向量 Embedding 第三召回通道</span></label>
+      <!-- 保留隐藏镜像控件，确保旧状态同步与总览小模型中枢互不覆盖 -->
+      <div hidden aria-hidden="true">
+        <input type="checkbox" id="semAuxEnabled">
+        <input type="checkbox" id="semAuxSilenceLlm">
+        <input type="checkbox" id="semAuxSleepLlm">
+        <select id="semAuxBackend">
+          <option value="antigravity">antigravity</option>
+          <option value="openai-compatible">openai-compatible</option>
+        </select>
+        <input type="text" id="semAuxAgyModel">
+        <div id="semAuxOpenaiFields">
+          <input type="text" id="semAuxOpenaiUrl">
+          <input type="password" id="semAuxOpenaiKey">
+          <input type="text" id="semAuxOpenaiModel">
+        </div>
       </div>
       <div class="row" style="margin-top:10px;gap:10px;flex-wrap:wrap;align-items:flex-end">
-        <div style="flex:1;min-width:210px">
-          <label for="semAuxBackend">推理模型后端</label>
-          <select id="semAuxBackend">
-            <option value="antigravity">复用 Antigravity 轻量模型（免配置 Key）</option>
-            <option value="openai-compatible">自定义 OpenAI 兼容 API / 本地 Ollama</option>
-          </select>
-        </div>
-        <div style="flex:1;min-width:190px">
-          <label for="semAuxAgyModel">Antigravity 轻量模型 ID</label>
-          <input type="text" id="semAuxAgyModel" placeholder="留空默认 gemini-4-hydrogen-low">
-        </div>
         <div class="u-flex-1-min200">
           <label for="semAuxEmbedBackend">向量 Embedding 后端</label>
           <select id="semAuxEmbedBackend">
@@ -619,18 +715,13 @@
           </select>
         </div>
       </div>
-      <div id="semAuxOpenaiFields" class="row" style="margin-top:8px;gap:10px;flex-wrap:wrap">
-        <div style="flex:2;min-width:220px"><label for="semAuxOpenaiUrl">对话 API Base URL</label><input type="text" id="semAuxOpenaiUrl" placeholder="例如 http://127.0.0.1:11434/v1"></div>
-        <div style="flex:1;min-width:170px"><label for="semAuxOpenaiKey">对话 API Key（可选，留空保留已存）</label><input type="password" id="semAuxOpenaiKey" placeholder="sk-... 或留空" autocomplete="new-password"></div>
-        <div class="u-flex-1-min160"><label for="semAuxOpenaiModel">对话模型名</label><input type="text" id="semAuxOpenaiModel" placeholder="qwen2.5:7b / gpt-4o-mini"></div>
-      </div>
       <div id="semAuxEmbedRemoteFields" class="row" style="margin-top:8px;gap:10px;flex-wrap:wrap">
-        <div style="flex:2;min-width:220px"><label for="semAuxEmbedUrl">Embedding API Base URL（留空则复用上方 URL）</label><input type="text" id="semAuxEmbedUrl" placeholder="例如 http://127.0.0.1:11434/v1"></div>
+        <div style="flex:2;min-width:220px"><label for="semAuxEmbedUrl">Embedding API Base URL（留空则复用小模型 URL）</label><input type="text" id="semAuxEmbedUrl" placeholder="例如 http://127.0.0.1:11434/v1"></div>
         <div style="flex:1;min-width:170px"><label for="semAuxEmbedKey">Embedding Key（可选，留空保留已存）</label><input type="password" id="semAuxEmbedKey" placeholder="留空则复用或保持已存" autocomplete="new-password"></div>
         <div class="u-flex-1-min160"><label for="semAuxEmbedModel">Embedding 模型名</label><input type="text" id="semAuxEmbedModel" placeholder="gemini-embedding-001 / bge-m3 / text-embedding-3-small"></div>
       </div>
       <div class="row u-row-wrap-mt">
-        <button type="button" class="small primary" id="semAuxSaveBtn">保存语义增强配置</button>
+        <button type="button" class="small primary" id="semAuxSaveBtn">保存向量检索配置</button>
         <button type="button" class="small" id="semAuxTestBtn"><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3v5M15 3v5"/><path d="M6 8h12v3.5a6 6 0 0 1-12 0Z"/><path d="M12 17.5V21"/></svg>测试连通性</button>
         <button type="button" class="small" id="semAuxSyncEmbedBtn" title="补全缺失向量，并自动将旧模型异构向量（如 local-hash-256d）对齐到当前模型">补全缺失向量索引</button>
         <button type="button" class="small" id="semAuxRebuildEmbedBtn" title="将全部有效事实统一重新生成当前模型的向量"><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>全量重建向量</button>

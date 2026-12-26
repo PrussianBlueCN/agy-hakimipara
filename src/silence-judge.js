@@ -17,6 +17,7 @@ const HISTORY_LIMIT = 500;
 export const DEFAULT_SILENCE_JUDGE_CONFIG = Object.freeze({
   mode: 'shadow', // 'off' | 'shadow' | 'active'
   threshold: 0.45,
+  judgeDriver: 'hybrid', // 'hybrid' (0-Token 规则初筛 + 灰区小模型精判) | 'llm-all' (全量软触发直交小模型) | 'rule-only' (纯 0-Token 规则)
 });
 
 export function normalizeSilenceJudgeConfig(raw = {}) {
@@ -24,11 +25,58 @@ export function normalizeSilenceJudgeConfig(raw = {}) {
   const mode = ['off', 'shadow', 'active'].includes(src.mode) ? src.mode : DEFAULT_SILENCE_JUDGE_CONFIG.mode;
   const rawTh = Number(src.threshold);
   const threshold = Number.isFinite(rawTh) ? Math.min(0.95, Math.max(0.1, Number(rawTh.toFixed(2)))) : DEFAULT_SILENCE_JUDGE_CONFIG.threshold;
-  return { mode, threshold };
+  const judgeDriver = ['hybrid', 'llm-all', 'rule-only'].includes(src.judgeDriver)
+    ? src.judgeDriver
+    : DEFAULT_SILENCE_JUDGE_CONFIG.judgeDriver;
+  return { mode, threshold, judgeDriver };
 }
 
 const NOISE_ONLY_RE = /^(?:[哈啊哦嗯哼啧呃额呵嘿嘻呀哇草艹卧槽牛批nb6？?！!。.、,~～]+|\[(?:表情|动画表情|图片|语音|视频)[^\]]*\]|\d{1,6}|[a-zA-Z]{1,3}|[+＋]1|确实|好耶|收到|行吧|可以|懂了|乐|典|绷|急|寄|笑死|哈哈+|[123456]+)$/i;
-const ENGAGING_TOPIC_RE = /[?？吗呢啥怎么为啥为什么谁哪推荐看看试试帮觉得意思好不好]/;
+
+// 只用完整词组。疑问词可以跟在话题之后，求助则要求起句线索，排除“他帮我”“我来推荐一下”。
+const ENGAGING_TOPIC_RE = new RegExp([
+  '为什么|为啥|怎么(?:看(?!都|也)|办|用|做|选|打|走|弄|修|解|改|处理|设置|回事)|咋(?:办|整)',
+  '好不好|行不行|能不能|要不要|有没有|是不是|对不对|可不可以',
+  '(?:什么|啥)(?:意思|情况)|(?:你们?|大家|各位)觉得(?!的)|谁知道|推荐(?:玩|看|吃|用)?(?:什么|哪[个款种])',
+  '^(?:你们?(?:现在)?在哪[里儿]?|谁来负责|怎么会这样)[啊呀~～…]*$',
+].join('|'), 'g');
+const REQUEST_RE = new RegExp('^(?:' + [
+  '(?:我想)?请问|求(?:推荐|帮忙)',
+  '(?:群里)?有人知道(?:哪[里儿个天]|几点|多少|多久|怎么)',
+  '(?:请|麻烦|劳烦)?(?:大家|各位|你们?|大佬|有人)?(?:能否?|可以)?(?:给我推荐一下|推荐一下|帮我|帮忙(?!的))',
+].join('|') + ')');
+const INDIRECT_RE = /不(?:知道|清楚|确定|明白)|没(?:有)?(?:想好|决定|弄清楚)|(?:我|已经|终于)知道|看看|试试|不管|无论|(?:他|她|有人)问|(?:问|说)了一?句/;
+// 无引号的简短引述常见于“他问了句在吗”。引号已闭合时，其后的“吗”属于外层提问。
+const QUOTED_TAIL_RE = /(?:问|说)了一?句(?:[“「"][^“”「」"]*|在|好|行|可以)$/;
+const CLAUSE_BREAK_RE = /[，,。.；;：:！!\r\n]+/;
+
+function hasEngagingTopic(text) {
+  if (/[?？]/.test(text)) return true;
+  return text.split(CLAUSE_BREAK_RE).some(part => {
+    const clause = part.trim();
+    if (!clause) return false;
+    // 每个分句独立判断。“还在吃饭呢”表示进行中，不等同于“那你呢”。
+    const tail = /([吗呢])[啊呀~～…\s”」]*$/.exec(clause);
+    if (tail) {
+      const before = clause.slice(0, tail.index);
+      const statement = /(?:正在|还在|还没|^我在|着$|没(?:啥|什么)$)/.test(before);
+      if (!QUOTED_TAIL_RE.test(before) && (tail[1] === '吗' || !statement || /的你们?$/.test(before))) return true;
+    }
+    if (REQUEST_RE.test(clause)) return true;
+    // 嵌套疑问仍可能是陈述（“不知道有没有人知道怎么做”），但后续转折或“大家觉得”可重新发起讨论。
+    let start = 0;
+    let indirect = false;
+    for (const cue of clause.matchAll(ENGAGING_TOPIC_RE)) {
+      const before = clause.slice(start, cue.index);
+      start = cue.index + cue[0].length;
+      if (cue[0].startsWith('怎么') && /没(?:有)?$/.test(before)) continue;
+      if (/(?:但是?|不过|可是|那么|所以)$/.test(before)) return true;
+      if (INDIRECT_RE.test(before)) indirect = true;
+      else if (!indirect || (cue[0].endsWith('觉得') && !/问$/.test(before))) return true;
+    }
+    return false;
+  });
+}
 
 export function createSilenceJudge(initialConfig = DEFAULT_SILENCE_JUDGE_CONFIG, {
   snapshot, save, redact = String, log = () => {},
@@ -149,7 +197,7 @@ export function createSilenceJudge(initialConfig = DEFAULT_SILENCE_JUDGE_CONFIG,
     }
 
     // 2. 含问号/求助/讨论意图的句子加分
-    if (ENGAGING_TOPIC_RE.test(cleanText)) {
+    if (hasEngagingTopic(cleanText)) {
       score += 0.22;
       reasons.push('包含讨论/提问信号');
     }
@@ -219,10 +267,10 @@ export function createSilenceJudge(initialConfig = DEFAULT_SILENCE_JUDGE_CONFIG,
     backgroundShadow = false,
   } = {}) {
     const base = evaluate({ key, reason, text, recentMessages, isDirect, nowMs });
-    if (base.bypassed || typeof llmJudge !== 'function') {
+    if (base.bypassed || config.judgeDriver === 'rule-only' || typeof llmJudge !== 'function') {
       return base;
     }
-    if (base.score < 0.20 || base.score > 0.68) {
+    if (config.judgeDriver !== 'llm-all' && (base.score < 0.20 || base.score > 0.68)) {
       return base;
     }
 
@@ -236,56 +284,44 @@ export function createSilenceJudge(initialConfig = DEFAULT_SILENCE_JUDGE_CONFIG,
 
   async function reviewWithLlm({ base, key, text, recentMessages, llmJudge, mode, traces, trace }) {
     stats.llmEvaluated += 1;
+    let decision;
     try {
       const llmRes = await llmJudge({ key, text, recentMessages });
-      if (stats.recentDecisions !== traces) return base; // 已清空统计，丢弃迟到结果
       const conf = Number(llmRes?.confidence);
-      if (!llmRes || typeof llmRes.speak !== 'boolean' || (Number.isFinite(conf) && conf < 0.6)) {
-        stats.llmFallbacks += 1;
-        return { ...base, llmFallback: true };
+      if (typeof llmRes?.speak === 'boolean' && (!Number.isFinite(conf) || conf >= 0.6)) {
+        decision = { skip: !llmRes.speak, reason: llmRes.reason || (llmRes.speak ? '建议接话' : '建议略过') };
       }
+    } catch { /* 异常与低置信度统一回退到规则判断。 */ }
 
-      const nextWouldSkip = !llmRes.speak;
-      const nextBlocked = mode === 'active' && nextWouldSkip;
-      const changedDirection = nextWouldSkip !== base.wouldSkip;
-      if (changedDirection) {
-        stats.llmOverrides += 1;
-        if (base.wouldSkip) stats.wouldSkip = Math.max(0, stats.wouldSkip - 1);
-        else stats.passed = Math.max(0, stats.passed - 1);
-        if (nextWouldSkip) stats.wouldSkip += 1;
-        else stats.passed += 1;
-
-        if (base.blocked && !nextBlocked) {
-          stats.actuallyBlocked = Math.max(0, stats.actuallyBlocked - 1);
-          stats.estimatedSavedTokens = Math.max(0, stats.estimatedSavedTokens - 18000);
-        } else if (!base.blocked && nextBlocked) {
-          stats.actuallyBlocked += 1;
-          stats.estimatedSavedTokens += 18000;
-        }
-      }
-
-      const finalReason = `${base.reason} -> LLM:${llmRes.reason || (llmRes.speak ? '建议接话' : '建议略过')}`;
-      if (trace) {
-        trace.verdict = nextBlocked ? 'blocked' : (nextWouldSkip ? 'shadow_skip' : 'pass');
-        trace.reason = redact(finalReason);
-      }
-
-      return {
-        speak: !nextBlocked,
-        blocked: nextBlocked,
-        bypassed: false,
-        wouldSkip: nextWouldSkip,
-        score: base.score,
-        reason: finalReason,
-        llmUsed: true,
-        llmOverride: changedDirection,
-      };
-    } catch {
-      if (stats.recentDecisions === traces) stats.llmFallbacks += 1;
-      return { ...base, llmFallback: true };
-    } finally {
-      if (stats.recentDecisions === traces) scheduleSave();
+    // 仅在发起和返回时均为主动模式才可拦截，不能追溯拦截影子评估。
+    const canBlock = mode === 'active' && config.mode === 'active';
+    if (stats.recentDecisions !== traces) {
+      // 统计已重置，丢弃迟到的二审结果，也不把旧计数写回。
+      return base.blocked && !canBlock ? { ...base, blocked: false, speak: true } : base;
     }
+    const wouldSkip = decision?.skip ?? base.wouldSkip;
+    const blocked = canBlock && wouldSkip;
+    const changed = wouldSkip !== base.wouldSkip;
+    if (!decision) stats.llmFallbacks += 1;
+    if (changed) {
+      stats.llmOverrides += 1;
+      stats.wouldSkip += wouldSkip ? 1 : -1;
+      stats.passed += wouldSkip ? -1 : 1;
+    }
+    // 模式切换时，建议可能未变，实际拦截与节省量仍需独立修正。
+    const delta = Number(blocked) - Number(base.blocked);
+    stats.actuallyBlocked += delta;
+    stats.estimatedSavedTokens += delta * 18000;
+    const reason = decision ? `${base.reason} -> LLM:${decision.reason}` : base.reason;
+    if (trace) {
+      trace.verdict = blocked ? 'blocked' : (wouldSkip ? 'shadow_skip' : 'pass');
+      trace.reason = redact(reason);
+    }
+    scheduleSave();
+    return {
+      ...base, speak: !blocked, blocked, wouldSkip, reason,
+      ...(decision ? { llmUsed: true, llmOverride: changed } : { llmFallback: true }),
+    };
   }
 
   function getStats() {
@@ -293,6 +329,7 @@ export function createSilenceJudge(initialConfig = DEFAULT_SILENCE_JUDGE_CONFIG,
     return {
       mode: config.mode,
       threshold: config.threshold,
+      judgeDriver: config.judgeDriver,
       totalEvaluated: evalCnt,
       directBypassed: stats.directBypassed,
       wouldSkip: stats.wouldSkip,

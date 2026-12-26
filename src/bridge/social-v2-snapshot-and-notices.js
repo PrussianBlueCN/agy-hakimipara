@@ -1,6 +1,12 @@
+import { notifySessionUnreadAdvancement } from '../routes/http-abort-and-error-helpers.js';
+import { hasSoupReveal } from '../tabletop-games.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { extractAndStripHakimiScoreBlocks, detectModelRefusalOutput } from '../v2-hybrid-speedup.js';
+import { formatOwnerLabel } from './config-and-token-guard.js';
+import { evaluateFactCheckCacheEligibility } from '../fact-check.js';
+import { normalizeLongMessageFoldConfig } from '../qq-model-view.js';
 
 export function createSnapshotAndNoticesRuntime({
   STATE_DIR,
@@ -10,6 +16,9 @@ export function createSnapshotAndNoticesRuntime({
   getSocialV2,
   getSelfUserId,
   getSelfDisplayName,
+  getWechatSelfName = null,
+  getCachedSelfGroupCard = null,
+  getGroupNameByKey = null,
   getBot,
   getBotForKey,
   getJoinRequestManager,
@@ -19,6 +28,7 @@ export function createSnapshotAndNoticesRuntime({
   companionState,
   extensionManager,
   factCheckStore,
+  trpgStore = null,
   pendingFactCheckByKey,
   groupWelcomeTracker,
   parsePlatformKey,
@@ -58,6 +68,7 @@ export function createSnapshotAndNoticesRuntime({
   suggestQuietMsV2,
   isLiftBanEvent,
   shouldWelcomeGroupSession,
+  ownerContext = null,
   appendActivity,
   log,
 }) {
@@ -82,9 +93,7 @@ export function createSnapshotAndNoticesRuntime({
       kind: 'poke',
       quoteTargetIsSelf: !!targetIsSelf,
       isOwner: !!isOwner,
-      ownerLabel: isOwner
-        ? (String(key).startsWith('wechat:') ? `管理员（微信 ${userId ?? ''}）` : `管理员（ownerQQ ${cfg.ownerQQ ?? ''}）`)
-        : '',
+      ownerLabel: formatOwnerLabel(cfg, { key, userId, isOwner: !!isOwner }),
       isSelf: false,
       media: [],
       hasMedia: false,
@@ -94,6 +103,7 @@ export function createSnapshotAndNoticesRuntime({
       time: Date.now(),
     };
     st.lastUnreadSeq = msg.seq;
+    notifySessionUnreadAdvancement(st);
     st.lastIncomingAt = Date.now();
     if ((typeof isOwnerChatSessionKey === 'function' ? isOwnerChatSessionKey : isOwnerQqSessionKey)(key)) {
       onOwnerPrivateIncomingV2(key, st, msgText);
@@ -111,15 +121,21 @@ export function createSnapshotAndNoticesRuntime({
 
   function createReadCursor(st) {
     const seen = new Set(st.modelSeenSeqs || []);
+    const unreadSeqs = new Set();
     const last = Number.isSafeInteger(st.lastUnreadSeq) ? st.lastUnreadSeq : 0;
     const read = Number.isSafeInteger(st.lastReadThroughSeq) ? st.lastReadThroughSeq : 0;
     // 已从有限缓冲区淘汰的前缀可直接跳过，不能逐个遍历历史序号。
     let firstBuffered = Infinity;
     for (const m of st.unread) {
-      if (Number.isSafeInteger(m.seq) && m.seq > 0) firstBuffered = Math.min(firstBuffered, m.seq);
+      if (Number.isSafeInteger(m.seq) && m.seq > 0) {
+        unreadSeqs.add(m.seq);
+        firstBuffered = Math.min(firstBuffered, m.seq);
+      }
     }
     const advance = (through, candidate) => {
-      while (through < last && (through + 1 === candidate || seen.has(through + 1))) through += 1;
+      while (through < last && (through + 1 === candidate || seen.has(through + 1) || !unreadSeqs.has(through + 1))) {
+        through += 1;
+      }
       return through;
     };
     return {
@@ -134,7 +150,7 @@ export function createSnapshotAndNoticesRuntime({
   }
 
   function readThroughSeqV2(st, additional = []) {
-    const cursor = createReadCursor(st);
+    let cursor = createReadCursor(st);
     for (const msg of additional) cursor.add(msg?.seq);
     return cursor.through;
   }
@@ -169,22 +185,156 @@ export function createSnapshotAndNoticesRuntime({
       st.unread = st.unread.filter((m) => !Number.isSafeInteger(m.seq) || m.seq > throughSeq);
       st.lastReadThroughSeq = Math.max(st.lastReadThroughSeq || 0, throughSeq);
     }
+    st.lastDeliveredExtSeq = Math.max(Number(st.lastDeliveredExtSeq) || 0, Number(st.lastReadThroughSeq) || 0);
     noteModelMessagesV2(st, []);
     return before - st.unread.length;
   }
 
-  function recordSentMessagesV2(key, messages) {
+  function recordExtensionHistoryV2(key, { userMessage = null, replies = [] } = {}) {
+    const cfg = getCfg();
+    const st = getSocialV2State(key);
+    const now = Date.now();
+    const recentLimit = Number(cfg.socialV2?.context?.recentLimit) || 100;
+    const activeScopeId = ownerContext?.isTargetKey?.(key) ? ownerContext.getActiveScopeId(key) : '';
+    const shouldRecordSqlite = Boolean(
+      sqliteMemory
+      && typeof sqliteMemory.recordEvent === 'function'
+      && cfg.socialV2?.memoryV2?.enabled !== false
+      && !ownerContext?.isTargetKey?.(key),
+    );
+    const sqliteGroupId = (typeof isGroupSessionKey === 'function' && isGroupSessionKey(key))
+      ? (typeof parsePlatformKey === 'function' ? (parsePlatformKey(key)?.id || '') : '')
+      : '';
+    const cleanText = (raw) => redactKnownTokensOnly(String(raw ?? ''))
+      .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
+      .replace(/\s*\r?\n\s*/g, ' ')
+      .trim()
+      .slice(0, 200);
+    let wrote = 0;
+
+    if (userMessage && typeof userMessage === 'object') {
+      const textStr = cleanText(userMessage.text ?? userMessage.plain);
+      const plainStr = cleanText(userMessage.plain ?? userMessage.text);
+      if (textStr || plainStr) {
+        const seq = (Number.isSafeInteger(st.lastUnreadSeq) ? st.lastUnreadSeq : 0) + 1;
+        st.lastUnreadSeq = seq;
+        notifySessionUnreadAdvancement(st);
+        const sender = (typeof sanitizeDisplayName === 'function' ? sanitizeDisplayName(userMessage.sender) : String(userMessage.sender || '').trim())
+          || String(userMessage.userId ?? '未知');
+        const isOwner = Boolean(userMessage.isOwner);
+        const msgId = userMessage.messageId != null && String(userMessage.messageId) !== '' ? String(userMessage.messageId) : null;
+        const msgTime = Number(userMessage.time) > 0 ? Number(userMessage.time) : now;
+        st.recentMessages.push({
+          seq,
+          ...(msgId ? { messageId: msgId } : {}),
+          ...(activeScopeId ? { scopeId: activeScopeId } : {}),
+          sender,
+          userId: userMessage.userId != null ? String(userMessage.userId) : null,
+          text: textStr || plainStr,
+          plain: plainStr || textStr,
+          tail: (plainStr || textStr).slice(-200),
+          quoteTargetIsSelf: Boolean(userMessage.quoteTargetIsSelf),
+          isOwner,
+          ownerLabel: isOwner
+            ? (String(key || '').startsWith('wechat:')
+              ? `管理员（微信 ${userMessage.userId ?? cfg.wechat?.ownerWechatId ?? ''}）`
+              : `管理员（ownerQQ ${cfg.ownerQQ ?? ''}）`)
+            : '',
+          isSelf: false,
+          media: [],
+          hasMedia: false,
+          forwardIds: [],
+          hasForward: false,
+          extensionEvent: true,
+          time: msgTime,
+        });
+        if (shouldRecordSqlite) {
+          sqliteMemory.recordEvent({
+            scope: key,
+            groupId: sqliteGroupId,
+            userId: userMessage.userId != null ? String(userMessage.userId) : '',
+            nickname: (sender && sender !== '私聊') ? sender : '',
+            text: plainStr || textStr,
+            isSelf: false,
+            isDirectToBot: Boolean(userMessage.quoteTargetIsSelf),
+            habitEvidence: false,
+            ...(msgId ? { messageId: msgId } : {}),
+            ts: msgTime,
+          });
+        }
+        wrote += 1;
+      }
+    }
+
+    const replyList = Array.isArray(replies) ? replies : [];
+    for (let i = 0; i < replyList.length; i += 1) {
+      const entry = replyList[i];
+      if (!entry || typeof entry !== 'object') continue;
+      const summary = cleanText(entry.historySummary || entry.reply);
+      if (!summary) continue;
+      const seq = (Number.isSafeInteger(st.lastUnreadSeq) ? st.lastUnreadSeq : 0) + 1;
+      st.lastUnreadSeq = seq;
+      const replyTime = now + (i + 1) * 10;
+      const replyMsgId = entry.messageId != null && String(entry.messageId) !== '' ? String(entry.messageId) : null;
+      st.recentMessages.push({
+        seq,
+        ...(replyMsgId ? { messageId: replyMsgId } : {}),
+        ...(activeScopeId ? { scopeId: activeScopeId } : {}),
+        sender: '我',
+        text: summary,
+        plain: summary,
+        quoteTargetIsSelf: false,
+        isOwner: false,
+        ownerLabel: '',
+        isSelf: true,
+        extensionEvent: true,
+        time: replyTime,
+      });
+      if (shouldRecordSqlite) {
+        sqliteMemory.recordEvent({
+          scope: key,
+          groupId: sqliteGroupId,
+          userId: (typeof getSelfUserId === 'function' ? getSelfUserId() : '') || '',
+          nickname: (typeof getSelfDisplayName === 'function' ? getSelfDisplayName() : '') || '我',
+          text: summary,
+          isSelf: true,
+          ts: now,
+        });
+      }
+      wrote += 1;
+    }
+
+    if (wrote > 0) {
+      if (st.unread.length === 0) {
+        st.lastReadThroughSeq = Math.max(st.lastReadThroughSeq || 0, st.lastUnreadSeq || 0);
+      }
+      if (st.recentMessages.length > recentLimit) {
+        st.recentMessages.splice(0, st.recentMessages.length - recentLimit);
+      }
+      saveSocialV2State({ key });
+    }
+    return wrote;
+  }
+
+  function recordSentMessagesV2(key, messages, opts = {}) {
     const cfg = getCfg();
     const st = getSocialV2State(key);
     const now = Date.now();
     const recentLimit = Number(cfg.socialV2?.context?.recentLimit) || 100;
     const list = Array.isArray(messages) ? messages : [];
     const msgIds = Array.isArray(messages?.messageIds) ? messages.messageIds : [];
+    const activeScopeId = ownerContext?.isTargetKey?.(key) ? ownerContext.getActiveScopeId(key) : '';
+    const selfAfterSeq = Math.max(Number(st.lastReadSeq) || 0, Number(st.seq) || 0);
+    const deliveredTexts = [];
     for (let i = 0; i < list.length; i++) {
+      const rawStr = String(list[i] ?? '').trim();
+      if (rawStr) deliveredTexts.push(rawStr);
       const msgText = redactKnownTokensOnly(String(list[i] ?? '')).slice(0, 200);
       const msgIdStr = msgIds[i] != null ? String(msgIds[i]) : null;
       st.recentMessages.push({
         ...(msgIdStr ? { messageId: msgIdStr } : {}),
+        ...(activeScopeId ? { scopeId: activeScopeId } : {}),
+        afterSeq: selfAfterSeq,
         sender: '我',
         text: msgText,
         plain: msgText,
@@ -194,6 +344,26 @@ export function createSnapshotAndNoticesRuntime({
         isSelf: true,
         time: now + i * 1000,
       });
+    }
+    if (list.length > 0 && (!st.lastDeliveryFeedback || st.lastDeliveryFeedback.mode !== 'voice_fallback_text' || (now - (Number(st.lastDeliveryFeedback.at) || 0)) > 5000)) {
+      st.lastDeliveryFeedback = { mode: 'text', at: now };
+    }
+    if (!opts?.skipTrpgLog && list.length > 0 && trpgStore?.logs?.isRecording?.(key)) {
+      const botName = (typeof getSelfDisplayName === 'function' && getSelfDisplayName()) || 'KP';
+      const botUid = (typeof getSelfUserId === 'function' && getSelfUserId()) || 'bot';
+      for (let i = 0; i < list.length; i++) {
+        trpgStore.logs.recordLine(key, {
+          sender: botName,
+          userId: botUid,
+          text: redactKnownTokensOnly(String(list[i] ?? '')),
+          isDice: false,
+          isBot: true,
+          nowMs: now + i,
+        });
+      }
+    }
+    if (deliveredTexts.length > 0 && ownerContext?.isTargetKey?.(key)) {
+      ownerContext.recordDeliveredText(key, deliveredTexts);
     }
     if (st.recentMessages.length > recentLimit) st.recentMessages.splice(0, st.recentMessages.length - recentLimit);
     st.preSleepWaitSatisfiedAt = 0;
@@ -217,17 +387,32 @@ export function createSnapshotAndNoticesRuntime({
     }
     const pendingFc = pendingFactCheckByKey.get(key);
     if (pendingFc && (now - pendingFc.at) < 10 * 60_000 && joinedSent.includes('【基米求真】')) {
-      factCheckStore.saveRecord({
+      const savePayload = {
         fingerprint: pendingFc.fingerprint || '',
         sessionKey: key,
         mode: pendingFc.mode || 'manual',
         preview: pendingFc.preview || joinedSent.slice(0, 80),
         reply: joinedSent,
-      });
-      pendingFactCheckByKey.delete(key);
+      };
+      if (pendingFc.hasMedia && pendingFc.turnActive && !pendingFc.mediaReadInTurn) {
+        // 等待本轮 turn/end 消费完全部 tool/result 轨迹后再决定是否入库，避免异步轨迹轮询竞态与落盘盲猜污染缓存
+        pendingFc.deferredSave = savePayload;
+      } else {
+        const elig = evaluateFactCheckCacheEligibility(pendingFc);
+        if (elig.allow) {
+          factCheckStore.saveRecord(savePayload);
+        } else {
+          log(`[fact_check] 🛡️ 跳过写入 24h 缓存 (${key})：${elig.reason === 'offloaded_media_unread' ? '图片经宿主落盘后未被 read_file 查看' : '本轮未执行有效读图'}`);
+        }
+        pendingFactCheckByKey.delete(key);
+      }
+    }
+    if (hasSoupReveal(joinedSent) && trpgStore?.tabletop?.settleSolvedSoup) {
+      trpgStore.tabletop.settleSolvedSoup(key);
     }
     saveSocialV2State({ key });
-    if (cfg.socialV2?.memoryV2?.enabled !== false) {
+    const skipLocalLongTermMemory = Boolean(ownerContext?.isTargetKey?.(key));
+    if (!skipLocalLongTermMemory && cfg.socialV2?.memoryV2?.enabled !== false) {
       for (const m of list) {
         sqliteMemory.recordEvent({
           scope: key,
@@ -239,11 +424,21 @@ export function createSnapshotAndNoticesRuntime({
         });
       }
     }
-    if (list.length > 0 && extensionManager) {
-      void extensionManager.runHook('onAfterReply', { sessionKey: key, messages: list });
+    const pendingScores = Array.isArray(st._pendingScoreBlocks) && st._pendingScoreBlocks.length > 0
+      ? st._pendingScoreBlocks.splice(0, st._pendingScoreBlocks.length)
+      : extractAndStripHakimiScoreBlocks(joinedSent).scoreBlocks;
+    const turnOwnerCtx = st.lastWakeOwnerCtx;
+    if ((list.length > 0 || pendingScores.length > 0) && extensionManager) {
+      void extensionManager.runHook('onAfterReply', {
+        sessionKey: key,
+        messages: list,
+        ...(pendingScores.length > 0 ? { rawScoreBlocks: pendingScores } : {}),
+        ...(typeof turnOwnerCtx?.isOwner === 'boolean' ? { triggerIsOwner: turnOwnerCtx.isOwner, triggerUserId: turnOwnerCtx.triggerUserId || '' } : {}),
+      });
     }
     if (
-      list.length > 0
+      !skipLocalLongTermMemory
+      && list.length > 0
       && cfg.socialV2?.memoryV2?.enabled !== false
       && cfg.socialV2?.affection?.enabled !== false
       && cfg.socialV2?.affection?.llmEvalEnabled !== false
@@ -395,6 +590,32 @@ export function createSnapshotAndNoticesRuntime({
     }
   }
 
+  function handleGroupDecreaseNotice(event) {
+    if (!event || event.notice_type !== 'group_decrease') return;
+    const gid = event.group_id ?? event.groupId;
+    const uid = event.user_id ?? event.userId;
+    if (gid == null) return;
+    const channel = event?._channel === 'wechat' ? 'wechat' : 'qq';
+    const selfId = String(event.self_id ?? (channel === 'wechat' ? wechatHealth.selfId : getSelfUserId()) ?? '');
+    const sub = String(event.sub_type || '').toLowerCase();
+    const isSelfLeft = sub === 'kick_me' || (selfId && uid != null && String(uid) === selfId);
+    if (!isSelfLeft) return;
+    const key = convKey('group', String(gid), channel);
+    const cKey = canonicalV2Key(key);
+    groupMutedFallback.delete(key);
+    if (cKey) groupMutedFallback.delete(cKey);
+    const st = getSocialV2().conversations.get(cKey || key);
+    if (st) {
+      st.notInGroup = true;
+      st.bootstrapSent = false;
+      st.mutedUntil = 0;
+      st.postMuteWaitExplicitAt = false;
+      clearSocialV2Timers(cKey || key);
+      cancelSocialTimers(cKey || key);
+      saveSocialV2State({ key: cKey || key });
+    }
+  }
+
   async function handleGroupIncreaseNotice(event) {
     if (!event || event.notice_type !== 'group_increase') return;
     const gid = event.group_id ?? event.groupId;
@@ -407,6 +628,21 @@ export function createSnapshotAndNoticesRuntime({
       try { getJoinRequestManager?.()?.markExternalGroupIncrease?.(gid, uid, event.operator_id ?? ''); } catch {}
     }
     const key = convKey('group', String(gid), channel);
+    const selfIdNow = String(event.self_id ?? (channel === 'wechat' ? wechatHealth.selfId : getSelfUserId()) ?? '');
+    if (selfIdNow && String(uid) === selfIdNow) {
+      const cKey = canonicalV2Key(key);
+      groupMutedFallback.delete(key);
+      if (cKey) groupMutedFallback.delete(cKey);
+      const stSelf = getSocialV2().conversations.get(cKey || key);
+      if (stSelf) {
+        stSelf.notInGroup = false;
+        stSelf.bootstrapSent = false;
+        stSelf.mutedUntil = 0;
+        stSelf.postMuteWaitExplicitAt = false;
+        saveSocialV2State({ key: cKey || key });
+      }
+      return;
+    }
     if (!allowed('group', gid, cfg, channel)) return;
     if (!modeAllowed(key, 'group', String(gid), cfg, currentMode, channel)) return;
     if (shouldBlockSilentReply(key) || isGroupMutedNow(key)) return;
@@ -523,6 +759,9 @@ export function createSnapshotAndNoticesRuntime({
     const ageMin = Math.max(0, Math.floor((now - Number(newest.time)) / 60000));
     const staleNow = ageMin >= chatMin;
     const tooOld = ageMin >= silentMin;
+    if (opts?.thinShell) {
+      return `【当前时间】${localClockText(now)}（最新消息：${sender}，${ageText}前，${localClockText(newest.time)}）。\n\n`;
+    }
     if (opts?.compact && !staleNow) {
       return `【时间】现在 ${localClockText(now)}；最新来自「${sender}」（${ageText}前，${localClockText(newest.time)}）。\n\n`;
     }
@@ -675,7 +914,11 @@ export function createSnapshotAndNoticesRuntime({
     const maxUnread = bounded('wakeMessageLimit', 12, 1, 100);
     const maxRecent = bounded('wakeRecentLimit', 4, 0, 20);
     const now = Date.now();
-    const cursor = createReadCursor(st);
+    const isOwnerSessionForFold = Boolean((typeof isOwnerChatSessionKey === 'function' ? isOwnerChatSessionKey : isOwnerQqSessionKey)?.(key))
+      && !isGroupSessionKey(key);
+    const longMessageFold = normalizeLongMessageFoldConfig(context.longMessageFold);
+    const modelMsgOpts = { now, longMessageFold, isOwnerPrivate: isOwnerSessionForFold };
+    let cursor = createReadCursor(st);
     const newestIncoming = st.unread.findLast(m => m && !m.isSelf);
     const newestAgo = newestIncoming ? describeAge(newestIncoming.time, now) : '';
     const packet = {
@@ -691,7 +934,7 @@ export function createSnapshotAndNoticesRuntime({
     // 数组括号已计入空包。每条只序列化一次，另计逗号、计数位数和 true/false 的长度差。
     let chars = JSON.stringify(packet).length;
     const tryAdd = (field, msg) => {
-      const item = compactModelMessage(msg, { now });
+      const item = compactModelMessage(msg, modelMsgOpts);
       const count = packet.messages.length + (field === 'messages' ? 1 : 0);
       const through = cursor.preview(item?.seq);
       const partial = count < st.unread.length;
@@ -708,14 +951,140 @@ export function createSnapshotAndNoticesRuntime({
       chars = size;
       return true;
     };
+    const resolveWakeTriggerIdx = () => {
+      if (!st.unread.length) return -1;
+      const explicitSeq = Number(opts?.triggerSeq || wakeReasonSeq(opts?.wakeReason) || 0) || 0;
+      if (explicitSeq > 0) {
+        const idx = st.unread.findIndex((m) => m && m.seq === explicitSeq);
+        if (idx >= 0) return idx;
+      }
+      const rawReason = String(opts?.wakeReason || '').trim();
+      if (!rawReason) return -1;
+      const reasonBase = rawReason.split(/[:@]/)[0];
+      if (st.unread.length <= maxUnread) return -1;
+      if (reasonBase === 'atMention') {
+        const selfNick = String(getSelfDisplayName?.() || '').trim();
+        const selfId = String(getSelfUserId?.() || '').trim();
+        const idx = st.unread.findLastIndex((m) => {
+          if (!m || m.isSelf) return false;
+          if (m.quoteTargetIsSelf || m.atSelf) return true;
+          const t = String(m.text || m.plain || '');
+          if (selfNick && t.includes(`@${selfNick}`)) return true;
+          if (selfId && t.includes(`@${selfId}`)) return true;
+          return false;
+        });
+        if (idx >= 0) return idx;
+      } else if (reasonBase === 'poke') {
+        const idx = st.unread.findLastIndex((m) => m && /\[拍一拍\]/.test(String(m.text || '')));
+        if (idx >= 0) return idx;
+      } else if (reasonBase === 'group_increase') {
+        const idx = st.unread.findLastIndex((m) => m && /\[新人入群\]/.test(String(m.text || '')));
+        if (idx >= 0) return idx;
+      } else if (['fact_check', 'fact_check_auto', 'trpg_crit', 'tabletop_host'].includes(reasonBase)) {
+        const idx = st.unread.findLastIndex((m) => m && !m.isSelf);
+        if (idx >= 0) return idx;
+      }
+      // 常规多未读唤醒（积压超过单次窗口）：优先聚焦含最新消息的尾部窗口，避免回复几分钟前的旧消息答非所问
+      if (maxUnread >= 4) {
+        const lastNonSelf = st.unread.findLastIndex((m) => m && !m.isSelf);
+        return lastNonSelf >= 0 ? lastNonSelf : (st.unread.length - 1);
+      }
+      return -1;
+    };
+
+    const fillAnchoredUnreadWindow = (targetTriggerIdx) => {
+      const endExclusive = (st.unread.length - targetTriggerIdx <= maxUnread)
+        ? st.unread.length
+        : Math.min(st.unread.length, targetTriggerIdx + maxUnread);
+      const minStart = Math.max(0, endExclusive - maxUnread);
+      const pickedRev = [];
+      for (let i = endExclusive - 1; i >= minStart; i -= 1) {
+        const item = compactModelMessage(st.unread[i], modelMsgOpts);
+        const nextMsgs = [item, ...pickedRev.slice().reverse()];
+        const actualStart = i;
+        const nextPartial = endExclusive < st.unread.length;
+        const probeCursor = createReadCursor(st);
+        for (let k = 0; k < actualStart; k += 1) probeCursor.add(st.unread[k]?.seq);
+        for (const m of nextMsgs) probeCursor.add(m?.seq);
+        const probePacket = {
+          ...packet,
+          messages: nextMsgs,
+          includedUnreadCount: nextMsgs.length,
+          readThroughSeq: probeCursor.through,
+          partial: nextPartial,
+          ...(actualStart > 0 ? { skippedOlderUnreadCount: actualStart } : {}),
+        };
+        if (JSON.stringify(probePacket).length > maxChars) {
+          if (pickedRev.length === 0) {
+            // 至少尝试保留触发消息本身（若单条仍超限则放弃聚焦回退原逻辑）
+            break;
+          }
+          break;
+        }
+        pickedRev.push(item);
+      }
+      if (!pickedRev.length) return false;
+      const actualStart = endExclusive - pickedRev.length;
+      const skippedOlder = actualStart > 0 ? st.unread.slice(0, actualStart) : [];
+      for (const sm of skippedOlder) cursor.add(sm?.seq);
+      const chronMsgs = pickedRev.reverse();
+      for (const m of chronMsgs) cursor.add(m?.seq);
+      packet.messages = chronMsgs;
+      packet.includedUnreadCount = chronMsgs.length;
+      packet.readThroughSeq = cursor.through;
+      packet.partial = endExclusive < st.unread.length;
+      if (actualStart > 0) {
+        packet.skippedOlderUnreadCount = actualStart;
+        Object.defineProperty(packet, '_skippedUnreadMsgs', {
+          value: skippedOlder,
+          enumerable: false,
+          configurable: true,
+        });
+      }
+      chars = JSON.stringify(packet).length;
+      return true;
+    };
+
     if (v2ToolEnabled('getUnread')) {
-      for (const msg of st.unread.slice(0, maxUnread)) if (!tryAdd('messages', msg)) break;
+      const triggerIdx = resolveWakeTriggerIdx();
+      const shouldFocusTail = triggerIdx >= maxUnread;
+      let anchoredOk = false;
+      if (shouldFocusTail) {
+        anchoredOk = fillAnchoredUnreadWindow(triggerIdx);
+      }
+      if (!anchoredOk) {
+        for (const msg of st.unread.slice(0, maxUnread)) if (!tryAdd('messages', msg)) break;
+        // 若因 maxChars 预算截断导致触发消息被前面的超长卡片挤出，回退聚焦包含触发消息的最新窗口
+        if (triggerIdx >= 0 && triggerIdx < st.unread.length) {
+          const trigSeq = st.unread[triggerIdx]?.seq;
+          const includedTrigger = packet.messages.some((m) => m && m.seq === trigSeq);
+          if (!includedTrigger) {
+            packet.messages = [];
+            packet.includedUnreadCount = 0;
+            packet.readThroughSeq = createReadCursor(st).through;
+            packet.partial = st.unread.length > 0;
+            // 重建干净游标后再聚焦窗口
+            cursor = createReadCursor(st);
+            packet.readThroughSeq = cursor.through;
+            if (!fillAnchoredUnreadWindow(triggerIdx)) {
+              chars = JSON.stringify(packet).length;
+              for (const msg of st.unread.slice(0, maxUnread)) if (!tryAdd('messages', msg)) break;
+            }
+          }
+        }
+      }
     }
     if (v2ToolEnabled('getRecent') && maxRecent > 0) {
       const unread = new Set(st.unread.map((m) => m.seq));
-      let recentCandidates = st.recentMessages
-        .filter((m) => (!Number.isSafeInteger(m.seq) || !unread.has(m.seq))
-          && (!minRecentAfterSeq || (Number.isSafeInteger(m.seq) && m.seq > minRecentAfterSeq)));
+      const baseRecent = ownerContext?.isTargetKey?.(key)
+        ? ownerContext.filterMessagesForScope(key, st.recentMessages)
+        : st.recentMessages;
+      let recentCandidates = baseRecent
+        .filter((m) => (!m?.isSelf || !detectModelRefusalOutput(m.plain || m.text))
+          && (!Number.isSafeInteger(m.seq) || !unread.has(m.seq))
+          && (!minRecentAfterSeq
+            || (Number.isSafeInteger(m.seq) && m.seq > minRecentAfterSeq)
+            || (m.isSelf === true && Number.isSafeInteger(m.afterSeq) && m.afterSeq >= minRecentAfterSeq)));
       const deltaSeen = (!minRecentAfterSeq && opts?.deltaSeenSeqs instanceof Set && opts.deltaSeenSeqs.size > 0)
         ? opts.deltaSeenSeqs
         : null;
@@ -725,9 +1094,23 @@ export function createSnapshotAndNoticesRuntime({
         const anchorSet = new Set(seenAnchors);
         recentCandidates = recentCandidates.filter((m) => !Number.isSafeInteger(m?.seq) || !deltaSeen.has(m.seq) || anchorSet.has(m));
       }
-      const recent = recentCandidates.slice(-maxRecent);
+      const extWatermark = Math.max(Number(st.lastDeliveredExtSeq) || 0, minRecentAfterSeq);
+      const unseenExt = recentCandidates.filter((m) => m?.extensionEvent === true && Number.isSafeInteger(m.seq) && m.seq > extWatermark);
+      let recent = recentCandidates.slice(-maxRecent);
+      if (unseenExt.length > 0) {
+        const tailSet = new Set(recent);
+        const merged = [...unseenExt.filter((m) => !tailSet.has(m)), ...recent]
+          .sort((a, b) => (Number(a?.seq) || 0) - (Number(b?.seq) || 0))
+          .slice(-Math.max(maxRecent, 20));
+        recent = merged;
+      }
       for (const msg of recent.reverse()) if (!tryAdd('recent', msg)) break;
       packet.recent.reverse();
+    }
+    const lastFb = st.lastDeliveryFeedback;
+    if (lastFb && (Date.now() - (Number(lastFb.at) || 0)) <= 10 * 60 * 1000) {
+      if (lastFb.mode === 'voice') packet.lastSelfDelivery = '语音条';
+      else if (lastFb.mode === 'voice_fallback_text') packet.lastSelfDelivery = '文字（语音超时自动降级）';
     }
     return packet;
   }
@@ -743,27 +1126,62 @@ export function createSnapshotAndNoticesRuntime({
     return { purpose: 'reply', quietMs, remainingQuietMs: Math.max(0, quietMs - elapsedMs) };
   }
 
-  function selfIdentityTextV2() {
+  function selfIdentityTextV2(key = '') {
+    const parsedKey = key && typeof parsePlatformKey === 'function' ? parsePlatformKey(key) : null;
+    const isWechat = parsedKey?.platform === 'wechat' || String(key || '').trim().toLowerCase().startsWith('wechat:');
+    const isGroup = Boolean(key) && isGroupSessionKey(key);
+    const groupName = isGroup && typeof getGroupNameByKey === 'function'
+      ? String(getGroupNameByKey(key) || '').trim()
+      : '';
+    if (isWechat) {
+      const wxName = String(
+        (typeof getWechatSelfName === 'function' ? getWechatSelfName() : '')
+        || wechatHealth?.nickname
+        || getCfg?.()?.wechat?.selfName
+        || getSelfDisplayName()
+        || ''
+      ).trim();
+      if (!wxName && !groupName) return '';
+      if (!wxName) {
+        return `【你的身份】当前所在微信群是「${groupName}」；被 @、被叫到你的昵称、或引用你的消息，指的都是你 —— 不要当成别人。\n\n`;
+      }
+      const groupPrefix = groupName ? `当前微信群「${groupName}」中，` : '';
+      return `【你的身份】${groupPrefix}你在微信上的昵称是「${wxName}」。消息里出现「@${wxName}」、有人叫「${wxName}」、或引用你的消息，指的都是你 —— 不要当成别人。\n\n`;
+    }
     const name = String(getSelfDisplayName() || '').trim();
     const id = String(getSelfUserId() || '').trim();
-    if (!name && !id) return '';
-    const label = name ? `「${name}」` : '（昵称未取到）';
+    const groupCard = isGroup && typeof getCachedSelfGroupCard === 'function'
+      ? String(getCachedSelfGroupCard(key) || '').trim()
+      : '';
+    if (!name && !id && !groupCard) return '';
     const idText = id ? `（QQ ${id}）` : '';
-    const callBits = name
-      ? `消息里出现「@${name}」、有人叫「${name}」、或引用你的消息，指的都是你 —— 不要当成别人`
+    const hasDistinctCard = Boolean(groupCard && (!name || groupCard.toLowerCase() !== name.toLowerCase()));
+    const groupPrefix = groupName ? `当前群「${groupName}」中，` : '';
+    if (hasDistinctCard) {
+      const nickPart = name ? `，QQ 昵称是「${name}」` : '';
+      const callNames = name ? `「@${groupCard}」「@${name}」、有人叫「${groupCard}」或「${name}」` : `「@${groupCard}」或有人叫「${groupCard}」`;
+      return `【你的身份】${groupPrefix}你的群名片是「${groupCard}」${nickPart}${idText}。消息里出现${callNames}、或引用你的消息，指的都是你 —— 不要当成别人；at/引用段里带${id ? ` ${id} ` : '你的 QQ 号'}就是在叫你。\n\n`;
+    }
+    const displayName = groupCard || name;
+    const label = displayName ? `「${displayName}」` : '（昵称未取到）';
+    const callBits = displayName
+      ? `消息里出现「@${displayName}」、有人叫「${displayName}」、或引用你的消息，指的都是你 —— 不要当成别人`
       : '被 @、被叫到你的昵称、或引用你的消息，指的都是你 —— 不要当成别人';
-    return `【你的身份】你在 QQ 上的昵称是${label}${idText}。${callBits}；群名片可能与昵称不同，at/引用段里带${id ? ` ${id} ` : '你的 QQ 号'}就是在叫你。\n\n`;
+    const whereText = groupName ? `你在当前群「${groupName}」的群名片/昵称是` : '你在 QQ 上的昵称是';
+    return `【你的身份】${whereText}${label}${idText}。${callBits}；at/引用段里带${id ? ` ${id} ` : '你的 QQ 号'}就是在叫你。\n\n`;
   }
 
   return {
     appendSocialV2PokeImpl,
     recordSentMessagesV2,
+    recordExtensionHistoryV2,
     hasAtAllWithoutExplicitSelf,
     groupMutedFallback,
     isGroupMutedNow,
     markGroupMuted,
     handleGroupBanNotice,
     handleGroupIncreaseNotice,
+    handleGroupDecreaseNotice,
     readThroughSeqV2,
     noteModelMessagesV2,
     requestedReadThroughSeqV2,

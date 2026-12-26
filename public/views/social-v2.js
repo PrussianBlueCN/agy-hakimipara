@@ -417,6 +417,8 @@ async function loadV2Config(options = {}) {
     if (pHintEl) pHintEl.checked = w.participationHintEnabled !== false;
     const prHintEl = document.getElementById('v2ProactiveHintEnabled');
     if (prHintEl) prHintEl.checked = w.proactiveHintEnabled !== false;
+    const ppEl = document.getElementById('v2PromptProfile');
+    if (ppEl) ppEl.value = ['standard', 'on_demand', 'thin_shell'].includes(w.promptProfile) ? w.promptProfile : 'standard';
     const cnThinkEl = document.getElementById('v2ChineseThinkingEnabled');
     if (cnThinkEl) cnThinkEl.checked = w.chineseThinkingEnabled !== false;
     const mmEl = document.getElementById('v2MessageMergeEnabled');
@@ -456,6 +458,11 @@ async function loadV2Config(options = {}) {
     document.getElementById('v2LongGapMax').value = s.longGapMaxMs ?? 10000;
     document.getElementById('v2MaxSendMin').value = s.maxSendPerMinute ?? 20;
     document.getElementById('v2MaxSendHour').value = s.maxSendPerHour ?? 150;
+    document.getElementById('v2ImageMin').value = s.maxImagesPerMinute ?? 0;
+    document.getElementById('v2ImageHour').value = s.maxImagesPerHour ?? 0;
+    document.getElementById('v2OwnerImageMin').value = s.ownerMaxImagesPerMinute ?? '';
+    document.getElementById('v2OwnerImageHour').value = s.ownerMaxImagesPerHour ?? '';
+    for (const field of document.querySelectorAll('[data-owner-send]')) field.value = s.ownerPrivateOverride?.[field.dataset.ownerSend] ?? '';
     document.getElementById('v2MaxMsgChars').value = s.maxMessageChars ?? 500;
     document.getElementById('v2MaxGapMs').value = s.maxGapMs ?? 10000;
     document.getElementById('v2GapBaseMs').value = s.gapBaseMs ?? 350;
@@ -473,6 +480,8 @@ async function loadV2Config(options = {}) {
     document.getElementById('v2ProactiveEnabled').checked = pa.enabled === true;
     const paOwnerEl = document.getElementById('v2ProactiveOwnerPrivate');
     if (paOwnerEl) paOwnerEl.checked = pa.ownerPrivateEnabled === true;
+    const paFriendEl = document.getElementById('v2ProactiveFriendPrivate');
+    if (paFriendEl) paFriendEl.checked = pa.friendPrivateEnabled === true;
     document.getElementById('v2ProactiveIntervalMin').value = Math.round((pa.checkIntervalMinMs ?? 1800000) / 60000);
     document.getElementById('v2ProactiveIntervalMax').value = Math.round((pa.checkIntervalMaxMs ?? 5400000) / 60000);
     document.getElementById('v2ProactiveIdleThreshold').value = Math.round((pa.idleThresholdMs ?? 900000) / 60000);
@@ -523,6 +532,11 @@ async function loadV2Config(options = {}) {
     document.getElementById('v2StickerCollectPerMin').value = stkCollect.maxPerMinute ?? 2;
     document.getElementById('v2StickerCollectPerHour').value = stkCollect.maxPerHour ?? 10;
     document.getElementById('v2StickerCollectRemarkMax').value = stkCollect.maxRemarkChars ?? 20;
+    const shareGrpEl = document.getElementById('v2StickerCollectShareGroups');
+    if (shareGrpEl) {
+      shareGrpEl.checked = stkCollect.shareAcrossGroups === true;
+      if (typeof window !== 'undefined') window.__lgToggleEngine?.syncInput?.(shareGrpEl);
+    }
     const ctx = c.context || {};
     document.getElementById('v2ContextRecentLimit').value = ctx.recentLimit ?? 100;
     document.getElementById('v2ContextUnreadLimit').value = ctx.unreadLimit ?? 30;
@@ -533,10 +547,13 @@ async function loadV2Config(options = {}) {
     const ttsEl = document.getElementById('v2TtsEnabled');
   if (ttsEl) ttsEl.checked = c.voice?.tts?.enabled === true;
   if (typeof fillTtsConfigForm === 'function' && c.voice?.tts) {
-    fillTtsConfigForm(c.voice.tts);
+    fillTtsConfigForm(c.voice.tts, { allowAiSpeakTool: c.tools?.sendVoice === true, autoVoice: c.smartChime });
   }
   if (typeof fillTrpgConfigForm === 'function' && c.trpg) {
     fillTrpgConfigForm(c.trpg);
+  }
+  if (typeof fillTabletopConfigForm === 'function' && c.tabletop) {
+    fillTabletopConfigForm(c.tabletop);
   }
   if (typeof fillFactCheckConfigForm === 'function' && c.factCheck) {
     fillFactCheckConfigForm(c.factCheck);
@@ -557,14 +574,26 @@ async function loadV2Config(options = {}) {
   }
   const rc = c.repeatChain || {};
     const lf = c.longForward || {};
+    const qf = c.qqFace || {};
+    const lmf = c.context?.longMessageFold || {};
     const gw = c.groupWelcome || {};
     const rcEl = document.getElementById('v2RepeatChainEnabled');
+    const rcThreshEl = document.getElementById('v2RepeatChainThreshold');
+    const rcMaxCharsEl = document.getElementById('v2RepeatChainMaxChars');
+    const rcAllowAtOnlyEl = document.getElementById('v2RepeatChainAllowInAtOnly');
     const lfEl = document.getElementById('v2LongForwardEnabled');
+    const qfEl = document.getElementById('v2QqFaceEnabled');
+    const lmfEl = document.getElementById('v2LongMessageFoldEnabled');
     const gwEl = document.getElementById('v2GroupWelcomeEnabled');
     const gwModeEl = document.getElementById('v2GroupWelcomeMode');
     const gwTplEl = document.getElementById('v2GroupWelcomeTemplate');
     if (rcEl) rcEl.checked = rc.enabled !== false;
+    if (rcThreshEl) rcThreshEl.value = String(Math.min(10, Math.max(2, Math.round(Number(rc.threshold) || 3))));
+    if (rcMaxCharsEl) rcMaxCharsEl.value = String(Math.min(400, Math.max(10, Math.round(Number(rc.maxChars) || 40))));
+    if (rcAllowAtOnlyEl) rcAllowAtOnlyEl.checked = rc.allowInAtOnly === true;
     if (lfEl) lfEl.checked = lf.enabled !== false;
+    if (qfEl) qfEl.checked = qf.enabled === true;
+    if (lmfEl) lmfEl.checked = lmf.enabled !== false;
     if (gwEl) gwEl.checked = gw.enabled === true;
     if (gwModeEl) gwModeEl.value = gw.mode === 'ai' ? 'ai' : 'template';
     if (gwTplEl) gwTplEl.value = gw.template || '欢迎 {name} 进群玩呀~';
@@ -585,6 +614,19 @@ async function loadV2Config(options = {}) {
 async function saveV2Config(options = {}) {
   const preserveActivePreset = options?.preserveActivePreset === true;
   const silentAutoSave = options?.silentAutoSave === true;
+  const imageLimits = {};
+  for (const [id, key] of [
+    ['v2ImageMin', 'maxImagesPerMinute'], ['v2ImageHour', 'maxImagesPerHour'],
+    ['v2OwnerImageMin', 'ownerMaxImagesPerMinute'], ['v2OwnerImageHour', 'ownerMaxImagesPerHour'],
+  ]) {
+    const input = document.getElementById(id);
+    if (!input) continue;
+    if (input.validity && !input.validity.valid) {
+      if (!silentAutoSave) input.reportValidity();
+      return false;
+    }
+    imageLimits[key] = input.value === '' ? null : Number(input.value);
+  }
   const tools = {};
   document.querySelectorAll('[data-v2-tool]').forEach(el => { tools[el.dataset.v2Tool] = el.checked; });
   const remEl = document.getElementById('v2RemindersEnabled');
@@ -635,6 +677,7 @@ async function saveV2Config(options = {}) {
       lockAgentWakeOverride: document.getElementById('v2LockAgentWakeOverride').checked,
       participationHintEnabled: document.getElementById('v2ParticipationHintEnabled')?.checked !== false,
       proactiveHintEnabled: document.getElementById('v2ProactiveHintEnabled')?.checked !== false,
+      promptProfile: document.getElementById('v2PromptProfile')?.value || 'standard',
       chineseThinkingEnabled: document.getElementById('v2ChineseThinkingEnabled')?.checked !== false,
       messageMergeEnabled: document.getElementById('v2MessageMergeEnabled')?.checked !== false,
       messageMergeWaitMs: Math.min(30000, Math.max(500, Math.round((Number(document.getElementById('v2MessageMergeWaitSec')?.value) || 2) * 1000))),
@@ -653,6 +696,8 @@ async function saveV2Config(options = {}) {
       longGapMaxMs: Math.round(Number(document.getElementById('v2LongGapMax').value) || 10000),
       maxSendPerMinute: Math.round(Number(document.getElementById('v2MaxSendMin').value) || 0),
       maxSendPerHour: Math.round(Number(document.getElementById('v2MaxSendHour').value) || 0),
+      ...imageLimits,
+      ownerPrivateOverride: Object.fromEntries([...document.querySelectorAll('[data-owner-send]')].filter(el => el.value !== '').map(el => [el.dataset.ownerSend, Number(el.value)])),
       maxMessageChars: Math.round(Number(document.getElementById('v2MaxMsgChars').value) || 500),
       maxGapMs: Math.round(Number(document.getElementById('v2MaxGapMs').value) || 10000),
       gapBaseMs: Number.isFinite(Number(document.getElementById('v2GapBaseMs').value)) && document.getElementById('v2GapBaseMs').value !== '' ? Math.max(0, Math.round(Number(document.getElementById('v2GapBaseMs').value))) : 350,
@@ -669,6 +714,7 @@ async function saveV2Config(options = {}) {
     proactive: {
       enabled: document.getElementById('v2ProactiveEnabled').checked,
       ownerPrivateEnabled: document.getElementById('v2ProactiveOwnerPrivate')?.checked === true,
+      friendPrivateEnabled: document.getElementById('v2ProactiveFriendPrivate')?.checked === true,
       checkIntervalMinMs: Math.round(Number(document.getElementById('v2ProactiveIntervalMin').value) || 30) * 60000,
       checkIntervalMaxMs: Math.round(Number(document.getElementById('v2ProactiveIntervalMax').value) || 90) * 60000,
       idleThresholdMs: Math.round(Number(document.getElementById('v2ProactiveIdleThreshold').value) || 15) * 60000,
@@ -688,6 +734,7 @@ async function saveV2Config(options = {}) {
       })(),
       collect: {
         enabled: document.getElementById('v2StickerCollectEnabled').checked,
+        shareAcrossGroups: Boolean(document.getElementById('v2StickerCollectShareGroups')?.checked),
         maxPerMinute: Math.max(0, Math.round(Number(document.getElementById('v2StickerCollectPerMin').value) || 0)),
         maxPerHour: Math.max(0, Math.round(Number(document.getElementById('v2StickerCollectPerHour').value) || 0)),
         maxRemarkChars: Math.min(50, Math.max(1, Math.round(Number(document.getElementById('v2StickerCollectRemarkMax').value) || 20)))
@@ -696,14 +743,23 @@ async function saveV2Config(options = {}) {
     context: {
       recentLimit: Math.round(Number(document.getElementById('v2ContextRecentLimit').value) || 100),
       unreadLimit: Math.round(Number(document.getElementById('v2ContextUnreadLimit').value) || 30),
-      contextWindow: Math.round(Number(document.getElementById('v2ContextWindow').value) || 20)
+      contextWindow: Math.round(Number(document.getElementById('v2ContextWindow').value) || 20),
+      longMessageFold: {
+        enabled: document.getElementById('v2LongMessageFoldEnabled')?.checked !== false,
+      },
+    },
+    qqFace: {
+      enabled: document.getElementById('v2QqFaceEnabled')?.checked === true,
     },
     feedback: {
       maxLength: Math.round(Number(document.getElementById('v2FeedbackMaxLength').value) || 500),
       notifyOwnerOnError: document.getElementById('v2FeedbackNotifyOwner').checked
     },
     repeatChain: {
-      enabled: document.getElementById('v2RepeatChainEnabled')?.checked !== false
+      enabled: document.getElementById('v2RepeatChainEnabled')?.checked !== false,
+      threshold: Math.min(10, Math.max(2, Math.round(Number(document.getElementById('v2RepeatChainThreshold')?.value) || 3))),
+      maxChars: Math.min(400, Math.max(10, Math.round(Number(document.getElementById('v2RepeatChainMaxChars')?.value) || 40))),
+      allowInAtOnly: document.getElementById('v2RepeatChainAllowInAtOnly')?.checked === true,
     },
     longForward: {
       enabled: document.getElementById('v2LongForwardEnabled')?.checked !== false
@@ -968,10 +1024,14 @@ const V2_SELF_SAVING_CONTROL_IDS = new Set([
   'v2MessageMergeMaxWaitSec',
   'v2GroupWelcomeMode',
   'v2GroupWelcomeTemplate',
+  'v2RepeatChainThreshold',
+  'v2RepeatChainMaxChars',
+  'v2RepeatChainAllowInAtOnly',
   'v2LockAgentWakeOverride',
 ]);
 let __v2ScopedAutoSaveTimer = null;
 function syncV2SaveBar() {
+  if (typeof window !== 'undefined' && window.HakimiStore) window.HakimiStore.markDirty('social-v2', v2Dirty.size > 0);
   const bar = document.getElementById('v2SaveBar');
   const hint = document.getElementById('v2DirtyHint');
   if (!bar) return;
@@ -1144,27 +1204,32 @@ const V2_HUB_CATS = [
 const V2_HUB_COST_LABEL = { high: '高耗', mid: '中耗', low: '低耗', zero: '0 Token' };
 const V2_HUB_FEATURES = [
   { id: 'proactive', cat: 'trigger', name: '群聊主动冒泡', cost: 'high', short: '在已开启的群里按概率主动开话题', desc: '在已开启的群里，冷场一段时间后按概率主动开话题。点右侧齿轮按白名单群独立开关。', el: 'v2ProactiveEnabled', body: (on) => ({ proactive: { enabled: on } }) },
-  { id: 'proactiveOwner', cat: 'trigger', name: '管理员私聊主动搭话', cost: 'mid', short: '私聊冷场后主动找你搭话', desc: '仅在你（ownerQQ）的 QQ 私聊冷场一段时间后主动找你聊天或问候近况，不打扰其他好友，可独立于群聊冒泡开启。', el: 'v2ProactiveOwnerPrivate', body: (on) => ({ proactive: { ownerPrivateEnabled: on } }) },
+  { id: 'proactiveOwner', cat: 'trigger', name: '私聊主动搭话', cost: 'mid', short: '私聊冷场后主动找你或指定好友搭话', desc: '默认仅在你（ownerQQ）的私聊冷场后主动找你搭话；点右侧齿轮可分别展开配置「管理员（主人）私聊主动搭话」与「好友私聊主动搭话（按人独立配置）」。', el: 'v2ProactiveOwnerPrivate', body: (on) => ({ proactive: { ownerPrivateEnabled: on } }) },
   { id: 'preSleep', cat: 'trigger', name: '结束前蹲守', cost: 'high', short: '回合结束前等一下续话', desc: '回合结束前多等一会儿看有没有人接话，对话更连贯但会拉长占用。', el: 'v2PreSleepWaitEnabled', body: (on) => ({ wake: { preSleepWaitEnabled: on } }), extra: 'preSleep' },
   { id: 'recQuestion', cat: 'trigger', name: '提问唤醒', cost: 'mid', short: '群里有人提问时主动唤醒', desc: '群里出现疑似提问时也唤醒猫猫回答。', el: 'v2RecQuestion', body: (on) => ({ wake: { recommendedQuestion: on } }) },
   { id: 'recPoke', cat: 'trigger', name: '拍一拍唤醒', cost: 'low', short: '被拍一拍时唤醒回应', desc: '有人拍一拍猫猫时唤醒回应。', el: 'v2RecPoke', body: (on) => ({ wake: { recommendedPoke: on } }) },
   { id: 'burst', cat: 'trigger', name: '多条连发', cost: 'low', short: '一次回复按间隔分条发出', desc: '允许一次回复拆成多条，带真人化间隔依次发出。', el: 'v2BurstEnabled', body: (on) => ({ send: { burstEnabled: on } }) },
-  { id: 'repeat', cat: 'trigger', name: '跟风复读', cost: 'zero', short: '多人同句时零耗时跟风复读', desc: '3 位以上群友连发相同短句时由网关直接复读一句，单群 3 分钟冷却。', el: 'v2RepeatChainEnabled', body: (on) => ({ repeatChain: { enabled: on } }) },
+  { id: 'repeat', cat: 'trigger', name: '跟风复读', cost: 'zero', short: '多人同句时零耗时跟风复读', desc: '多位群友连发相同句子达到触发条数时由网关直接复读一句（单群 3 分钟冷却，支持 10~400 字）。', el: 'v2RepeatChainEnabled', body: (on) => ({ repeatChain: { enabled: on } }), extra: 'repeat' },
   { id: 'welcome', cat: 'trigger', name: '新人入群欢迎', cost: 'zero', short: '新群友进群时自动欢迎', desc: '自动欢迎新群友，单群 60 秒冷却；可选 0 Token 模板或 AI 人设欢迎。', el: 'v2GroupWelcomeEnabled', body: (on) => ({ groupWelcome: { enabled: on } }), extra: 'welcome' },
   { id: 'longForward', cat: 'trigger', name: '长回复合并转发', cost: 'zero', short: '长文本自动打包合并转发', desc: '回复超过 280 字或 8 行时打包成合并转发卡片，避免刷屏。', el: 'v2LongForwardEnabled', body: (on) => ({ longForward: { enabled: on } }) },
+  { id: 'qqFace', cat: 'trigger', name: 'QQ 原生黄豆小表情', cost: 'zero', short: '文本穿插发送官方黄豆小表情', desc: '入站黄豆表情自动识别为可读名称，出站支持穿插 [表情:名称] 发送原生 OneBot face 段（单气泡上限 5 个，微信/桌宠自动降级 Emoji）。', el: 'v2QqFaceEnabled', body: (on) => ({ qqFace: { enabled: on } }) },
+  { id: 'longMessageFold', cat: 'memory', name: '快照长消息自动折叠', cost: 'zero', short: '群聊长文折叠预览省 Token', desc: '群友长文（≥380 字，豁免主人私聊与显式 @/引用你）在快照中自动折叠为 120 字预览，需要时猫猫可调 qq_get_message_detail 读取 8000 字全文。', el: 'v2LongMessageFoldEnabled', body: (on) => ({ context: { longMessageFold: { enabled: on } } }) },
   { id: 'reminders', cat: 'trigger', name: '持久化每日闹钟与定时提醒', cost: 'zero', short: '聊天一句话设跨重启定时提醒', desc: '直接对猫猫说「每天 7:30 叫我起床」即可写入本地持久化闹钟，跨会话/重启不掉，平时 0 Token 消耗，到点自动唤醒。', el: 'v2RemindersEnabled', body: (on) => ({ tools: { reminders: on } }) },
   { id: 'messageMerge', cat: 'trigger', name: '对话合并（防抖等待）', cost: 'zero', short: '防抖合并连发消息再回复', desc: '收到消息后先等待几秒，期间连发的多条消息会自动顺延并一并交给猫猫，避免拆开刷屏并节省额度。', el: 'v2MessageMergeEnabled', body: (on) => ({ wake: { messageMergeEnabled: on } }), extra: 'messageMerge' },
   { id: 'slangInject', cat: 'memory', name: '黑话词库注入', cost: 'mid', short: '将已确认群黑话注入上下文', desc: '把已确认的群黑话注入聊天上下文，让猫猫听得懂梗。', slang: 'enabled' },
+  { id: 'slangOnlineLookup', cat: 'memory', name: '不懂自动联网查梗', cost: 'low', short: '遇陌生热梗实时联网秒查不卡死', desc: '遇到本地词库未收录的新梗或空耳谐音（如叮咚鸡、南北绿豆）时自动联网查释义并防长考卡死，无需等人工审批也能自然接梗。', slang: 'onlineLookup', defaultOn: true },
   { id: 'slangExtract', cat: 'memory', name: '后台自动学黑话', cost: 'high', short: '定期从群聊提取候选黑话', desc: '定时开后台学习会话，从群聊里提取疑似黑话候选。', slang: 'autoExtract' },
   { id: 'slangResearch', cat: 'memory', name: '黑话自动联网研究', cost: 'high', short: '自动联网查释义供你确认', desc: '候选词达到阈值后自动联网查含义，结果回到黑话词库待你确认。', slang: 'autoResearch' },
-  { id: 'slangAutoConfirm', cat: 'memory', name: '黑话自动确认入库', cost: 'mid', short: '研究确认后自动生效注入聊天', desc: '自动联网研究确认有明确释义且非高风险词条后，自动置为已确认并生效（完整模式默认开启）。', slang: 'autoConfirm' },
+  { id: 'slangAutoConfirm', cat: 'memory', name: '黑话自动确认入库', cost: 'mid', short: '研究确认后免审自动生效', desc: '自动联网研究确认有明确释义且非高风险词条后，免人工审批直接置为已确认并生效（完整模式默认开启）。', slang: 'autoConfirm' },
   { id: 'recs', cat: 'memory', name: '唤醒推荐值引导', cost: 'mid', short: '在提示词附带潜水与唤醒参考', desc: '在提示词里附带推荐的潜水/唤醒参数；关闭后猫猫完全自主判断。', el: 'v2ProvideRecommendations', body: (on) => ({ provideRecommendations: on }) },
   { id: 'sticker', cat: 'media', name: '表情包体系', cost: 'mid', short: '识别并发送群聊表情包', desc: '同步 QQ 收藏表情，让猫猫能看懂并发送表情包。', el: 'v2StickerEnabled', body: (on) => ({ sticker: { enabled: on } }) },
   { id: 'stickerBuiltin', cat: 'media', name: '启用内置表情包', cost: 'low', short: '附带插件内置三套表情包', desc: '启用插件自带内置表情（哈基米 / Gemini猫娘 / Flash）；关闭后仅用自定义目录与 QQ 收藏。', el: 'v2StickerIncludeBuiltin', body: (on) => ({ sticker: { includeBuiltinStickers: on } }) },
-  { id: 'voiceTts', cat: 'media', name: 'AI 语音条合成 (TTS)', cost: 'low', short: '把回复合成为 QQ 语音条', desc: '默认内置免费 Edge-TTS，让猫猫把口语念成 QQ 语音条发出（支持豆包 / Fish Audio Drama 3 / Gemini / BreezeBlue / GPT-SoVITS）。', el: 'v2TtsEnabled', body: (on) => ({ voice: { tts: { enabled: on } } }) },
+  { id: 'voiceTts', cat: 'media', name: 'AI 语音条合成 (TTS)', cost: 'low', short: '把回复合成为 QQ 语音条（点齿轮调音色与自动概率）', desc: '默认内置免费 Edge-TTS，开启时同步激活发语音权限，让猫猫把口语念成 QQ 语音条发出（支持豆包 / Fish Audio Drama 3 / Gemini / BreezeBlue / GPT-SoVITS）。', el: 'v2TtsEnabled', body: (on) => (on ? { voice: { enabled: true, tts: { enabled: true } }, tools: { sendVoice: true } } : { voice: { tts: { enabled: false } } }) },
+  { id: 'voiceSpontaneous', cat: 'media', name: 'AI 自主按气氛发语音', cost: 'low', short: '免喊“发语音”，聊到撒娇/早晚安/玩梗自己开口', desc: '默认关闭（你不叫她发语音时不会主动调语音工具）；开启后无需提醒，猫猫会根据聊天情绪与气氛自主调 qq_speak 开口发语音条。', el: 'v2TtsSpontaneousSpeak', body: (on) => (on ? { voice: { enabled: true, tts: { enabled: true, spontaneousSpeak: true } }, tools: { sendVoice: true } } : { voice: { tts: { spontaneousSpeak: false } } }) },
   { id: 'music', cat: 'media', name: '网易云 / QQ 音乐听歌与点歌', cost: 'low', short: '原生听歌识旋律歌词，也能搜歌发音乐卡片', desc: '解析网易云音乐与 QQ 音乐长短链/分享卡片，截取精华音轨供猫猫原生多模态收听旋律唱腔（附双语歌词与热评），同时支持猫猫主动搜歌发音乐卡片。点右侧齿轮配置试听参数与可选 VIP Cookie。', el: 'v2MusicEnabled', body: (on) => ({ tools: { music: on } }) },
   { id: 'factCheck', cat: 'media', name: '基米求真（辟谣检测）', cost: 'low', short: '联网核验消息/图片真伪', desc: '引用消息/图片/合并转发说「基米求真」自动联网核验辟谣，支持可选自动嗅探与 24h 零 Token 缓存。', el: 'v2FcEnabled', body: (on) => ({ factCheck: { enabled: on } }) },
   { id: 'trpgDice', cat: 'media', name: 'TRPG 跑团骰娘 & AI KP', cost: 'low', short: '支持骰点指令与 AI 带团', desc: '零 Token 真随机指令（.r/.ra/.sc/.st/.coc/.dnd/.jrrp）+ 大成功/大失败人设吐槽 + AI 带团工具。', el: 'v2TrpgEnabled', body: (on) => ({ trpg: { enabled: on } }) },
+  { id: 'tabletopGames', cat: 'media', name: '海龟汤 & 谁是卧底桌游', cost: 'zero', short: '入座分流零打扰 · 15分钟自动散桌', desc: '群聊短局海龟汤与谁是卧底状态机：未入座群友正常水群零打扰，支持 15 分钟自动散桌与 JSON/YAML 本地题包导入。', el: 'v2TabletopEnabled', body: (on) => ({ tabletop: { enabled: on } }) },
   { id: 'stickerPrompt', cat: 'media', name: '表情摘要注入提示词', cost: 'mid', short: '附带常用表情摘要提高命中率', desc: '每次唤醒附带常用表情摘要，发表情更准但会增加提示词体积。', el: 'v2StickerIncludePrompt', body: (on) => ({ sticker: { includeInPrompt: on } }) },
   { id: 'stickerCollect', cat: 'media', name: 'AI 收藏表情', cost: 'low', short: '自动收藏群友常用表情', desc: '猫猫偶尔收藏群友发的表情并写简短备注。', el: 'v2StickerCollectEnabled', body: (on) => ({ sticker: { collect: { enabled: on } } }) },
 ];
@@ -1195,7 +1260,10 @@ function v2HubAllFeatures() {
 }
 
 function v2HubIsOn(f) {
-  if (f.slang) return v2HubSlangCfg ? v2HubSlangCfg[f.slang] === true : false;
+  if (f.slang) {
+    if (!v2HubSlangCfg) return Boolean(f.defaultOn);
+    return f.defaultOn ? v2HubSlangCfg[f.slang] !== false : v2HubSlangCfg[f.slang] === true;
+  }
   const el = f.input || document.getElementById(f.el);
   return Boolean(el && el.checked);
 }
@@ -1243,8 +1311,9 @@ function v2HubCardHtml(f) {
     + `<div class="v2-feat-main"><div class="v2-feat-top">${title}<span class="v2-feat-cost ${f.cost}">${V2_HUB_COST_LABEL[f.cost] || ''}</span></div>`
     + `<div class="v2-feat-desc-row"><div class="v2-feat-desc" title="${esc(descStr)}">${esc(shortStr)}</div>${infoTag}</div><div class="v2-feat-extra"></div></div>`
     + (f.id === 'proactive' ? '<button type="button" class="v2-group-gear" data-open-proactive-groups aria-label="分群主动冒泡设置" title="按群独立设置主动冒泡" aria-controls="v2GroupProactivePage"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true"><path d="m10 2-.5 2.4-2 .9-2.2-.8-2 3.5L5 9.6v2.8L3.3 14l2 3.5 2.2-.8 2 .9.5 2.4h4l.5-2.4 2-.9 2.2.8 2-3.5-1.7-1.6V9.6L20.7 8l-2-3.5-2.2.8-2-.9L14 2z"/><circle cx="12" cy="11" r="3"/></svg></button>' : '')
-    + (f.id === 'proactiveOwner' ? '<button type="button" class="v2-group-gear" data-open-proactive-owner aria-label="管理员私聊主动搭话调试" title="打开作息权重与事件闹钟调试页" aria-controls="v2OwnerProactivePage"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true"><path d="m10 2-.5 2.4-2 .9-2.2-.8-2 3.5L5 9.6v2.8L3.3 14l2 3.5 2.2-.8 2 .9.5 2.4h4l.5-2.4 2-.9 2.2.8 2-3.5-1.7-1.6V9.6L20.7 8l-2-3.5-2.2.8-2-.9L14 2z"/><circle cx="12" cy="11" r="3"/></svg></button>' : '')
+    + (f.id === 'proactiveOwner' ? '<button type="button" class="v2-group-gear" data-open-proactive-owner aria-label="私聊主动搭话配置" title="分别展开配置管理员与普通好友私聊主动搭话" aria-controls="v2OwnerProactivePage"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true"><path d="m10 2-.5 2.4-2 .9-2.2-.8-2 3.5L5 9.6v2.8L3.3 14l2 3.5 2.2-.8 2 .9.5 2.4h4l.5-2.4 2-.9 2.2.8 2-3.5-1.7-1.6V9.6L20.7 8l-2-3.5-2.2.8-2-.9L14 2z"/><circle cx="12" cy="11" r="3"/></svg></button>' : '')
     + (f.id === 'music' ? '<button type="button" class="v2-group-gear" data-open-music-config aria-label="网易云与 QQ 音乐设置" title="配置试听截取时长、可选 VIP Cookie 与链接测试" aria-controls="v2MusicConfigPage"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true"><path d="m10 2-.5 2.4-2 .9-2.2-.8-2 3.5L5 9.6v2.8L3.3 14l2 3.5 2.2-.8 2 .9.5 2.4h4l.5-2.4 2-.9 2.2.8 2-3.5-1.7-1.6V9.6L20.7 8l-2-3.5-2.2.8-2-.9L14 2z"/><circle cx="12" cy="11" r="3"/></svg></button>' : '')
+    + ((f.id === 'voiceTts' || f.id === 'voiceSpontaneous') ? '<button type="button" class="v2-group-gear" data-open-tts-studio aria-label="前往声线与语音设置" title="前往人格工坊配置声线、自主开口与自动发语音概率"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true"><path d="m10 2-.5 2.4-2 .9-2.2-.8-2 3.5L5 9.6v2.8L3.3 14l2 3.5 2.2-.8 2 .9.5 2.4h4l.5-2.4 2-.9 2.2.8 2-3.5-1.7-1.6V9.6L20.7 8l-2-3.5-2.2.8-2-.9L14 2z"/><circle cx="12" cy="11" r="3"/></svg></button>' : '')
     + `<label class="v2-switch" title="${on ? '点击关闭' : '点击开启'}"><input type="checkbox" role="switch" aria-checked="${on ? 'true' : 'false'}" data-feat-toggle="${esc(f.id)}"${on ? ' checked' : ''} aria-label="${esc(f.name)}"><span></span></label>`
     + '</div>';
 }
@@ -1282,6 +1351,7 @@ function v2HubBindToggles(container) {
 let v2HubWelcomeStash = null;
 let v2HubMessageMergeStash = null;
 let v2HubPreSleepStash = null;
+let v2HubRepeatChainStash = null;
 
 function formatPreSleepHintText(minVal) {
   const secs = Math.round(minVal * 60);
@@ -1335,6 +1405,22 @@ function v2HubStashPreSleepExtra() {
 function v2HubMountPreSleepExtra(container) {
   const slot = container.querySelector('[data-feat-id="preSleep"] .v2-feat-extra');
   const wrap = document.getElementById('v2PreSleepExtraWrap');
+  if (!slot || !wrap) return;
+  wrap.hidden = false;
+  slot.append(wrap);
+}
+
+function v2HubStashRepeatChainExtra() {
+  const wrap = document.getElementById('v2RepeatChainExtraWrap');
+  if (!wrap) return;
+  if (!v2HubRepeatChainStash) v2HubRepeatChainStash = wrap.parentElement;
+  wrap.hidden = true;
+  if (v2HubRepeatChainStash && wrap.parentElement !== v2HubRepeatChainStash) v2HubRepeatChainStash.append(wrap);
+}
+
+function v2HubMountRepeatChainExtra(container) {
+  const slot = container.querySelector('[data-feat-id="repeat"] .v2-feat-extra');
+  const wrap = document.getElementById('v2RepeatChainExtraWrap');
   if (!slot || !wrap) return;
   wrap.hidden = false;
   slot.append(wrap);
@@ -1476,6 +1562,7 @@ function renderV2FeatureHub({ animate = false, force = false } = {}) {
   v2HubStashWelcomeExtra();
   v2HubStashMessageMergeExtra();
   v2HubStashPreSleepExtra();
+  v2HubStashRepeatChainExtra();
 
   const groups = visibleGroups.map(({ cat, inCat, shown }) => {
     const onInCat = inCat.filter(v2HubIsOn).length;
@@ -1490,6 +1577,7 @@ function renderV2FeatureHub({ animate = false, force = false } = {}) {
   v2HubMountWelcomeExtra(body);
   v2HubMountMessageMergeExtra(body);
   v2HubMountPreSleepExtra(body);
+  v2HubMountRepeatChainExtra(body);
   renderSlangQuickSwitches();
   if (animate) {
     const nodes = Array.from(body.querySelectorAll('.v2-hub-group-head, .v2-feat')).slice(0, 24);
@@ -1561,7 +1649,7 @@ async function v2HubToggleGroup(catId, btn) {
     for (const f of targets) {
       if (f.slang) {
         v2HubSlangCfg = { ...(v2HubSlangCfg || {}), [f.slang]: nextOn };
-        const pageEl = document.getElementById({ enabled: 'slangEnabled', autoExtract: 'slangAutoExtract', autoResearch: 'slangAutoResearch', autoConfirm: 'slangAutoConfirm' }[f.slang]);
+        const pageEl = document.getElementById({ enabled: 'slangEnabled', autoExtract: 'slangAutoExtract', autoResearch: 'slangAutoResearch', autoConfirm: 'slangAutoConfirm', onlineLookup: 'slangOnlineLookup' }[f.slang]);
         if (pageEl) pageEl.checked = nextOn;
       } else {
         const src = f.input || document.getElementById(f.el);
@@ -1613,11 +1701,18 @@ async function v2HubToggle(f, input) {
     if (!r || !r.ok) throw new Error(r?.error || '保存失败');
     if (f.slang) {
       v2HubSlangCfg = { ...(v2HubSlangCfg || {}), [f.slang]: on };
-      const pageEl = document.getElementById({ enabled: 'slangEnabled', autoExtract: 'slangAutoExtract', autoResearch: 'slangAutoResearch', autoConfirm: 'slangAutoConfirm' }[f.slang]);
+      const pageEl = document.getElementById({ enabled: 'slangEnabled', autoExtract: 'slangAutoExtract', autoResearch: 'slangAutoResearch', autoConfirm: 'slangAutoConfirm', onlineLookup: 'slangOnlineLookup' }[f.slang]);
       if (pageEl) pageEl.checked = on;
     } else {
       const src = f.input || document.getElementById(f.el);
       if (src) src.checked = on;
+      if (on && (f.id === 'voiceTts' || f.id === 'voiceSpontaneous')) {
+        for (const sel of ['#v2TtsEnabled', '#v2TtsAllowSpeakTool', '#v2Tools [data-v2-tool="sendVoice"]']) {
+          const auxEl = document.querySelector(sel);
+          if (auxEl) { auxEl.checked = true; window.__lgToggleEngine?.syncInput?.(auxEl); }
+        }
+        if (typeof syncTtsEnginePanels === 'function') syncTtsEnginePanels();
+      }
     }
     updateV2PromptOverheadCard();
     renderV2FeatureHub();

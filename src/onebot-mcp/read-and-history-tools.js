@@ -87,7 +87,7 @@ export function registerOneBotReadAndHistoryTools({
         const a = getAccess();
         const data = await onebot('get_group_list');
         const list = (Array.isArray(data) ? data : (data?.data ?? []))
-            .filter((g) => isAllowed(a.allowGroups, a.denyGroups, g.group_id, a.allowAllWhenEmpty))
+            .filter((g) => isAllowed(a.allowGroups, a.denyGroups, g.group_id, a.allowAllWhenEmpty, a.groupAccessMode || a.accessMode))
             .map((g) => ({ group_id: g.group_id, group_name: g.group_name }));
         return { content: [{ type: 'text', text: serializeModelData(list) }] };
       } catch (error) {
@@ -139,7 +139,7 @@ export function registerOneBotReadAndHistoryTools({
         return { content: [{ type: 'text', text: `无法确认当前模式，拒绝读取：${error?.message ?? error}` }], isError: true };
       }
       const a = getAccess();
-      if (!isAllowed(a.allowGroups, a.denyGroups, g, a.allowAllWhenEmpty)) {
+      if (!isAllowed(a.allowGroups, a.denyGroups, g, a.allowAllWhenEmpty, a.groupAccessMode || a.accessMode)) {
         return { content: [{ type: 'text', text: `拒绝：群 ${g} 不在只读白名单中` }], isError: true };
       }
       try {
@@ -336,20 +336,23 @@ export function registerOneBotReadAndHistoryTools({
 
   server.tool(
     'qq_get_history_context',
-    '按历史消息 eventId 还原前后上下文对话，或传 beforeId/limit 沿时间轴继续向前翻页查老聊天（只读，严格单会话隔离）。',
+    '按 QQ 快照 messageId 或历史 eventId 查看前后对话，或用 beforeId/limit 向前翻页（只读，严格单会话隔离）。',
     {
       key: z.string().describe('会话 key，格式 qq:group:群号、qq:private:QQ号 或 wechat:group:ID（原样透传唤醒消息里的会话 key）'),
       token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
       eventId: z.number().optional().describe('来自 qq_search_history 的历史消息 id；传入时返回该条前后的对话上下文'),
-      before: z.number().optional().describe('与 eventId 配合：锚点前取几条，默认 6，最大 20'),
-      after: z.number().optional().describe('与 eventId 配合：锚点后取几条，默认 6，最大 20'),
-      beforeId: z.number().optional().describe('不传 eventId 时按时间轴向前翻页：取 id 小于此值的更早消息'),
+      messageId: z.union([z.number().int(), z.string().regex(/^-?\d+$/)
+        .refine((value) => Number.isSafeInteger(Number(value)))]).optional().describe('当前 QQ 会话快照的消息 ID，可为负数或数字字符串'),
+      before: z.number().optional().describe('锚点前取几条，默认 6，最大 20'),
+      after: z.number().optional().describe('锚点后取几条，默认 6，最大 20'),
+      beforeId: z.number().optional().describe('不传锚点时按时间轴向前翻页：取 id 小于此值的更早消息'),
       limit: z.number().optional().describe('向前翻页条数，默认 20，最大 50')
     },
-    async ({ key, token, eventId, before, after, beforeId, limit }) => {
+    async ({ key, token, eventId, messageId, before, after, beforeId, limit }) => {
       try {
         const qs = new URLSearchParams({ key });
         if (Number(eventId) > 0) qs.set('eventId', String(eventId));
+        if (messageId !== undefined) qs.set('messageId', String(messageId));
         if (before !== undefined) qs.set('before', String(before));
         if (after !== undefined) qs.set('after', String(after));
         if (Number(beforeId) > 0) qs.set('beforeId', String(beforeId));
@@ -448,11 +451,11 @@ export function registerOneBotReadAndHistoryTools({
 
   server.tool(
     'qq_get_message_detail',
-    '按 message_id / 本地 seq 查看单条消息的发送者、引用信息与正文（只读）。注意：正文最多返回 200 字符，textTruncated=true 表示被截断，这里不是读取长消息全文的入口。',
+    '按 message_id / 本地 seq 查看单条消息的发送者、引用信息与完整原文（只读，含快照中 folded:true 自动折叠的长消息或公众号文章全文，最长返回 8000 字符；textTruncated=true 表示超过上限）。',
     {
       key: z.string().describe('会话 key，格式 qq:group:群号、qq:private:QQ号 或 wechat:group:ID（原样透传唤醒消息里的会话 key）'),
       token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
-      messageId: z.union([z.number(), z.string()]).describe('要查看的消息 id（QQ 消息 id 可能为负数）')
+      messageId: z.union([z.number(), z.string()]).describe('要查看的消息 id 或本地 seq（QQ 消息 id 可能为负数）')
     },
     async ({ key, token, messageId }) => {
       try {
@@ -460,6 +463,30 @@ export function registerOneBotReadAndHistoryTools({
         return { content: [{ type: 'text', text: serializeModelData(data) }] };
       } catch (error) {
         return { content: [{ type: 'text', text: `获取消息详情失败：${error?.message ?? error}` }], isError: true };
+      }
+    }
+  );
+
+  server.tool(
+    'qq_list_faces',
+    '查询官方 QQ 原生黄豆小表情白名单（只读）：支持按情绪/名称/别名 query 或分类 category 检索，返回可在文本中直接穿插使用的 `[表情:名称]` 标签（单气泡最多 5 个，勿写 CQ 码）。',
+    {
+      key: z.string().describe('会话 key，格式 qq:group:群号 或 qq:private:QQ号'),
+      token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
+      query: z.string().optional().describe('可选搜索词，如 doge / 捂脸 / 无语 / 开心 / 委屈'),
+      category: z.string().optional().describe('可选分类：happy / playful / speechless / sad / angry / affection / gesture / daily'),
+      limit: z.number().optional().describe('最多返回数量，默认 40，最大 150'),
+    },
+    async ({ key, token, query, category, limit }) => {
+      try {
+        const qs = new URLSearchParams({ key: String(key || '') });
+        if (query) qs.set('query', String(query));
+        if (category) qs.set('category', String(category));
+        if (limit != null) qs.set('limit', String(limit));
+        const data = await agentApi(`/api/socialV2/qq-faces?${qs.toString()}`, { headers: { 'x-agent-token': token } });
+        return { content: [{ type: 'text', text: JSON.stringify(data) }] };
+      } catch (error) {
+        return { content: [{ type: 'text', text: `查询 QQ 黄豆表情列表失败：${error?.message ?? error}` }], isError: true };
       }
     }
   );
@@ -626,10 +653,15 @@ export function registerBiliAndDouyinMcpTools({
   server,
   agentApi,
   agentApiLongPoll,
+  desktopOwnerHeaders = () => ({}),
   serializeModelData,
   errorText,
   unquoteJsonString = (v) => v,
 }) {
+  const callerAuthHeaders = (rawTok) => {
+    const clean = String(rawTok || '').trim();
+    return clean ? { 'x-agent-token': clean } : desktopOwnerHeaders();
+  };
   // ── Bilibili 联动与看片安全工具集 ────────────────────────────────────────────
   server.tool(
     'bili_status',
@@ -642,7 +674,7 @@ export function registerBiliAndDouyinMcpTools({
         const tok = String(token || '').trim();
         const data = await agentApi('/api/bili/agent/status', {
           timeoutMs: 15000,
-          ...(tok ? { headers: { 'x-agent-token': tok } } : {}),
+          headers: callerAuthHeaders(tok),
         });
         return { content: [{ type: 'text', text: serializeModelData(data) }] };
       } catch (error) {
@@ -652,35 +684,139 @@ export function registerBiliAndDouyinMcpTools({
   );
 
   server.tool(
-    'bili_read_video',
-    '读取 B 站视频的标题、UP主、统计、简介、官方/AI 中文字幕时间轴、热门评论，以及 FFmpeg 3×3 九宫格画面雪碧图或高清封面（只读）。当群友或主人在聊天/私信中发来 BV 号、av 号或 bilibili.com / b23.tv / bili2233.cn 链接（含 QQ 哔哩哔哩小程序卡片）时调用。默认 visual="auto" 会在视频无字幕时自动抽取 3×3 九宫格画面雪碧图（仅耗 1 张图 Token 即可看清分镜与硬字幕），有字幕时附带封面；也可显式传 visual="grid" 强制看九宫格画面。',
+    'qq_compose_music',
+    '调用已安装的「AI 编曲工坊 (fluidsynth-composer)」受控通道：直接提交结构化多轨 MIDI 乐谱 JSON（不发进聊天框、不受单条消息字数截断限制），由宿主绑定当前会话并校验主人授权，在沙箱内编译 MIDI、调用 FluidSynth 渲染音频并按插件授权发回当前聊天。可选附带简短 replyText 与 throughSeq 一步收尾。',
     {
-      target: z.string().describe('视频 BV 号（如 BV1xx411c7mD）、av 号或完整的 bilibili.com / b23.tv / bili2233.cn 视频链接（支持 ?p=2 指定分集）'),
+      key: z.string().describe('目标会话 key，例如 group:123456 或 private:123456'),
+      token: z.string().describe('当前唤醒会话令牌（见提示词【会话身份与令牌】）'),
+      score: z.union([
+        z.record(z.any()),
+        z.string(),
+      ]).describe('结构化乐谱对象或 JSON 字符串：{ title, tempo: 30..240, timeSignature?: [4,4], tracks: [{ instrument, volume?: 0..127, notes: [[pitch, beat, duration, velocity?], ...] }] }'),
+      replyText: z.string().max(400).optional().describe('可选：先向聊天发送的简短自然语言回复（切勿包含乐谱 JSON）'),
+      throughSeq: z.number().int().nonnegative().optional().describe('可选：顺带标记已读的最大消息 seq，实现一步编曲发话收尾'),
+    },
+    async ({ key, token, score, replyText, throughSeq }) => {
+      try {
+        const tok = String(token || '').trim();
+        const data = await agentApi('/api/socialV2/compose-music', {
+          method: 'POST',
+          timeoutMs: 125_000,
+          ...(tok ? { headers: { 'x-agent-token': tok } } : {}),
+          body: {
+            key: String(key || '').trim(),
+            token: tok,
+            score,
+            ...(replyText ? { replyText: String(replyText) } : {}),
+            ...(throughSeq !== undefined ? { throughSeq } : {}),
+          },
+        });
+        return { content: [{ type: 'text', text: serializeModelData(data) }] };
+      } catch (error) {
+        return { content: [{ type: 'text', text: `编曲渲染或提交失败：${error?.message ?? error}` }], isError: true };
+      }
+    },
+  );
+
+  const dynamicFields = {
+    token: z.string().optional().describe('当前唤醒会话令牌'),
+    limit: z.number().int().min(1).max(30).optional(),
+    cacheImages: z.boolean().optional().describe('缓存最多三张配图供 read_file 查看'),
+  };
+  const readDynamic = route => async ({ token, key: _ignoredKey, ...params }) => {
+    const q = new URLSearchParams();
+    for (const [name, value] of Object.entries(params)) {
+      if (value !== undefined) q.set(name, value === true ? '1' : String(value));
+    }
+    try {
+      const data = await agentApi('/api/bili/agent/' + route + '?' + q, {
+        timeoutMs: 30000, headers: callerAuthHeaders(token),
+      });
+      return { content: [{ type: 'text', text: serializeModelData(data) }] };
+    } catch (error) {
+      const detail = String(error?.message ?? error ?? '').trim();
+      return { content: [{ type: 'text', text: detail ? `无法读取 B 站动态或评论：${detail}` : '无法读取 B 站动态或评论' }], isError: true };
+    }
+  };
+  server.tool('bili_get_user_dynamics', '按 UID 只读查看近期动态，返回评论区定位信息（必传 token，无需传 key）。', {
+    ...dynamicFields, mid: z.string(),
+  }, readDynamic('dynamics'));
+  server.tool('bili_read_dynamic_comments', '用动态列表返回的 commentType 和 commentOid 查询热评和楼中楼（必传 token，无需传 key）。', {
+    ...dynamicFields, commentType: z.number().int(), commentOid: z.string(),
+    query: z.string().max(100).optional(), picturesOnly: z.boolean().optional(),
+  }, readDynamic('dynamic-comments'));
+
+  server.tool(
+    'bili_read_video',
+    '解析 QQ 聊天/私信里的 B 站视频链接或哔哩哔哩小程序卡片（BV/av/bilibili.com/b23.tv/bili2233.cn，只读；聊天唤醒回合必传 token，无需传 key）。注意：群聊中仅当收到群友明确指向性意图（@你、点名或明确请你帮忙看/总结/评价）或主人点播时才调用观看，群友随手互甩链接时切勿主动调用。默认 visual="native" 优先 720P 落盘 mp4 供 read_file 原生观看（群友点播 10 分钟内完整直看、超长自动拼接头尾各 5 分钟；主人点播 30 分钟内完整直看、超长自动拼接头尾各 15 分钟；原片 ≤14MB 零转码直存，超限自动压缩至 ≤14MB）。本地 mp4 缓存 1 天自动清理，看片笔记与已看去重记录缓存 3 天：首次看完后请传 saveNote="..." 保存 3 天看片笔记，3 天内再次聊到会直接返回 watchNote 笔记，不再重复观看消耗 token（仅当明确要求重看细节时传 forceRewatch=true）。',
+    {
+      target: z.string().optional().describe('视频 BV 号（如 BV1xx411c7mD）、av 号或完整的 bilibili.com / b23.tv / bili2233.cn 视频链接（也可使用别名 bvid 或 url）'),
+      bvid: z.string().optional().describe('target 的别名：视频 BV 号（如 BV1xx411c7mD）'),
+      url: z.string().optional().describe('target 的别名：完整 bilibili.com / b23.tv / bili2233.cn 视频链接'),
       page: z.number().int().min(1).max(200).optional().describe('可选：多 P 视频的分集页码（默认取链接中的 ?p= 或第 1 集）'),
-      visual: z.enum(['auto', 'grid', 'cover', 'none']).optional().describe('画面视觉模式：auto（默认，无字幕自动抽 3×3 九宫格雪碧图，有字幕附封面）、grid（强制抽取 3×3 九宫格画面）、cover（仅封面）、none（纯文本最省流）'),
+      visual: z.enum(['native', 'auto', 'grid', 'cover', 'none']).optional().describe('画面视觉模式：native（默认，落盘本地 mp4 供 read_file 原生观看，本地视频缓存1天、看片笔记缓存3天）、auto（无字幕九宫格/有字幕封面）、grid（3×3 九宫格）、cover（仅封面）、none（纯文本最省流）'),
+      forceRewatch: z.boolean().optional().describe('可选：默认 false（3天内已看过直接复用看片笔记，不重复观看）；仅当对方明确要求重看画面细节时传 true（1天内零下载复用本地 mp4）'),
+      saveNote: z.string().max(2400).optional().describe('可选：首次原生看完视频后传入此参数保存 3 天看片笔记（记录画面细节、关键台词、梗点与观感；传入时仅写入笔记缓存，不会重新下载或观看视频）'),
       includeSubtitles: z.boolean().optional().describe('是否拉取视频字幕，默认 true'),
       includeComments: z.boolean().optional().describe('是否拉取热门评论，默认 true'),
       maxSubLines: z.number().int().min(10).max(400).optional().describe('最多返回多少行字幕，默认 120'),
+      commentQuery: z.string().max(100).optional().describe('筛选正文或用户名包含关键词的热评及楼中楼'),
+      picturesOnly: z.boolean().optional().describe('仅带图评论'),
+      cacheImages: z.boolean().optional().describe('缓存最多三张命中配图供 read_file 查看'),
       maxComments: z.number().int().min(1).max(30).optional().describe('最多返回多少条热评，默认 10'),
       token: z.string().optional().describe('当前唤醒会话令牌（客户端免 CLI 模式下必填，见提示词【会话身份与令牌】）'),
     },
-    async ({ target, page, visual = 'auto', includeSubtitles = true, includeComments = true, maxSubLines = 120, maxComments = 10, token = '' }) => {
+    async ({ target, bvid, url, page, visual = 'native', forceRewatch = false, saveNote = '', includeSubtitles = true, includeComments = true, maxSubLines = 120, maxComments = 10, commentQuery, picturesOnly, cacheImages, token = '' }) => {
       try {
+        const suppliedTargets = [target, bvid, url]
+          .filter((v) => v !== undefined && String(v).trim() !== '')
+          .map((v) => String(v).trim());
+        if (suppliedTargets.length === 0) {
+          return { content: [{ type: 'text', text: '读取 B 站视频失败：请提供 target、bvid 或 url 参数' }], isError: true };
+        }
+        if (new Set(suppliedTargets).size > 1) {
+          return { content: [{ type: 'text', text: '读取 B 站视频失败：参数 target / bvid / url 传入了不一致的值，请只传一种写法' }], isError: true };
+        }
+        const resolvedTarget = suppliedTargets[0];
+        const tok = String(token || '').trim();
+        const noteText = String(saveNote || '').trim();
+        if (noteText) {
+          const saved = await agentApi('/api/bili/agent/video-note', {
+            method: 'POST',
+            body: JSON.stringify({
+              target: resolvedTarget,
+              ...(page ? { page } : {}),
+              note: noteText,
+            }),
+            timeoutMs: 20000,
+            headers: callerAuthHeaders(tok),
+          });
+          return {
+            content: [{
+              type: 'text',
+              text: `[3天看片笔记已保存] ${saved?.key || resolvedTarget}（笔记缓存至 ${saved?.noteExpiresAt || '3天后'}；本地 mp4 视频文件会在 1 天后自动清理省空间，3 天内再次聊到该视频将直接复用此看片笔记，不再重复观看消耗 token）`,
+            }],
+          };
+        }
         const q = new URLSearchParams({
-          target: String(target || ''),
+          target: resolvedTarget,
           ...(page ? { page: String(page) } : {}),
-          visual: String(visual || 'auto'),
+          visual: String(visual || 'native'),
+          ...(forceRewatch ? { forceRewatch: '1' } : {}),
           subtitles: includeSubtitles === false ? '0' : '1',
           comments: includeComments === false ? '0' : '1',
           maxSubLines: String(maxSubLines),
           maxComments: String(maxComments),
+          ...(commentQuery && { commentQuery }),
+          ...(picturesOnly && { picturesOnly: '1' }),
+          ...(cacheImages && { cacheImages: '1' }),
         });
-        const tok = String(token || '').trim();
         const data = await agentApi(`/api/bili/agent/video?${q.toString()}`, {
-          timeoutMs: 55000,
-          ...(tok ? { headers: { 'x-agent-token': tok } } : {}),
+          timeoutMs: 240000,
+          headers: callerAuthHeaders(tok),
         });
         const visualObj = data?.visual && typeof data.visual === 'object' ? data.visual : null;
+        const videoObj = data?.video && typeof data.video === 'object' ? data.video : null;
         const textPayload = { ...data };
         if (visualObj) {
           // 剥离 base64 字段，改用原生多模态 image 块承载，节省百倍文本 Token！
@@ -688,10 +824,37 @@ export function registerBiliAndDouyinMcpTools({
             mode: visualObj.mode,
             mimeType: visualObj.mimeType,
             bytes: visualObj.bytes,
+            ...(visualObj.filePath ? { filePath: visualObj.filePath, transcoded: Boolean(visualObj.transcoded) } : {}),
             note: visualObj.note,
           };
         }
-        const content = [{ type: 'text', text: serializeModelData(textPayload) }];
+        const textParts = [];
+        if (videoObj?.ok && videoObj.filePath) {
+          const kb = Math.round((Number(videoObj.bytes) || 0) / 1024);
+          const clipHint = videoObj.clipMode === 'head-tail-15m'
+            ? '，已自动拼接头尾各15分钟'
+            : videoObj.clipMode === 'head-tail-5m'
+              ? '，已自动拼接头尾各5分钟'
+              : '';
+          const noteTarget = JSON.stringify(data?.bvid || resolvedTarget);
+          textParts.push(
+            `[B站本地视频已就绪 (${videoObj.mimeType || 'video/mp4'}, ${kb}KB${clipHint}${videoObj.cached ? '，命中1天本地视频缓存免下载' : '，本地视频缓存1天'})] 请立即调用 read_file(Path=${JSON.stringify(videoObj.filePath)}) 原生观看画面与声音；看完后请顺手调用 bili_read_video(target=${noteTarget}, saveNote="简明看片笔记：关键画面/台词/梗点/观感", token=...) 将看片笔记缓存 3 天（3天内再次聊到可直接复用笔记，不再重复观看消耗 token）。`,
+          );
+        } else if (videoObj?.alreadyWatched && !videoObj.filePath) {
+          if (videoObj.watchNote) {
+            textParts.push(
+              `[3天看片笔记缓存命中（已于 ${videoObj.watchedAt || '近期'} 看过，笔记保留至 ${videoObj.noteExpiresAt || '3天内'}）]\n【上次看片笔记】${videoObj.watchNote}\n无需再次调用 read_file 重复观看，请直接结合上方看片笔记与下方元信息/热评互动；仅当对方明确要求重看画面细节时再传 forceRewatch=true。`,
+            );
+          } else {
+            textParts.push(
+              `[3天观看缓存命中（已于 ${videoObj.watchedAt || '近期'} 看过，有效至 ${videoObj.noteExpiresAt || '3天内'}）] 无需再次调用 read_file 重复观看，请直接结合下方标题/字幕/热评和已有记忆互动；仅当对方明确要求重看画面细节时再传 forceRewatch=true。`,
+            );
+          }
+        } else if (visualObj?.mode === 'native' && visualObj?.filePath) {
+          textParts.push(`[B站视频已就绪 (${visualObj.mimeType || 'video/mp4'}, ${Math.round((visualObj.bytes || 0) / 1024)}KB)] 请立即调用 read_file(Path=${JSON.stringify(visualObj.filePath)}) 原生观看视频画面与声音。`);
+        }
+        textParts.push(serializeModelData(textPayload));
+        const content = [{ type: 'text', text: textParts.join('\n') }];
         if (visualObj?.base64 && visualObj?.mimeType) {
           content.push({
             type: 'image',
@@ -708,24 +871,29 @@ export function registerBiliAndDouyinMcpTools({
 
   server.tool(
     'bili_search_videos',
-    '按关键词在 B 站搜索相关视频列表（返回标题、BV号、UP主、播放量、时长与简介，只读）。',
+    '按关键词在 B 站搜索相关视频列表（返回标题、BV号、UP主、播放量、时长与简介，只读；聊天唤醒回合必传 token，无需传 key）。',
     {
-      keyword: z.string().describe('搜索关键词'),
+      keyword: z.string().optional().describe('搜索关键词（也可传 query）'),
+      query: z.string().optional().describe('keyword 的别名：搜索关键词'),
       page: z.number().int().min(1).max(20).optional().describe('页码，默认 1'),
       limit: z.number().int().min(1).max(25).optional().describe('返回条数，默认 10'),
       token: z.string().optional().describe('当前唤醒会话令牌（客户端免 CLI 模式下必填，见提示词【会话身份与令牌】）'),
     },
-    async ({ keyword, page = 1, limit = 10, token = '' }) => {
+    async ({ keyword, query, page = 1, limit = 10, token = '' }) => {
       try {
+        const resolvedKeyword = String(keyword ?? query ?? '').trim();
+        if (!resolvedKeyword) {
+          return { content: [{ type: 'text', text: '搜索 B 站视频失败：请提供 keyword（或 query）搜索关键词' }], isError: true };
+        }
         const q = new URLSearchParams({
-          keyword: String(keyword || ''),
+          keyword: resolvedKeyword,
           page: String(page),
           limit: String(limit),
         });
         const tok = String(token || '').trim();
         const data = await agentApi(`/api/bili/agent/search?${q.toString()}`, {
           timeoutMs: 25000,
-          ...(tok ? { headers: { 'x-agent-token': tok } } : {}),
+          headers: callerAuthHeaders(tok),
         });
         return { content: [{ type: 'text', text: serializeModelData(data) }] };
       } catch (error) {
@@ -748,7 +916,7 @@ export function registerBiliAndDouyinMcpTools({
         const tok = String(token || '').trim();
         const data = await agentApi(`/api/bili/agent/inbox?${q.toString()}`, {
           timeoutMs: 25000,
-          ...(tok ? { headers: { 'x-agent-token': tok } } : {}),
+          headers: callerAuthHeaders(tok),
         });
         return { content: [{ type: 'text', text: serializeModelData(data) }] };
       } catch (error) {
@@ -771,7 +939,7 @@ export function registerBiliAndDouyinMcpTools({
         const tok = String(token || '').trim();
         const data = await agentApi(`/api/bili/agent/dm-history?${q.toString()}`, {
           timeoutMs: 25000,
-          ...(tok ? { headers: { 'x-agent-token': tok } } : {}),
+          headers: callerAuthHeaders(tok),
         });
         return { content: [{ type: 'text', text: serializeModelData(data) }] };
       } catch (error) {
@@ -794,7 +962,7 @@ export function registerBiliAndDouyinMcpTools({
         const tok = String(token || '').trim();
         const data = await agentApi('/api/bili/agent/send-dm', {
           method: 'POST',
-          ...(tok ? { headers: { 'x-agent-token': tok } } : {}),
+          headers: callerAuthHeaders(tok),
           body: JSON.stringify({
             toMid: String(toMid || ''),
             text: unquoteJsonString(String(text || '')),
@@ -827,7 +995,7 @@ export function registerBiliAndDouyinMcpTools({
         const tok = String(token || '').trim();
         const data = await agentApi('/api/bili/agent/send-comment', {
           method: 'POST',
-          ...(tok ? { headers: { 'x-agent-token': tok } } : {}),
+          headers: callerAuthHeaders(tok),
           body: JSON.stringify({
             bvid: String(bvid || ''),
             oid: String(oid || ''),
@@ -857,7 +1025,7 @@ export function registerBiliAndDouyinMcpTools({
       try {
         const tok = String(token || '').trim();
         const data = await agentApi('/api/douyin/agent/status', {
-          ...(tok ? { headers: { 'x-agent-token': tok } } : {}),
+          headers: callerAuthHeaders(tok),
         });
         return { content: [{ type: 'text', text: serializeModelData(data) }] };
       } catch (error) {
@@ -879,7 +1047,7 @@ export function registerBiliAndDouyinMcpTools({
           method: 'POST',
           body: JSON.stringify({}),
           timeoutMs: 30000,
-          ...(tok ? { headers: { 'x-agent-token': tok } } : {}),
+          headers: callerAuthHeaders(tok),
         });
         return { content: [{ type: 'text', text: serializeModelData(data) }] };
       } catch (error) {
@@ -902,7 +1070,7 @@ export function registerBiliAndDouyinMcpTools({
           method: 'POST',
           body: JSON.stringify({ query }),
           timeoutMs: 30000,
-          ...(tok ? { headers: { 'x-agent-token': tok } } : {}),
+          headers: callerAuthHeaders(tok),
         });
         return { content: [{ type: 'text', text: serializeModelData(data) }] };
       } catch (error) {
@@ -926,7 +1094,7 @@ export function registerBiliAndDouyinMcpTools({
           method: 'POST',
           body: JSON.stringify({ index, url }),
           timeoutMs: 30000,
-          ...(tok ? { headers: { 'x-agent-token': tok } } : {}),
+          headers: callerAuthHeaders(tok),
         });
         return { content: [{ type: 'text', text: serializeModelData(data) }] };
       } catch (error) {
@@ -949,7 +1117,7 @@ export function registerBiliAndDouyinMcpTools({
           method: 'POST',
           body: JSON.stringify({ url }),
           timeoutMs: 30000,
-          ...(tok ? { headers: { 'x-agent-token': tok } } : {}),
+          headers: callerAuthHeaders(tok),
         });
         return { content: [{ type: 'text', text: serializeModelData(data) }] };
       } catch (error) {
@@ -971,7 +1139,7 @@ export function registerBiliAndDouyinMcpTools({
           method: 'POST',
           body: JSON.stringify({ action: 'next' }),
           timeoutMs: 20000,
-          ...(tok ? { headers: { 'x-agent-token': tok } } : {}),
+          headers: callerAuthHeaders(tok),
         });
         return { content: [{ type: 'text', text: serializeModelData(data) }] };
       } catch (error) {
@@ -993,7 +1161,7 @@ export function registerBiliAndDouyinMcpTools({
           method: 'POST',
           body: JSON.stringify({ action: 'previous' }),
           timeoutMs: 20000,
-          ...(tok ? { headers: { 'x-agent-token': tok } } : {}),
+          headers: callerAuthHeaders(tok),
         });
         return { content: [{ type: 'text', text: serializeModelData(data) }] };
       } catch (error) {
@@ -1016,7 +1184,7 @@ export function registerBiliAndDouyinMcpTools({
           method: 'POST',
           body: JSON.stringify({ action }),
           timeoutMs: 15000,
-          ...(tok ? { headers: { 'x-agent-token': tok } } : {}),
+          headers: callerAuthHeaders(tok),
         });
         return { content: [{ type: 'text', text: serializeModelData(data) }] };
       } catch (error) {
@@ -1040,7 +1208,7 @@ export function registerBiliAndDouyinMcpTools({
           method: 'POST',
           body: JSON.stringify({ seconds, frames }),
           timeoutMs: 35000,
-          ...(tok ? { headers: { 'x-agent-token': tok } } : {}),
+          headers: callerAuthHeaders(tok),
         });
         const content = [];
         const meta = {
@@ -1068,7 +1236,7 @@ export function registerBiliAndDouyinMcpTools({
     'douyin_watch_control',
     '启动/停止有限时长自主刷抖音（严格受控制台北京时间时段与单轮分钟上限限制，遇验证立即停机），或生成今日 Markdown 观看日报。',
     {
-      action: z.enum(['start', 'stop', 'report']).describe('start 开始自主观看 / stop 停止并暂停 / report 生成今日观看日报'),
+      action: z.enum(['start', 'stop', 'report']).describe('start 开始自主观看 / stop 停止自主观看并尝试暂停已连接页面的视频，只有 watch.pauseStatus 为 confirmed 才确认暂停，unconfirmed 为未确认，not_requested 为未请求 / report 生成今日观看日报'),
       date: z.string().optional().describe('仅 report 可选：指定日期 YYYY-MM-DD'),
       token: z.string().optional().describe('可选：当前唤醒会话令牌'),
     },
@@ -1079,7 +1247,7 @@ export function registerBiliAndDouyinMcpTools({
           method: 'POST',
           body: JSON.stringify({ action, date }),
           timeoutMs: 30000,
-          ...(tok ? { headers: { 'x-agent-token': tok } } : {}),
+          headers: callerAuthHeaders(tok),
         });
         return { content: [{ type: 'text', text: serializeModelData(data) }] };
       } catch (error) {
@@ -1102,7 +1270,7 @@ export function registerBiliAndDouyinMcpTools({
           method: 'POST',
           body: JSON.stringify({ seconds }),
           timeoutMs: 35000,
-          ...(tok ? { headers: { 'x-agent-token': tok } } : {}),
+          headers: callerAuthHeaders(tok),
         });
         const lines = [];
         if (data?.filePath) {
@@ -1135,7 +1303,7 @@ export function registerBiliAndDouyinMcpTools({
           method: 'POST',
           body: JSON.stringify({ mode }),
           timeoutMs: 15000,
-          ...(tok ? { headers: { 'x-agent-token': tok } } : {}),
+          headers: callerAuthHeaders(tok),
         });
         return { content: [{ type: 'text', text: serializeModelData(data) }] };
       } catch (error) {
@@ -1157,7 +1325,7 @@ export function registerBiliAndDouyinMcpTools({
           method: 'POST',
           body: JSON.stringify({ action: 'status' }),
           timeoutMs: 15000,
-          ...(tok ? { headers: { 'x-agent-token': tok } } : {}),
+          headers: callerAuthHeaders(tok),
         });
         return { content: [{ type: 'text', text: serializeModelData(data) }] };
       } catch (error) {
@@ -1180,7 +1348,7 @@ export function registerBiliAndDouyinMcpTools({
           method: 'POST',
           body: JSON.stringify({ action: 'forward', recipientName }),
           timeoutMs: 25000,
-          ...(tok ? { headers: { 'x-agent-token': tok } } : {}),
+          headers: callerAuthHeaders(tok),
         });
         return { content: [{ type: 'text', text: serializeModelData(data) }] };
       } catch (error) {
@@ -1204,7 +1372,7 @@ export function registerBiliAndDouyinMcpTools({
           method: 'POST',
           body: JSON.stringify({ action: 'comment', text, ...(Array.isArray(mentions) && mentions.length ? { mentions } : {}) }),
           timeoutMs: 25000,
-          ...(tok ? { headers: { 'x-agent-token': tok } } : {}),
+          headers: callerAuthHeaders(tok),
         });
         return { content: [{ type: 'text', text: serializeModelData(data) }] };
       } catch (error) {
@@ -1229,7 +1397,7 @@ export function registerBiliAndDouyinMcpTools({
           method: 'POST',
           body: JSON.stringify({ recipientName, text, ...(Array.isArray(mentions) && mentions.length ? { mentions } : {}) }),
           timeoutMs: 25000,
-          ...(tok ? { headers: { 'x-agent-token': tok } } : {}),
+          headers: callerAuthHeaders(tok),
         });
         return { content: [{ type: 'text', text: serializeModelData(data) }] };
       } catch (error) {

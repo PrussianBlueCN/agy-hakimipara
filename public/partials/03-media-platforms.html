@@ -77,6 +77,26 @@
             </div>
           </div>
 
+          <div id="biliMemberBindingsBox" class="lg-inset-box u-mt-8" style="padding:10px 12px">
+            <div class="row" style="justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+              <strong>B站白名单好友 ↔ 已加入群群友对应绑定</strong>
+              <button type="button" class="small" id="biliBindRefreshGroupsBtn">刷新群与群友列表</button>
+            </div>
+            <div class="meta u-mt-4">将 B 站白名单好友 UID 绑定到已加入群的群友后，B 站私信/评论互动会自动认出对方并同步该群友在群内的公开印象与好感度（自动并入上方白名单，严格隔离主人私密记忆）。</div>
+            <div class="row u-row-wrap-mt" style="gap:8px;align-items:center">
+              <select id="biliBindGroupSelect" class="u-flex-1-min180" aria-label="选择已加入的群">
+                <option value="">选择已加入的群…</option>
+              </select>
+              <select id="biliBindMemberSelect" class="u-flex-1-min180" aria-label="选择群友">
+                <option value="">先选择群后再选群友…</option>
+              </select>
+              <input type="text" id="biliBindMidInput" class="u-flex-1-min140" placeholder="B站数字 UID（如 123456）">
+              <input type="text" id="biliBindNickInput" class="u-flex-1-min140" placeholder="备注昵称（可选，默认取群昵称）">
+              <button type="button" class="small primary" id="biliBindAddBtn">添加/更新绑定</button>
+            </div>
+            <div id="biliMemberBindingsList" class="meta u-mt-6">当前尚未绑定 B 站好友与群友对应关系。</div>
+          </div>
+
           <div class="bili-switch-grid">
             <label class="bili-switch-item">
               <input type="checkbox" id="biliEnabled">
@@ -113,6 +133,20 @@
                 <div class="meta">默认关闭防误发；开启后受下方每日配额硬限制。</div>
               </div>
             </label>
+            <label class="bili-switch-item">
+              <input type="checkbox" id="biliDigestForwardEnabled">
+              <div>
+                <strong>允许 B 站省流打包合并转发</strong>
+                <div class="meta">群友发 B 站视频卡片/链接并叫猫猫「省流」时，把视频链接、省流总结与视频文件打包成合并转发聊天记录发出。</div>
+              </div>
+            </label>
+            <label class="bili-switch-item">
+              <input type="checkbox" id="biliDigestForwardIncludeVideo" checked>
+              <div>
+                <strong>省流合并转发附带视频文件 (MP4)</strong>
+                <div class="meta">开启时优先复用原生未转码 MP4（超过时长上限默认 300 秒时自动仅打包链接与省流总结）；若协议端不支持转发内嵌视频，将自动降级为「合并转发 + 单独补发视频」。</div>
+              </div>
+            </label>
           </div>
 
           <div class="row" style="flex-wrap:wrap;gap:14px;margin-top:14px;align-items:flex-end">
@@ -123,6 +157,10 @@
             <div style="min-width:160px">
               <label for="biliDailyCommentLimit">每日公开评论上限（条）</label>
               <input type="number" id="biliDailyCommentLimit" min="0" max="500" step="1" value="10">
+            </div>
+            <div style="min-width:210px">
+              <label for="biliDigestForwardMaxVideoSec">省流搬运视频时长上限（秒，0=不限）</label>
+              <input type="number" id="biliDigestForwardMaxVideoSec" min="0" max="1800" step="10" value="300">
             </div>
             <div style="flex:1;display:flex;align-items:center;gap:10px;flex-wrap:wrap">
               <button type="button" class="primary" id="biliSaveConfigBtn">保存 B 站配置</button>
@@ -621,7 +659,7 @@
             <label class="setting-row u-pointer">
               <div class="setting-row-info">
                 <span class="setting-row-title">启用本机网易云启动事件钩子</span>
-                <div class="setting-row-desc">仅在本机启动网易云客户端时触发事件通知，日常保持 0 闲时轮询。</div>
+                <div class="setting-row-desc">低频轻量探测本机网易云客户端启动与退出（不创建 WMI 事件订阅，避免 WmiPrvSE 高占用）。</div>
               </div>
               <div class="setting-row-ctrl"><input type="checkbox" id="ncmCfgHook" checked></div>
             </label>

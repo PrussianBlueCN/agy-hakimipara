@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { readConsoleHtmlCached } from './console-template-assembler.js';
-import { compactCssPreservingStrings, compactJsPreservingTemplates } from './mcp-console-compactor.js';
+import { compactCssPreservingStrings, compactHtmlPreservingBlocks, compactJsPreservingTemplates } from './mcp-console-compactor.js';
 import { assembleConsoleTemplate } from './console-template-assembler.js';
 /**
  * Antigravity QQ 猫猫官方 MCP App 控制台服务 (src/mcp-console-app.js)
@@ -22,15 +22,69 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
+import { deflateRawSync } from 'node:zlib';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { McpServer, ResourceTemplate } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { CODE_ROOT, ensureRuntimeInitialized, resolveDataDir, resolveNodeRuntimeExecutable } from './runtime-paths.js';
+import {
+  claimBridgeOwner,
+  computeBridgeCodeFingerprint,
+  evaluateMcpBootBridgeAction,
+  isCodeDirMutating,
+  isVerifiedBridgeLockPid,
+  probeBridgeVersionInfo,
+  readLiveSidecarGuardian,
+  recycleRunningBridge,
+} from './bridge-lifecycle.js';
 
 const require = createRequire(import.meta.url);
+export const MAX_MCP_PROXY_FRAME_BYTES = 3 * 1024 * 1024;
+
+export function guardMcpProxyToolPayload(res, maxBytes = MAX_MCP_PROXY_FRAME_BYTES) {
+  const serialized = JSON.stringify(res);
+  const byteLen = Buffer.byteLength(serialized, 'utf8');
+  if (byteLen > maxBytes) {
+    const tooLargeRes = {
+      ok: false,
+      status: 413,
+      json: {
+        ok: false,
+        tooLargeForMcp: true,
+        bytes: byteLen,
+        maxBytes,
+        error: `返回体 (${(byteLen / (1024 * 1024)).toFixed(1)} MB) 超过客户端内嵌 MCP 通道安全上限，已拦截防断连；请改用分块传输或在系统浏览器打开控制台`,
+      },
+    };
+    const safeText = JSON.stringify(tooLargeRes);
+    return {
+      content: [{ type: 'text', text: safeText }],
+      structuredContent: tooLargeRes,
+    };
+  }
+  return {
+    content: [{
+      type: 'text',
+      text: serialized.length > 65536
+        ? JSON.stringify({ ok: Boolean(res?.ok), status: res?.status ?? 200, _via: 'structuredContent' })
+        : serialized,
+    }],
+    structuredContent: res,
+  };
+}
 const SELF_MODULE_PATH = fileURLToPath(import.meta.url);
 const IS_HOT_IMPORT = import.meta.url.includes('?');
+const IS_MAIN_CONSOLE_MCP = (() => {
+  if (!process.argv[1] || IS_HOT_IMPORT) return false;
+  const entryPath = path.resolve(process.argv[1]);
+  if (import.meta.url === pathToFileURL(entryPath).href) return true;
+  try {
+    return fs.realpathSync(entryPath) === fs.realpathSync(SELF_MODULE_PATH);
+  } catch {
+    return false;
+  }
+})();
 export const CONSOLE_APP_URI = 'ui://qq-cat/console.html';
 export const STABLE_HAKIMI_APP_URI = 'ui://hakimipara/console.html';
 if (!IS_HOT_IMPORT) {
@@ -39,6 +93,8 @@ if (!IS_HOT_IMPORT) {
 
 let cachedExtAppsIife = null;
 let spawnInFlight = null;
+let initialMcpBootReconciled = false;
+let hasClaimedCurrentBridge = false;
 let activeRpcCount = 0;
 let lastRpcActivityAt = Date.now();
 
@@ -96,7 +152,7 @@ let hotDelegatedSha = '';
 let hotDelegatedPromise = null;
 
 async function loadHotDiskSelfModule() {
-  if (IS_HOT_IMPORT) return null;
+  if (IS_HOT_IMPORT || isCodeDirMutating(CODE_ROOT)) return null;
   const cur = readConsoleDiskFingerprint(CODE_ROOT);
   if (!cur.version || !cur.selfSha || cur.selfSha === BOOT_DISK_FINGERPRINT.selfSha) {
     return null;
@@ -131,6 +187,7 @@ export function createConsoleDriftWatchdog({
   readFingerprint = () => readConsoleDiskFingerprint(CODE_ROOT),
   getActiveCount = () => activeRpcCount,
   getLastActivityAt = () => lastRpcActivityAt,
+  isUpdateInProgress = () => isCodeDirMutating(CODE_ROOT),
   nowFn = () => Date.now(),
   idleGraceMs = 12_000,
   minSettleTicks = 2,
@@ -142,6 +199,11 @@ export function createConsoleDriftWatchdog({
   return {
     async check() {
       if (recycled) return { action: 'already_recycled', driftKey: stableKey };
+      if (isUpdateInProgress()) {
+        stableKey = '';
+        stableTicks = 0;
+        return { action: 'deferred_updating' };
+      }
       const cur = readFingerprint() || {};
       if (!cur.version || !cur.selfSha) {
         return { action: 'incomplete_disk' };
@@ -228,32 +290,171 @@ function isPortOpen(port, host = '127.0.0.1', timeoutMs = 350) {
   });
 }
 
+function isConsoleDiskDrifted() {
+  const cur = readConsoleDiskFingerprint(CODE_ROOT) || {};
+  if (!cur.version || !cur.selfSha) return false;
+  const verChanged = Boolean(BOOT_DISK_FINGERPRINT?.version) && cur.version !== BOOT_DISK_FINGERPRINT.version;
+  const shaChanged = Boolean(BOOT_DISK_FINGERPRINT?.selfSha) && cur.selfSha !== BOOT_DISK_FINGERPRINT.selfSha;
+  return verChanged || shaChanged;
+}
+
 /**
- * 确保本地桥接主进程 (src/bridge.js) 已在后台运行。
- * 当客户端以启用 Sidecar 模式运行时通常已由 cat_studio 托管；若在禁用 Sidecar 的 IDE 环境或首次冷启动时，自动拉起守护。
+ * 确保本地桥接主进程 (src/bridge.js) 已在后台运行，并在插件/MCP 服务重载时协同完成单次桥接热重启。
  */
-export async function ensureBridgeRunning() {
+export async function ensureBridgeRunning({ reloadOnOwnerChange = false } = {}) {
   const port = getBridgePort();
-  if (await isPortOpen(port)) return port;
+  const shouldReconcileOwner = Boolean(reloadOnOwnerChange || (IS_MAIN_CONSOLE_MCP && !initialMcpBootReconciled));
+
+  if (!shouldReconcileOwner && initialMcpBootReconciled && (await isPortOpen(port))) {
+    if (IS_MAIN_CONSOLE_MCP && !hasClaimedCurrentBridge && !isConsoleDiskDrifted()) {
+      hasClaimedCurrentBridge = true;
+      void claimBridgeOwner({
+        port,
+        consoleToken: readConsoleToken(),
+        kind: 'mcp-console',
+        pid: process.pid,
+        ppid: process.ppid,
+        codeRoot: CODE_ROOT,
+      }).catch(() => { hasClaimedCurrentBridge = false; });
+    }
+    return port;
+  }
+
+  if (!IS_MAIN_CONSOLE_MCP && !reloadOnOwnerChange && (await isPortOpen(port))) {
+    const tok = readConsoleToken();
+    const diskFp = computeBridgeCodeFingerprint(CODE_ROOT);
+    const verInfo = await probeBridgeVersionInfo({ port, consoleToken: tok, timeoutMs: 900 });
+    if (!verInfo?.ok || !verInfo?.codeFingerprint || !diskFp || verInfo.codeFingerprint === diskFp) {
+      return port;
+    }
+  }
+
   if (spawnInFlight) return spawnInFlight;
+  if (isCodeDirMutating(CODE_ROOT)) return port;
 
   spawnInFlight = (async () => {
     try {
       const curDir = resolveDataDir();
+      const stateDir = path.join(curDir, 'state');
+      let guardian = readLiveSidecarGuardian(stateDir);
+      if (guardian.alive && (!(await isPortOpen(port)) || (Date.now() - Number(guardian.startedAt || 0)) < 5500)) {
+        for (let i = 0; i < 18; i += 1) {
+          if (await isPortOpen(port)) {
+            const v = await probeBridgeVersionInfo({ port, consoleToken: readConsoleToken(), timeoutMs: 900 });
+            if (v?.ok && v?.ownerState?.ownerKind === 'sidecar' && Number(v?.ownerState?.ownerPid) === guardian.pid) {
+              break;
+            }
+          }
+          await new Promise((r) => setTimeout(r, 160));
+          guardian = readLiveSidecarGuardian(stateDir);
+          if (!guardian.alive) break;
+        }
+      }
+
+      if (await isPortOpen(port)) {
+        const tok = readConsoleToken();
+        const diskFp = computeBridgeCodeFingerprint(CODE_ROOT);
+        const verInfo = await probeBridgeVersionInfo({ port, consoleToken: tok, timeoutMs: 1400 });
+        if (isCodeDirMutating(CODE_ROOT)) return port;
+        guardian = readLiveSidecarGuardian(stateDir);
+        if (shouldReconcileOwner) {
+          if (!verInfo || verInfo.ok !== true) {
+            if (isVerifiedBridgeLockPid(curDir).verified) {
+              if (isCodeDirMutating(CODE_ROOT)) return port;
+              await recycleRunningBridge({ port, dataDir: curDir, consoleToken: tok, isPortOpenFn: (p) => isPortOpen(p) });
+              hasClaimedCurrentBridge = false;
+            }
+          } else {
+            const decision = evaluateMcpBootBridgeAction({
+              diskCodeFingerprint: diskFp,
+              bridgeVersionInfo: verInfo,
+              mcpPid: process.pid,
+              mcpParentPid: process.ppid,
+              liveSidecarGuardian: guardian,
+            });
+            if (decision.action === 'wait_restarting') {
+              for (let i = 0; i < 18; i += 1) {
+                await new Promise((r) => setTimeout(r, 140));
+                if (!(await isPortOpen(port))) break;
+              }
+            } else if (decision.action === 'recycle') {
+              if (isCodeDirMutating(CODE_ROOT)) return port;
+              await recycleRunningBridge({ port, dataDir: curDir, consoleToken: tok, isPortOpenFn: (p) => isPortOpen(p) });
+              hasClaimedCurrentBridge = false;
+            }
+          }
+        } else if (verInfo?.ok && verInfo.codeFingerprint && diskFp && verInfo.codeFingerprint !== diskFp) {
+          if (isCodeDirMutating(CODE_ROOT)) return port;
+          await recycleRunningBridge({ port, dataDir: curDir, consoleToken: tok, isPortOpenFn: (p) => isPortOpen(p) });
+          hasClaimedCurrentBridge = false;
+        }
+
+        if (IS_MAIN_CONSOLE_MCP) initialMcpBootReconciled = true;
+        if (await isPortOpen(port)) {
+          if (IS_MAIN_CONSOLE_MCP && !isConsoleDiskDrifted()) {
+            const claimed = await claimBridgeOwner({
+              port,
+              consoleToken: readConsoleToken(),
+              kind: 'mcp-console',
+              pid: process.pid,
+              ppid: process.ppid,
+              codeRoot: CODE_ROOT,
+            });
+            hasClaimedCurrentBridge = Boolean(claimed?.ok);
+          }
+          return port;
+        }
+      }
+
+      if (isCodeDirMutating(CODE_ROOT)) return port;
+      if (IS_MAIN_CONSOLE_MCP) initialMcpBootReconciled = true;
+      guardian = readLiveSidecarGuardian(stateDir);
+      if (guardian.alive) {
+        for (let i = 0; i < 20; i += 1) {
+          await new Promise((r) => setTimeout(r, 160));
+          if (await isPortOpen(port)) {
+            if (IS_MAIN_CONSOLE_MCP && !isConsoleDiskDrifted()) {
+              const claimed = await claimBridgeOwner({
+                port,
+                consoleToken: readConsoleToken(),
+                kind: 'mcp-console',
+                pid: process.pid,
+                ppid: process.ppid,
+                codeRoot: CODE_ROOT,
+              });
+              hasClaimedCurrentBridge = Boolean(claimed?.ok);
+            }
+            return port;
+          }
+        }
+      }
+
+      if (isCodeDirMutating(CODE_ROOT)) return port;
       const bridgeScript = path.join(CODE_ROOT, 'src', 'bridge.js');
       const nodeRuntime = resolveNodeRuntimeExecutable();
+      const claimAsMcpOwner = Boolean((IS_MAIN_CONSOLE_MCP || reloadOnOwnerChange) && !isConsoleDiskDrifted());
       const child = spawn(nodeRuntime.command, [bridgeScript], {
         cwd: curDir,
         env: {
           ...process.env,
           ...nodeRuntime.env,
           QQ_CAT_DATA_DIR: curDir,
+          ...(claimAsMcpOwner
+            ? {
+                QQ_CAT_OWNER_KIND: 'mcp-console',
+                QQ_CAT_OWNER_PID: String(process.pid),
+                QQ_CAT_OWNER_PPID: String(process.ppid || 0),
+                QQ_CAT_MCP_CONSOLE_PID: String(process.pid),
+                QQ_CAT_MCP_CONSOLE_PPID: String(process.ppid || 0),
+              }
+            : {}),
         },
         detached: true,
         stdio: 'ignore',
         windowsHide: true,
       });
       child.unref();
+      hasClaimedCurrentBridge = claimAsMcpOwner;
 
       for (let i = 0; i < 25; i += 1) {
         await new Promise((r) => setTimeout(r, 160));
@@ -286,13 +487,160 @@ export function getExtAppsInlineIife() {
       ? `${JSON.stringify(parts[1].trim())}:${parts[0].trim()}`
       : `${JSON.stringify(parts[0].trim())}:${parts[0].trim()}`;
   });
-  const body = rawCode.slice(0, exportMatch.index).replace(/<\/script/gi, '<\\/script');
+  const body = compactJsPreservingTemplates(rawCode.slice(0, exportMatch.index), { tightOperators: true }).replace(/<\/script/gi, '<\\/script');
   cachedExtAppsIife = `(function(){${body}\nglobalThis.__MCP_EXT_APPS__={${mappings.join(',')}};})();`;
   return cachedExtAppsIife;
 }
 
 let cachedMcpHtmlKey = '';
 let cachedMcpHtmlBody = '';
+
+// Restore the core sheets synchronously in the existing theme bootstrap, before
+// the body is parsed. Keep the theme overrides last and directly inspectable.
+function inlineConsoleStyles(html) {
+  const bootstrap = /<script>([\s\S]*?)<\/script>/i;
+  if (!bootstrap.test(html)) throw new Error('Missing console theme bootstrap');
+  const link = /<link\s+rel="stylesheet"\s+href="\/styles\/([a-z0-9-]+\.css)(?:\?[^"]*)?"\s*\/?>/gi;
+  const packed = [];
+  const result = html.replace(link, (_match, name) => {
+    const cssText = compactCssPreservingStrings(fs.readFileSync(path.join(CODE_ROOT, 'public', 'styles', name), 'utf8'));
+    if (!['base.css', 'components.css', 'components-market-and-views.css', 'components-sections.css', 'liquid-glass.css', 'liquid-glass-dark.css', 'qzone-browse-history.css'].includes(name)) {
+      return '<style>' + cssText.replace(/<\/style/gi, '<\\/style') + '</style>';
+    }
+    const cssBytes = Buffer.from(cssText, 'utf8');
+    const data = deflateRawSync(cssBytes, { level: 9 }).toString('base64');
+    packed.push('<style data-mcp-css="' + data + '" data-size="' + cssBytes.length + '"></style>');
+    return '';
+  });
+  // The pinned CommonJS decoder is self-contained. Scope module.exports to
+  // this IIFE and include its license in the distributed single-file app.
+  const inflatePath = require.resolve('tiny-inflate');
+  const license = fs.readFileSync(path.join(path.dirname(inflatePath), 'LICENSE'), 'utf8');
+  const inflate = compactJsPreservingTemplates(fs.readFileSync(inflatePath, 'utf8'));
+  const restore = `
+/* tiny-inflate: ${license} */
+(function(module){
+${inflate}
+for(const sheet of document.querySelectorAll("style[data-mcp-css]")){
+  const bytes = Uint8Array.from(atob(sheet.dataset.mcpCss), c => c.charCodeAt(0));
+  const css = module.exports(bytes, new Uint8Array(Number(sheet.dataset.size)));
+  sheet.textContent = new TextDecoder().decode(css);
+  delete sheet.dataset.mcpCss;
+  delete sheet.dataset.size;
+  document.head.appendChild(sheet);
+}
+window.__catTinyInflate = module.exports;
+})({});`;
+  return result.replace(bootstrap, (_, theme) =>
+    packed.join('') + '<script>' + compactJsPreservingTemplates(theme) + '\n' + restore + '</script>');
+}
+
+const MCP_SLIM_SECTIONS = [
+  'section-reference',
+  'section-v2-trpg',
+  'section-v2-tabletop',
+  'section-v2-qzone',
+  'section-engine',
+  'section-v2-idiom',
+  'section-v2-factcheck',
+  'section-bili-roam',
+  'section-ncm-cards',
+  'section-ncm-room',
+  'section-ncm-stage',
+  'section-ncm-account',
+  'section-sticker-ops',
+  'section-companion-state',
+  'section-group-styles',
+];
+
+/**
+ * 将低频且无测试明文断言的 <section> innerHTML 使用 deflateRawSync + Base64 无损压缩，
+ * 由合并视图 IIFE 首行调用 window.__catTinyInflate 同步还原（零 eval、兼容 default-src 'none' CSP）。
+ */
+function compressHeavyNonAssertedSections(html) {
+  let out = html;
+  for (const id of MCP_SLIM_SECTIONS) {
+    const marker = `id="${id}"`;
+    const idIdx = out.indexOf(marker);
+    if (idIdx < 0) continue;
+    const openStart = out.lastIndexOf('<section', idIdx);
+    if (openStart < 0) continue;
+    const openEnd = out.indexOf('>', idIdx);
+    if (openEnd < 0) continue;
+    const openTag = out.slice(openStart, openEnd + 1);
+    if (openTag.includes('data-mcp-html=')) continue;
+    // 按标签深度匹配对应 </section>
+    let depth = 1;
+    let cursor = openEnd + 1;
+    let closeStart = -1;
+    while (depth > 0 && cursor < out.length) {
+      const nextOpen = out.indexOf('<section', cursor);
+      const nextClose = out.indexOf('</section>', cursor);
+      if (nextClose < 0) break;
+      if (nextOpen >= 0 && nextOpen < nextClose) {
+        const chAfter = out[nextOpen + 8];
+        if (chAfter === ' ' || chAfter === '>' || chAfter === '\n' || chAfter === '\r' || chAfter === '\t') {
+          depth += 1;
+        }
+        cursor = nextOpen + 8;
+      } else {
+        depth -= 1;
+        if (depth === 0) {
+          closeStart = nextClose;
+          break;
+        }
+        cursor = nextClose + 10;
+      }
+    }
+    if (closeStart < 0) continue;
+    const inner = out.slice(openEnd + 1, closeStart);
+    const innerBytes = Buffer.from(inner, 'utf8');
+    if (innerBytes.length < 1536) continue;
+    const packed = deflateRawSync(innerBytes, { level: 9 }).toString('base64');
+    if (packed.length + 64 >= innerBytes.length) continue;
+    const newOpen = openTag.slice(0, -1) + ` data-mcp-html="${packed}" data-mcp-size="${innerBytes.length}">`;
+    out = out.slice(0, openStart) + newOpen + out.slice(closeStart);
+  }
+  return out;
+}
+
+/**
+ * 提取高频重复的 <svg class="lg-sf-ico"> 内联图标为 <symbol> 定义注入 #lgSvgDefs，
+ * 完整保留原 <svg> 的 stroke/fill/viewBox 属性以确保零视觉差异。
+ */
+function deduplicateInlineSvgIcons(html) {
+  const defsEnd = html.indexOf('</defs></svg>');
+  if (defsEnd < 0) return html;
+  const svgRe = /<svg\s+([^>]*class="[^"]*\blg-sf-ico\b[^"]*"[^>]*)>([\s\S]*?)<\/svg>/gi;
+  const freq = new Map();
+  let m;
+  while ((m = svgRe.exec(html)) !== null) {
+    const attrs = m[1];
+    const body = m[2].trim();
+    if (/\bid\s*=/.test(attrs) || !body || body.includes('<use ')) continue;
+    const key = body;
+    freq.set(key, (freq.get(key) || 0) + 1);
+  }
+  const symbolIdByBody = new Map();
+  const symbols = [];
+  let idx = 0;
+  for (const [body, count] of freq.entries()) {
+    if (count < 3 || body.length < 40) continue;
+    const symId = `mc-ico-${idx++}`;
+    symbolIdByBody.set(body, symId);
+    symbols.push(`<symbol id="${symId}" viewBox="0 0 24 24">${body}</symbol>`);
+  }
+  if (!symbols.length) return html;
+  let out = html.slice(0, defsEnd) + symbols.join('') + html.slice(defsEnd);
+  out = out.replace(svgRe, (full, attrs, bodyRaw) => {
+    const body = bodyRaw.trim();
+    if (/\bid\s*=/.test(attrs)) return full;
+    const symId = symbolIdByBody.get(body);
+    if (!symId) return full;
+    return `<svg ${attrs}><use href="#${symId}"/></svg>`;
+  });
+  return out;
+}
 
 /**
  * 构建自包含的 MCP App 单文件 HTML（动态读取最新 public/console.html 并注入 JSON-RPC 桥接层；按 UI 哈希 + 端口缓存）。
@@ -309,8 +657,6 @@ export function buildMcpConsoleHtml() {
   const extAppsIife = getExtAppsInlineIife();
 
   const adapterScript = `
-<script>if (!window.__MCP_EXT_APPS__) { ${extAppsIife} }</script>
-<script>
 (function () {
   window.__CAT_MCP_APP__ = true;
   window.__BOOT_UI_HASH__ = ${JSON.stringify(uiHash)};
@@ -541,7 +887,9 @@ export function buildMcpConsoleHtml() {
     if (m !== 'GET') return false;
     var p = String((task && task.args && task.args.path) || '');
     while (p.charAt(0) === '/') p = p.slice(1);
-    return p.indexOf('api/memory-v2/avatar') === 0 || p.indexOf('api/stickers/image') === 0;
+    return p.indexOf('api/memory-v2/avatar') === 0
+      || p.indexOf('api/stickers/image') === 0
+      || (p.indexOf('api/ui-prefs/wallpaper/media') === 0 && p.indexOf('slot=preview') !== -1);
   }
 
   function pumpQueue() {
@@ -862,19 +1210,13 @@ export function buildMcpConsoleHtml() {
       }
     });
   });
-})();
-</script>`;
+})();`;
 
-  let outHtml = rawHtml.replace(/<style>([\s\S]*?)<\/style>/gi, (_m, body) => '<style>\n' + compactCssPreservingStrings(body) + '\n</style>').replace('<head>', () => '<head>\n' + adapterScript);
-  // 单文件内联打包兼容：将拆分后的 <link rel="stylesheet" href="/styles/*.css"> 与 <script src="/views/*.js"> 全部内联进单文件 HTML，保证 MCP App 零外链自包含。
-  outHtml = outHtml.replace(/<link\s+rel="stylesheet"\s+href="\/styles\/([a-z0-9-]+\.css)(?:\?[^"]*)?"\s*\/?>/gi, (_m, fileName) => {
-    try {
-      const cssSrc = compactCssPreservingStrings(fs.readFileSync(path.join(CODE_ROOT, 'public', 'styles', fileName), 'utf8')).replace(/<\/style/gi, '<\\/style');
-      return `<style>\n${cssSrc}\n</style>`;
-    } catch {
-      return '';
-    }
-  });
+  const sdk = '<script>if(!window.__MCP_EXT_APPS__){' + String(extAppsIife).replace(/<\/script/gi, '<\\/script') + '}</script>';
+  const adapter = '<script>' + compactJsPreservingTemplates(adapterScript).replace(/<\/script/gi, '<\\/script') + '</script>';
+  let outHtml = deduplicateInlineSvgIcons(inlineConsoleStyles(compactHtmlPreservingBlocks(rawHtml)))
+    .replace('<head>', () => '<head>' + sdk + adapter);
+  outHtml = compressHeavyNonAssertedSections(outHtml);
   // 将连续的 /views/*.js 合并包裹进单个经典 IIFE 作用域，避免 document.open/write 原地热重载时复用的 Window 全局词法环境报顶层 let/const 重复声明 SyntaxError。
   outHtml = outHtml.replace(/(?:<script\s+src="\/views\/[a-z0-9-]+\.js(?:\?[^"]*)?"(?:\s+defer)?\s*><\/script>\s*)+/gi, (block) => {
     const chunks = [];
@@ -882,34 +1224,28 @@ export function buildMcpConsoleHtml() {
     let m;
     while ((m = tagRe.exec(block)) !== null) {
       const fileName = m[1];
-      try {
-        const viewSrc = compactJsPreservingTemplates(fs.readFileSync(path.join(CODE_ROOT, 'public', 'views', fileName), 'utf8')).replace(/<\/script/gi, '<\\/script');
-        chunks.push(`// === view: ${fileName} ===\n${viewSrc}`);
-      } catch {}
+      const viewSrc = fs.readFileSync(path.join(CODE_ROOT, 'public', 'views', fileName), 'utf8');
+      chunks.push(compactJsPreservingTemplates(viewSrc, { tightOperators: true }).replace(/<\/script/gi, '<\\/script'));
     }
     if (!chunks.length) return '';
+    const inflateSections = 'if(typeof window.__catTinyInflate==="function"){document.querySelectorAll("section[data-mcp-html]").forEach(function(el){try{var b=Uint8Array.from(atob(el.dataset.mcpHtml),function(c){return c.charCodeAt(0);});el.innerHTML=new TextDecoder().decode(window.__catTinyInflate(b,new Uint8Array(Number(el.dataset.mcpSize))));delete el.dataset.mcpHtml;delete el.dataset.mcpSize;}catch(_){}});}';
     const postBoot = [
+      '["is-light","is-dark"].forEach(function(c){var s=document.querySelector("img.feedback-qr-img."+c+":not([data-cat-qr-copy])");if(!s)return;document.querySelectorAll(\'img[data-cat-qr-copy="\'+c+\'"]\').forEach(function(t){t.src=s.src;t.removeAttribute("data-cat-qr-copy");});});',
       'if (typeof showConsoleToast === "function") window.showConsoleToast = showConsoleToast;',
       'window.__catMcpGetCurrentPage = function () { return typeof currentConsolePage === "string" ? currentConsolePage : ""; };',
       'if (window.__catMcpRestorePage && typeof setConsolePage === "function") { var __rp = window.__catMcpRestorePage; window.__catMcpRestorePage = ""; if (typeof obAutoRedirectDone !== "undefined") obAutoRedirectDone = true; setConsolePage(__rp, { updateHash: false }); }',
     ].join('\n');
-    return `<script>\n(function () {\n${chunks.join('\n;\n')}\n;\n${postBoot}\n})();\n</script>\n`;
+    return `<script>\n(function () {\n${inflateSections}\n${chunks.join('\n;\n')}\n;\n${postBoot}\n})();\n</script>\n`;
   });
   try {
     const avatarBuf = fs.readFileSync(path.join(CODE_ROOT, 'assets', 'author-avatar.jpg'));
     const dataUri = `data:image/jpeg;base64,${avatarBuf.toString('base64')}`;
     outHtml = outHtml.replace(/\/author-avatar\.jpg(?:\?[^"'\s)]*)?/g, dataUri);
   } catch {}
-  try {
-    const qrLightBuf = fs.readFileSync(path.join(CODE_ROOT, 'assets', 'feedback-qq-group-qr-light.jpg'));
-    const qrLightUri = `data:image/jpeg;base64,${qrLightBuf.toString('base64')}`;
-    outHtml = outHtml.replace(/\/feedback-qq-qr-light\.jpg(?:\?[^"'\s)]*)?/g, qrLightUri);
-  } catch {}
-  try {
-    const qrBuf = fs.readFileSync(path.join(CODE_ROOT, 'assets', 'feedback-qq-group-qr.jpg'));
-    const qrUri = `data:image/jpeg;base64,${qrBuf.toString('base64')}`;
-    outHtml = outHtml.replace(/\/feedback-qq-qr\.jpg(?:\?[^"'\s)]*)?/g, qrUri);
-  } catch {}
+  // 反馈交流群二维码改由 /api/console/asset?name=feedback-qr-light|feedback-qr-dark 按需懒加载，节省 ~84 KB 首屏内联体积
+  const placeholderSvg = 'data:image/svg+xml,%3Csvg%20xmlns=%27http://www.w3.org/2000/svg%27/%3E';
+  outHtml = outHtml.replace(/src="\/feedback-qq-qr-light\.jpg(?:\?[^"]*)?"/g, `src="${placeholderSvg}" data-cat-lazy-asset="feedback-qr-light"`);
+  outHtml = outHtml.replace(/src="\/feedback-qq-qr\.jpg(?:\?[^"]*)?"/g, `src="${placeholderSvg}" data-cat-lazy-asset="feedback-qr-dark"`);
   cachedMcpHtmlKey = cacheKey;
   cachedMcpHtmlBody = outHtml;
   return outHtml;
@@ -988,12 +1324,16 @@ export async function forwardToLocalBridge({ reqPath, method = 'GET', rawBody })
     } catch {
       json = { ok: res.ok, raw: text };
     }
+    if (cleanPath.startsWith('api/restart') || cleanPath.startsWith('api/system/update-apply')) {
+      hasClaimedCurrentBridge = false;
+    }
     return {
       ok: res.ok,
       status: res.status,
       json,
     };
   } catch (err) {
+    hasClaimedCurrentBridge = false;
     return {
       ok: false,
       status: 502,
@@ -1147,12 +1487,24 @@ async function openExternalBrowserConsole({ clientHandlesOpen = false } = {}) {
 
 let uiHashStatSig = '';
 let uiHashCachedVal = '';
+let uiHashLastCheckedAt = 0;
+const UI_HASH_STAT_TTL_MS = 1500;
 
-export function getConsoleUiHash() {
+export function getConsoleUiHash({ force = false } = {}) {
+  const now = Date.now();
+  if (!force && uiHashCachedVal && (now - uiHashLastCheckedAt) < UI_HASH_STAT_TTL_MS) {
+    return uiHashCachedVal;
+  }
   try {
     const trackedFiles = [path.join(CODE_ROOT, 'public', 'console.html')];
     const mcpAppPath = path.join(CODE_ROOT, 'src', 'mcp-console-app.js');
     if (fs.existsSync(mcpAppPath)) trackedFiles.push(mcpAppPath);
+    const partialsDir = path.join(CODE_ROOT, 'public', 'partials');
+    if (fs.existsSync(partialsDir)) {
+      for (const name of fs.readdirSync(partialsDir).filter((f) => f.endsWith('.html')).sort()) {
+        trackedFiles.push(path.join(partialsDir, name));
+      }
+    }
     const stylesDir = path.join(CODE_ROOT, 'public', 'styles');
     if (fs.existsSync(stylesDir)) {
       for (const name of fs.readdirSync(stylesDir).filter((f) => f.endsWith('.css')).sort()) {
@@ -1171,6 +1523,7 @@ export function getConsoleUiHash() {
       sigParts.push(`${fp}:${st.mtimeMs}:${st.size}`);
     }
     const nextSig = sigParts.join('|');
+    uiHashLastCheckedAt = now;
     if (uiHashCachedVal && nextSig === uiHashStatSig) {
       return uiHashCachedVal;
     }
@@ -1291,7 +1644,6 @@ export function createConsoleMcpServer() {
         'com.google.antigravity/ui': {
           entrypoints: [
             { type: 'global', title: 'AGY哈基米控制台' },
-            { type: 'aux_pane', title: 'AGY哈基米控制台' },
           ],
         },
       },
@@ -1340,16 +1692,7 @@ export function createConsoleMcpServer() {
     },
     withTrackedRpc(async ({ path: reqPath, method, body }) => {
       const res = await forwardToLocalBridgeLatest({ reqPath, method, rawBody: body });
-      const serialized = JSON.stringify(res);
-      return {
-        content: [{
-          type: 'text',
-          text: serialized.length > 65536
-            ? JSON.stringify({ ok: Boolean(res?.ok), status: res?.status ?? 200, _via: 'structuredContent' })
-            : serialized,
-        }],
-        structuredContent: res,
-      };
+      return guardMcpProxyToolPayload(res);
     }),
   );
 
@@ -1373,8 +1716,14 @@ export function createConsoleMcpServer() {
         version: getPluginVersion(),
         html,
       };
+      const serialized = JSON.stringify(res);
       return {
-        content: [{ type: 'text', text: JSON.stringify(res) }],
+        content: [{
+          type: 'text',
+          text: serialized.length > 65536
+            ? JSON.stringify({ ok: true, uiHash: res.uiHash, version: res.version, _via: 'structuredContent' })
+            : serialized,
+        }],
         structuredContent: res,
       };
     }),
@@ -1458,18 +1807,17 @@ export function createConsoleMcpServer() {
   return server;
 }
 
-const isMain = process.argv[1] && !IS_HOT_IMPORT && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
-if (isMain) {
+if (IS_MAIN_CONSOLE_MCP) {
   const server = createConsoleMcpServer();
   await server.connect(new StdioServerTransport());
   const exitOnStdioClose = () => process.exit(0);
   process.stdin?.on?.('end', exitOnStdioClose);
   process.stdin?.on?.('close', exitOnStdioClose);
 
-  // 客户端启动时延迟 2 秒做一次后台桥接自检保活（若 Sidecar 已拉起则直接复用，否则自动兜底启动）
+  // 客户端启动/重载插件时协同自检桥接：若由 Sidecar 刚完成重启则直接挂载，若为无 Sidecar / 仅 MCP 重载则自动热重启旧 bridge.js
   setTimeout(() => {
-    void ensureBridgeRunning().catch(() => {});
-  }, 2000).unref?.();
+    void ensureBridgeRunning({ reloadOnOwnerChange: true }).catch(() => {});
+  }, 800).unref?.();
 
   // 版本漂移空闲自愈：在线热更新后，活跃面板先通过 buildLatestMcpConsoleHtml 热加载磁盘最新桥接代码，
   // 待面板关闭/切走或宿主旧管道静默 >= 12s 后主动触发宿主刷新并干净退出，杜绝老 PID 跨版本长期滞留。

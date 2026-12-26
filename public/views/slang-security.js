@@ -1,120 +1,3 @@
-// 只在页面加载/保存成功后填充输入框（避免自动刷新覆盖用户正在编辑的值）
-async function loadSocialForm() {
-  try {
-    const s = await api('/api/social');
-    const c = s.config;
-    document.getElementById('sTrigger').value = c.triggerProbability;
-    document.getElementById('sCheckMin').value = Math.round((c.activeCheckMinMs || 0) / 1000);
-    document.getElementById('sCheckMax').value = Math.round((c.activeCheckMaxMs || 0) / 1000);
-    document.getElementById('sActiveDelayMin').value = Math.round((c.activeReplyDelayMinMs || 0) / 1000);
-    document.getElementById('sActiveDelayMax').value = Math.round((c.activeReplyDelayMaxMs || 0) / 1000);
-    document.getElementById('sActiveDurationEnabled').checked = c.activeDurationEnabled !== false;
-    document.getElementById('sActiveDurationMin').value = Math.round((c.activeDurationMinMs || 0) / 60000);
-    document.getElementById('sActiveDurationMax').value = Math.round((c.activeDurationMaxMs || 0) / 60000);
-    document.getElementById('sIdleWindow').value = Math.round((c.idleWindowMs || 0) / 60000);
-    document.getElementById('sIdleRetry').value = c.idleRetryProbability;
-    document.getElementById('sIdleWait').value = Math.round((c.idleRetryWaitMs || 0) / 60000);
-    document.getElementById('sSkipProb').value = c.skipProbability ?? 0.15;
-    document.getElementById('sSurrenderProb').value = c.surrenderProbability ?? 0.08;
-    document.getElementById('sContextWindow').value = c.contextWindow;
-    document.getElementById('sMaxChars').value = c.maxReplyChars ?? 500;
-    document.getElementById('sBurstEnabled').checked = c.burstEnabled !== false;
-    document.getElementById('sBurstIntervalMin').value = c.burstIntervalMinMs ?? 1000;
-    document.getElementById('sBurstIntervalMax').value = c.burstIntervalMaxMs ?? 3000;
-    document.getElementById('sLongGapProb').value = c.longGapProbability ?? 0.1;
-    document.getElementById('sLongGapMin').value = c.longGapMinMs ?? 2500;
-    document.getElementById('sLongGapMax').value = c.longGapMaxMs ?? 5000;
-    document.getElementById('sKeywords').value = (c.mustReplyKeywords || []).join(', ');
-    document.getElementById('sProactiveEnabled').checked = c.proactiveEnabled === true;
-    document.getElementById('sProactiveIdle').value = Math.round((c.proactiveIdleThresholdMs || 0) / 60000);
-    document.getElementById('sProactiveCheckMin').value = Math.round((c.proactiveCheckMinMs || 0) / 60000);
-    document.getElementById('sProactiveCheckMax').value = Math.round((c.proactiveCheckMaxMs || 0) / 60000);
-    document.getElementById('sProactiveProb').value = c.proactiveProbability;
-  } catch {}
-}
-
-// 每 3 秒只刷新状态徽章/摘要缓冲，不碰输入框
-async function refreshSocialStatus() {
-  try {
-    const s = await api('/api/social');
-    const buff = Object.entries(s.pendingSummaries || {}).map(([k, n]) => k + ':' + n).join('  ') || '无';
-    const phaseLabel = { idle: '观望', active: '活跃', probing: '试探', exiting: '退场中' };
-    const phaseClass = { idle: 'pill g', active: 'pill b', probing: 'pill r', exiting: 'pill' };
-    const stateEntries = Object.entries(s.states || {});
-    const sel = document.getElementById('sStateKey');
-    const nextSig = stateEntries.map(([k]) => k).join('\n');
-    if (sel && sel.dataset.optSig !== nextSig) {
-      const prevSel = sel.value;
-      sel.innerHTML = '<option value="">选择会话</option>';
-      for (const [k] of stateEntries) {
-        const opt = document.createElement('option');
-        opt.value = k;
-        opt.textContent = k;
-        sel.appendChild(opt);
-      }
-      sel.dataset.optSig = nextSig;
-      if (prevSel && [...sel.options].some(o => o.value === prevSel)) sel.value = prevSel;
-    }
-    let html = '摘要缓冲: ' + esc(buff) + '<br>状态:';
-    if (!stateEntries.length) html += ' 暂无（发过消息的群会显示状态）';
-    for (const [k, v] of stateEntries) {
-      html += ` <span class="${phaseClass[v.phase] || 'pill'}">${esc(k)} · ${phaseLabel[v.phase] || esc(v.phase)}</span>`;
-    }
-    document.getElementById('socialStatus').innerHTML = html;
-  } catch {}
-}
-
-document.getElementById('socialSave').addEventListener('click', async () => {
-  const n = (id) => Number(document.getElementById(id).value);
-  const r = await api('/api/social', 'POST', {
-    triggerProbability: Math.min(1, Math.max(0, n('sTrigger'))),
-    activeCheckMinMs: Math.max(5, n('sCheckMin')) * 1000,
-    activeCheckMaxMs: Math.max(5, n('sCheckMax')) * 1000,
-    activeReplyDelayMinMs: Math.max(0, n('sActiveDelayMin')) * 1000,
-    activeReplyDelayMaxMs: Math.max(0, n('sActiveDelayMax')) * 1000,
-    activeDurationEnabled: document.getElementById('sActiveDurationEnabled').checked,
-    activeDurationMinMs: Math.max(1, n('sActiveDurationMin')) * 60000,
-    activeDurationMaxMs: Math.max(1, n('sActiveDurationMax')) * 60000,
-    idleWindowMs: Math.max(1, n('sIdleWindow')) * 60000,
-    idleRetryProbability: Math.min(1, Math.max(0, n('sIdleRetry'))),
-    idleRetryWaitMs: Math.max(1, n('sIdleWait')) * 60000,
-    skipProbability: Math.min(1, Math.max(0, n('sSkipProb'))),
-    surrenderProbability: Math.min(1, Math.max(0, n('sSurrenderProb'))),
-    contextWindow: Math.min(100, Math.max(1, n('sContextWindow'))),
-    maxReplyChars: Math.max(1, n('sMaxChars')),
-    burstEnabled: document.getElementById('sBurstEnabled').checked,
-    burstIntervalMinMs: Math.max(0, n('sBurstIntervalMin')),
-    burstIntervalMaxMs: Math.max(0, n('sBurstIntervalMax')),
-    longGapProbability: Math.min(1, Math.max(0, n('sLongGapProb'))),
-    longGapMinMs: Math.max(0, n('sLongGapMin')),
-    longGapMaxMs: Math.max(0, n('sLongGapMax')),
-    mustReplyKeywords: document.getElementById('sKeywords').value.split(/[,，]/).map(x => x.trim()).filter(Boolean),
-    proactiveEnabled: document.getElementById('sProactiveEnabled').checked,
-    proactiveIdleThresholdMs: Math.max(1, n('sProactiveIdle')) * 60000,
-    proactiveCheckMinMs: Math.max(1, n('sProactiveCheckMin')) * 60000,
-    proactiveCheckMaxMs: Math.max(1, n('sProactiveCheckMax')) * 60000,
-    proactiveProbability: Math.min(1, Math.max(0, n('sProactiveProb')))
-  });
-  document.getElementById('socialMsg').textContent = r.ok ? '✅ 已保存' : ('❌ ' + (r.error || '失败'));
-  document.getElementById('socialMsg').className = r.ok ? 'meta ok' : 'meta err';
-  if (r.ok) { loadSocialForm(); refreshSocialStatus(); }
-});
-document.getElementById('socialFlush').addEventListener('click', async () => {
-  const r = await api('/api/social/flush', 'POST', {});
-  document.getElementById('socialMsg').textContent = r.ok ? '✅ 已触发摘要投喂' : ('❌ ' + (r.error || '失败'));
-  document.getElementById('socialMsg').className = r.ok ? 'meta ok' : 'meta err';
-});
-async function setSocialPhase(phase) {
-  const key = document.getElementById('sStateKey').value;
-  if (!key) { uiAlert('请先选择会话'); return; }
-  const r = await api('/api/social/state', 'POST', { key, phase });
-  document.getElementById('socialMsg').textContent = r.ok ? ('✅ 已设为' + (phase === 'active' ? '活跃' : '观望')) : ('❌ ' + (r.error || '失败'));
-  document.getElementById('socialMsg').className = r.ok ? 'meta ok' : 'meta err';
-  refreshSocialStatus();
-}
-document.getElementById('sStateActive').addEventListener('click', () => setSocialPhase('active'));
-document.getElementById('sStateIdle').addEventListener('click', () => setSocialPhase('idle'));
-
 let slangEntriesCache = [];
 let slangSelected = new Set();
 let slangActiveTab = 'candidate';
@@ -402,16 +285,39 @@ function renderSlangPanel(opts) {
       <td class="slang-col-actions"><div class="slang-actions">${actions.join('')}</div></td>
     </tr>`;
   }
-  box.innerHTML = html + '</tbody></table>';
+  withPreservedScroll(box, () => {
+    box.innerHTML = html + '</tbody></table>';
+  });
   updateSlangSelectAll(status);
+}
+
+var slangPacksCache = [];
+
+function renderSlangBuiltinPacks() {
+  const row = document.getElementById('slangBuiltinPackRow');
+  if (!row) return;
+  if (!Array.isArray(slangPacksCache) || !slangPacksCache.length) {
+    row.innerHTML = '<span class="meta">内置精选梗库加载中…</span>';
+    return;
+  }
+  const packIcon = '<svg class="lg-sf-ico" style="width:13px;height:13px;vertical-align:-2px;margin-right:4px" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>';
+  row.innerHTML = slangPacksCache.map((p) => {
+    const installed = Number(p.installedCount) || 0;
+    const total = Number(p.count) || 0;
+    const allIn = total > 0 && installed >= total;
+    const badge = allIn ? `已入库 ${total}` : `${installed}/${total} 条`;
+    return `<button type="button" class="small" data-slang-pack-id="${esc(p.id)}" title="${esc(p.description || '')}（示例：${esc((p.sampleTerms || []).join('、'))}）">${packIcon}${esc(p.name)} <span class="meta">(${esc(badge)})</span></button>`;
+  }).join('');
 }
 
 async function refreshSlang() {
   try {
     const r = await api('/api/slang');
     slangEntriesCache = r.entries || [];
+    if (Array.isArray(r.packs)) slangPacksCache = r.packs;
     __slangCacheEpoch += 1;
     __slangRenderedSig = { candidate: '', confirmed: '', rejected: '' };
+    renderSlangBuiltinPacks();
     renderSlangPanel({ force: true });
   } catch (e) {
     const box = document.getElementById('slangCandidateList');
@@ -595,6 +501,10 @@ document.getElementById('slangResearch').addEventListener('click', async () => {
 function loadSlangConfig() {
   api('/api/slang').then(r => {
     const c = r.config || {};
+    if (Array.isArray(r.packs)) {
+      slangPacksCache = r.packs;
+      renderSlangBuiltinPacks();
+    }
     document.getElementById('slangEnabled').checked = c.enabled === true;
     const autoExtEl = document.getElementById('slangAutoExtract');
     if (autoExtEl) autoExtEl.checked = c.autoExtract === true;
@@ -607,6 +517,8 @@ function loadSlangConfig() {
     document.getElementById('slangAutoResearch').checked = c.autoResearch === true;
     const autoConfirmEl = document.getElementById('slangAutoConfirm');
     if (autoConfirmEl) autoConfirmEl.checked = c.autoConfirm === true;
+    const onlineLookupEl = document.getElementById('slangOnlineLookup');
+    if (onlineLookupEl) onlineLookupEl.checked = c.onlineLookup !== false;
     if (typeof window.syncV2HubSlangCfg === 'function') window.syncV2HubSlangCfg(c);
     else if (typeof v2HubSlangCfg !== 'undefined') {
       v2HubSlangCfg = c;
@@ -627,11 +539,155 @@ document.getElementById('slangConfigSave').addEventListener('click', async () =>
     workspaceTitle: document.getElementById('slangWorkspaceTitle').value.trim(),
     autoResearch: document.getElementById('slangAutoResearch').checked,
     autoConfirm: document.getElementById('slangAutoConfirm')?.checked === true,
+    onlineLookup: document.getElementById('slangOnlineLookup') ? document.getElementById('slangOnlineLookup').checked : true,
   });
   const msg = document.getElementById('slangConfigMsg');
-  msg.textContent = r.ok ? '✅ 已保存' : ('❌ ' + (r.error || '失败'));
+  msg.textContent = r.ok ? '已保存黑话参数' : ('保存失败：' + (r.error || '未知错误'));
   msg.className = r.ok ? 'meta ok' : 'meta err';
   if (r.ok) loadSlangConfig();
+});
+
+async function runSlangPackImport(packId, btn) {
+  if (btn) btn.disabled = true;
+  try {
+    const r = await api('/api/slang/import', 'POST', { packId, autoEnableSlang: true });
+    if (!r || !r.ok) {
+      setSlangMsg('导入失败：' + (r?.error || '请稍后重试'), false);
+      return;
+    }
+    if (Array.isArray(r.packs)) slangPacksCache = r.packs;
+    const autoNote = r.autoEnabled ? '（已自动开启黑话注入）' : '';
+    setSlangMsg(`已导入${r.source || '精选梗库'}：新增 ${r.added || 0} 条，更新 ${r.updated || 0} 条，跳过已有 ${r.skippedDuplicate || 0} 条${autoNote}`, true);
+    setSlangTab('confirmed', { animate: false });
+    loadSlangConfig();
+    refreshSlang();
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+document.getElementById('slangBuiltinPackRow')?.addEventListener('click', (ev) => {
+  const btn = ev.target?.closest?.('[data-slang-pack-id]');
+  if (!btn) return;
+  runSlangPackImport(btn.dataset.slangPackId, btn);
+});
+
+document.getElementById('slangImportAllPacksBtn')?.addEventListener('click', (ev) => {
+  runSlangPackImport('all', ev.currentTarget);
+});
+
+document.getElementById('slangEnableFullAutoBtn')?.addEventListener('click', async (ev) => {
+  const btn = ev.currentTarget;
+  if (btn) btn.disabled = true;
+  try {
+    const r = await api('/api/slang/config', 'POST', {
+      enabled: true,
+      autoExtract: true,
+      autoResearch: true,
+      autoConfirm: true,
+      onlineLookup: true,
+      inferenceThresholds: [1, 3, 6],
+    });
+    setSlangMsg(r?.ok ? '已开启全自动学梗免审批 + 遇陌生梗自动联网秒查模式' : ('开启失败：' + (r?.error || '未知错误')), Boolean(r?.ok));
+    if (r?.ok) loadSlangConfig();
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+});
+
+async function handleOnlineSlangQuickLookup(saveDirectly, btn) {
+  const input = document.getElementById('slangOnlineLookupTerm');
+  const term = String(input?.value || '').trim();
+  if (!term) {
+    uiAlert('请先输入要联网查询的新梗或黑话词条');
+    return;
+  }
+  if (btn) btn.disabled = true;
+  setSlangMsg(`正在联网检索「${term}」的梗释义…`, true);
+  try {
+    const r = await api('/api/slang/lookup-online', 'POST', { term, save: saveDirectly });
+    if (!r || !r.ok) {
+      setSlangMsg(r?.error || '暂未检索到明确梗释义，可在下方手动添加', false);
+      return;
+    }
+    if (saveDirectly && r.saved) {
+      if (input) input.value = '';
+      setSlangMsg(`联网查梗成功：「${r.term}」已直接免审入库（${(r.suggestedMeaning || '').slice(0, 60)}）`, true);
+      setSlangTab('confirmed', { animate: false });
+      loadSlangConfig();
+      refreshSlang();
+    } else {
+      const cEl = document.getElementById('slangContent');
+      const mEl = document.getElementById('slangMeaning');
+      if (cEl) cEl.value = r.term || term;
+      if (mEl) mEl.value = r.suggestedMeaning || '';
+      setSlangMsg(`已检索到「${r.term}」参考释义并填入下方表单，可核对微调后点添加入库`, true);
+    }
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+document.getElementById('slangOnlineLookupSaveBtn')?.addEventListener('click', (ev) => {
+  handleOnlineSlangQuickLookup(true, ev.currentTarget);
+});
+document.getElementById('slangOnlineLookupPreviewBtn')?.addEventListener('click', (ev) => {
+  handleOnlineSlangQuickLookup(false, ev.currentTarget);
+});
+
+document.getElementById('slangBatchImportFile')?.addEventListener('change', (ev) => {
+  const file = ev.target?.files?.[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    const area = document.getElementById('slangBatchImportText');
+    if (area) area.value = String(reader.result || '');
+  };
+  reader.readAsText(file, 'utf-8');
+});
+
+document.getElementById('slangBatchImportSubmitBtn')?.addEventListener('click', async (ev) => {
+  const area = document.getElementById('slangBatchImportText');
+  const rawText = String(area?.value || '').trim();
+  if (!rawText) {
+    uiAlert('请先粘贴或选择要导入的梗库文本 / JSON 内容');
+    return;
+  }
+  const overwrite = document.getElementById('slangBatchImportOverwrite')?.checked === true;
+  const btn = ev.currentTarget;
+  if (btn) btn.disabled = true;
+  try {
+    const r = await api('/api/slang/import', 'POST', { rawText, overwrite, autoEnableSlang: true });
+    if (!r || !r.ok) {
+      setSlangMsg('批量导入失败：' + (r?.error || '未解析出有效词条'), false);
+      return;
+    }
+    if (area) area.value = '';
+    setSlangMsg(`批量导入完成：新增 ${r.added || 0} 条，更新 ${r.updated || 0} 条，跳过重复 ${r.skippedDuplicate || 0} 条`, true);
+    setSlangTab('confirmed', { animate: false });
+    loadSlangConfig();
+    refreshSlang();
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+});
+
+document.getElementById('slangExportJsonBtn')?.addEventListener('click', async () => {
+  const r = await api('/api/slang/export?status=confirmed');
+  if (!r || !r.ok) {
+    setSlangMsg('导出失败：' + (r?.error || '未知错误'), false);
+    return;
+  }
+  const blob = new Blob([JSON.stringify({ entries: r.entries || [] }, null, 2)], { type: 'application/json;charset=utf-8' });
+  const dlUrl = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = dlUrl;
+  a.download = `hakimi-slang-pack-${new Date().toISOString().slice(0, 10)}.json`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(dlUrl), 1500);
+  setSlangMsg(`已导出 ${r.count || 0} 条已确认梗词条 JSON`, true);
 });
 
 function loadSecurity() {
@@ -716,15 +772,15 @@ function renderRemoteTaskStatus(cfg, st) {
   if (prewarmBtn) prewarmBtn.disabled = !enabled;
 
   const readyModels = Array.isArray(st?.standbyModelsReady) ? st.standbyModelsReady : [];
-  const tasks = Array.isArray(st?.tasks) ? st.tasks : [];
+  const tasks = Array.isArray(st?.tasks) ? st.tasks.filter(Boolean) : [];
   const pendingDecs = Array.isArray(st?.pendingDecisions) ? st.pendingDecisions : [];
   const runningCnt = tasks.filter((t) => t && t.status === 'running').length;
 
   if (!enabled) {
-    badge.textContent = '物理已断电 · MCP 已卸载';
+    badge.textContent = '已关闭';
     badge.className = 'pill b';
   } else if (runningCnt > 0) {
-    badge.textContent = `运行中 ${runningCnt} · 待拍板 ${pendingDecs.length}`;
+    badge.textContent = `处理中 ${runningCnt} · 待确认 ${pendingDecs.length}`;
     badge.className = 'pill g';
   } else {
     badge.textContent = readyModels.length > 0
@@ -734,7 +790,7 @@ function renderRemoteTaskStatus(cfg, st) {
   }
 
   if (!enabled && tasks.length === 0) {
-    listEl.textContent = '当前处于物理关闭状态（入站 /agy · #agy 不拦截，备用池 0 占用，qq_remote_task 工具已从 MCP 卸载）。';
+    listEl.textContent = '远程任务已关闭。';
     return;
   }
   if (tasks.length === 0) {
@@ -743,23 +799,23 @@ function renderRemoteTaskStatus(cfg, st) {
   }
 
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+  const labels = { running: '执行中', completed: '已完成', cancelled: '已取消', interrupted: '已中断', failed: '失败' };
   const rowsHtml = tasks.slice(0, 8).map((t) => {
     const taintHtml = t.tainted
       ? `<span class="pill y" style="font-size:11px;padding:1px 6px" title="${esc((t.taintReasons || []).join(', '))}">污染保护 (${esc((t.taintReasons || []).slice(0, 2).join(','))})</span>`
-      : '<span class="meta">纯净私聊</span>';
-    const stPill = t.status === 'running'
-      ? '<span class="pill b" style="font-size:11px;padding:1px 6px">执行中</span>'
-      : (t.status === 'completed'
-        ? '<span class="pill g" style="font-size:11px;padding:1px 6px">已完成</span>'
-        : (t.status === 'cancelled'
-          ? '<span class="pill" style="font-size:11px;padding:1px 6px">已中止</span>'
-          : '<span class="pill r" style="font-size:11px;padding:1px 6px">失败</span>'));
+      : '';
+    const color = t.status === 'running' ? 'b' : t.status === 'completed' ? 'g' : t.status === 'failed' ? 'r' : '';
+    const stPill = `<span class="pill ${color}" style="font-size:11px;padding:1px 6px">${esc(t.phaseLabel || labels[t.status] || '未知')}</span>`;
+    const conversation = t.dialogId || t.rootTaskId || t.taskId;
+    const diagnostics = `内部任务 ${esc(t.taskId)} · 首轮 ${esc(t.rootTaskId || t.taskId)}`;
+    const subject = esc(String(t.subject || '').slice(0, 80));
+    const engine = [t.channel === 'account' ? '订阅' : t.channel, t.backend || t.standbySource].filter(Boolean).join(' · ');
     const stopBtn = t.status === 'running'
-      ? ` <button type="button" class="small is-subtle-danger" data-rt-cancel="${esc(t.taskId)}" style="padding:1px 7px;font-size:11.5px">中止</button>`
+      ? ` <button type="button" class="small is-subtle-danger" data-rt-cancel="${esc(t.taskId)}" data-rt-dialog="${esc(conversation)}" style="padding:1px 7px;font-size:11.5px">停止本轮</button>`
       : '';
     return `<div class="rt-task-row">`
-      + `<span style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap"><b>${esc(t.taskId)}</b> <span class="meta">[${esc(t.reportedModel || t.model)}]</span> <code>${esc(t.originKey)}</code> ${stPill} ${taintHtml}</span>`
-      + `<span>${esc(t.channel === 'api' ? 'Gemini API' : t.channel === 'account' ? '订阅' : '')} · ${esc(t.backend || t.standbySource || '—')}${stopBtn}</span>`
+      + `<span style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;overflow-wrap:anywhere"><b title="${diagnostics}">${esc(conversation)}</b> ${subject} ${stPill} ${taintHtml}</span>`
+      + `<span><code>${esc(t.originKey)}</code> [${esc(t.reportedModel || t.model)}] ${esc(engine)}${stopBtn}</span>`
       + `</div>`;
   }).join('');
   listEl.innerHTML = rowsHtml;
@@ -772,7 +828,7 @@ function renderRemoteTaskStatus(cfg, st) {
       const r = await api('/api/remote-task/cancel', 'POST', { taskId: tid });
       const msg = document.getElementById('rtSaveMsg');
       if (msg) {
-        msg.textContent = r.ok ? `已中止 ${tid}` : (r.error || '中止失败');
+        msg.textContent = r.ok ? `已停止 ${btn.getAttribute('data-rt-dialog') || tid} 的本轮任务` : (r.error || '中止失败');
         msg.className = r.ok ? 'meta ok' : 'meta err';
       }
       void loadRemoteTaskPanel({ fillForm: false });
@@ -786,10 +842,15 @@ function populateTaskModels(r) {
   const hint = document.getElementById('rtRouteHint');
   if (!select || !effort || !hint) return;
   const { catalog, selection, config } = r;
-  const ids = catalog ? (catalog.source === 'fallback' ? [] : catalog.ids) : ['pro', 'flash', 'flash_lite'];
-  const chosen = selection?.model || config.model;
-  select.replaceChildren(...ids.map(id => new Option(id, id)));
+  const ids = catalog ? (catalog.source === 'fallback' ? [] : [...new Set(catalog.ids)]) : ['pro', 'flash', 'flash_lite'];
+  const labels = new Map((r.availableModels || []).map(m => [m.id, m.name]));
+  const chosen = selection?.model || config.model || 'pro';
+  select.replaceChildren(...ids.map(id => {
+    const label = labels.get(id);
+    return new Option(label && label !== id ? `${label} (${id})` : id, id);
+  }));
   if (!ids.includes(chosen)) select.add(new Option(chosen + '（清单中不可用）', chosen), 0);
+  select.disabled = !ids.length;
   select.value = chosen;
   const suffix = /-(low|medium|high|xhigh|max)$/;
   function refreshEffort(initial) {
@@ -804,7 +865,7 @@ function populateTaskModels(r) {
     const available = suffix.test(model)
       ? levels.filter(level => ids.includes(family + '-' + level)) : ['', ...levels];
     effort.replaceChildren(...available.map(level => new Option(level || '模型默认', level)));
-    effort.value = model.match(suffix)?.[1] || (initial ? selection?.effort || '' : '');
+    effort.value = model.match(suffix)?.[1] || (initial ? selection?.effort || config.effort || '' : '');
     effort.disabled = !ids.includes(model) || !catalog;
   }
   select.onchange = () => refreshEffort(false);
@@ -815,19 +876,33 @@ function populateTaskModels(r) {
   const engine = r.backend === 'client-ls' ? '桌面客户端' : 'AGY CLI';
   hint.textContent = !catalog ? '仅使用订阅 · 桌面客户端'
     : !ids.length ? '未读取到可用的订阅模型，请检查 AGY 登录后重新加载。'
-    : !catalog.next ? '订阅通道冷却中，请稍后再派活。不会切换至 API。'
-    : '仅使用订阅 · ' + engine + '。订阅额度不足时停止任务，不会切换至 API。';
+    : !catalog.next ? '订阅通道冷却中，请稍后再派活。'
+    : '仅使用订阅 · ' + engine + '。订阅额度不足时停止任务。';
   for (const el of [document.getElementById('rtPrewarmBtn'), document.getElementById('rtBootPrewarm')?.closest('label')]) {
     if (el) el.hidden = Boolean(catalog && (catalog.next !== 'account' || r.backend !== 'client-ls'));
   }
 }
 
-async function loadRemoteTaskPanel({ fillForm = true } = {}) {
+let rtFormBaseline;
+function remoteTaskFormValues() {
+  const model = document.getElementById('rtModel');
+  return {
+    ...(!model || model.disabled ? {} : { model: model.value, effort: document.getElementById('rtEffort')?.value || '' }),
+    extraAllowedIds: (document.getElementById('rtExtraAllowedIds')?.value || '').trim(),
+    ackText: (document.getElementById('rtAckText')?.value || '').trim(),
+    resumeCount: Number(document.getElementById('rtResumeCount')?.value || 4),
+    allowWechat: document.getElementById('rtAllowWechat')?.checked === true,
+    streamFirstBubble: document.getElementById('rtStreamFirstBubble')?.checked !== false,
+    bootPrewarm: document.getElementById('rtBootPrewarm')?.checked !== false,
+  };
+}
+
+async function loadRemoteTaskPanel({ fillForm = true, refreshModels = false } = {}) {
   const enabledEl = document.getElementById('rtEnabled');
   if (!enabledEl) return;
   try {
     const r = await api('/api/remote-task/config');
-    if (!r || !r.ok) return;
+    if (!r?.ok) throw new Error(r?.error || '无法读取远程任务配置');
     const cfg = r.config || {};
     if (fillForm) {
       enabledEl.checked = cfg.enabled === true;
@@ -836,47 +911,73 @@ async function loadRemoteTaskPanel({ fillForm = true } = {}) {
       if (extraEl) extraEl.value = cfg.extraAllowedIds || '';
       const ackEl = document.getElementById('rtAckText');
       if (ackEl) ackEl.value = cfg.ackText || '';
+      const countEl = document.getElementById('rtResumeCount');
+      if (countEl) countEl.value = String(cfg.resumeCount ?? 4);
       const wxEl = document.getElementById('rtAllowWechat');
       if (wxEl) wxEl.checked = cfg.allowWechat === true;
       const streamEl = document.getElementById('rtStreamFirstBubble');
       if (streamEl) streamEl.checked = cfg.streamFirstBubble !== false;
       const prewarmEl = document.getElementById('rtBootPrewarm');
       if (prewarmEl) prewarmEl.checked = cfg.bootPrewarm !== false;
+      rtFormBaseline = remoteTaskFormValues();
+      enabledEl.disabled = false;
+      const saveBtn = document.getElementById('rtSaveBtn');
+      if (saveBtn) saveBtn.disabled = false;
+    } else if (refreshModels) {
+      const model = document.getElementById('rtModel');
+      const effort = document.getElementById('rtEffort');
+      const draft = model?.value && !model.disabled ? { model: model.value, effort: effort?.value } : r.selection;
+      populateTaskModels({ ...r, selection: draft });
     }
     renderRemoteTaskStatus({ ...cfg, model: r.selection?.model || cfg.model }, r.status || {});
-  } catch {}
+  } catch (err) {
+    const msg = document.getElementById('rtSaveMsg');
+    if (msg) { msg.textContent = err.message || '无法读取远程任务配置'; msg.className = 'meta err'; }
+  }
 }
 window.loadRemoteTaskPanel = loadRemoteTaskPanel;
+// The main model picker may show a direct HTTP backend. Only use its refresh
+// signal, never its model IDs. Avoid probing AGY when this panel is hidden.
+window.updateRemoteTaskModelCatalog = () => {
+  if (!document.getElementById('section-remote-task')?.getClientRects?.().length
+    || !document.getElementById('rtModel')?.onchange) return;
+  return loadRemoteTaskPanel({ fillForm: false, refreshModels: true });
+};
 
 async function saveRemoteTaskConfig({ fromToggle = false } = {}) {
   const enabledEl = document.getElementById('rtEnabled');
-  if (!enabledEl) return;
+  if (!enabledEl || !rtFormBaseline) return;
+  // A late settings save must not implicitly re-enable tasks or restore a
+  // revoked administrator from a stale tab. Only send intentional changes.
+  const draft = remoteTaskFormValues();
+  const payload = fromToggle ? { enabled: enabledEl.checked } : {};
+  if (!fromToggle) {
+    for (const [field, value] of Object.entries(draft)) {
+      if (value !== rtFormBaseline[field]) payload[field] = value;
+    }
+    if ('model' in payload || 'effort' in payload) {
+      Object.assign(payload, { model: draft.model, effort: draft.effort });
+    }
+  }
   const msg = document.getElementById('rtSaveMsg');
+  if (!Object.keys(payload).length) {
+    if (msg) { msg.textContent = '配置没有变化。'; msg.className = 'meta'; }
+    return;
+  }
   if (msg) {
     msg.textContent = fromToggle
-      ? (enabledEl.checked ? '正在开启并热挂载 MCP…' : '正在物理断电并卸载 MCP…')
+      ? (enabledEl.checked ? '正在开启远程任务…' : '正在停止任务并清理会话…')
       : '保存中…';
     msg.className = 'meta';
   }
-  const payload = {
-    enabled: enabledEl.checked,
-    model: document.getElementById('rtModel')?.value || '',
-    effort: document.getElementById('rtEffort')?.value || '',
-    extraAllowedIds: (document.getElementById('rtExtraAllowedIds')?.value || '').trim(),
-    ackText: (document.getElementById('rtAckText')?.value || '').trim(),
-    allowWechat: document.getElementById('rtAllowWechat')?.checked === true,
-    streamFirstBubble: document.getElementById('rtStreamFirstBubble')?.checked !== false,
-    bootPrewarm: document.getElementById('rtBootPrewarm')?.checked !== false,
-  };
   let r;
-  try { r = await api('/api/remote-task/config', 'POST', fromToggle ? { enabled: payload.enabled } : payload); }
+  try { r = await api('/api/remote-task/config', 'POST', payload); }
   catch (err) { r = { ok: false, error: err.message }; }
   if (!r.ok && fromToggle) enabledEl.checked = !enabledEl.checked;
   if (msg) {
     if (r.ok) {
-      msg.textContent = r.config?.enabled
-        ? `✅ 已开启远程派活${r.mcpRefreshed ? '（客户端 MCP 已热挂载）' : ''}`
-        : `✅ 已物理关闭并断电清理${r.mcpRefreshed ? '（客户端 MCP 已热卸载）' : ''}`;
+      msg.textContent = !fromToggle ? '已保存远程任务配置。'
+        : r.config?.enabled ? '已开启远程任务。' : '已关闭远程任务。';
       msg.className = 'meta ok';
     } else {
       msg.textContent = '❌ ' + (r.error || '保存失败');
@@ -884,8 +985,9 @@ async function saveRemoteTaskConfig({ fromToggle = false } = {}) {
     }
   }
   if (r.ok) {
-    if (fromToggle) await loadRemoteTaskPanel();
-    else renderRemoteTaskStatus(r.config, r.status || {});
+    if (!fromToggle) Object.assign(rtFormBaseline, payload);
+    enabledEl.checked = r.config?.enabled === true;
+    renderRemoteTaskStatus(r.config, r.status || {});
   }
 }
 
@@ -1191,20 +1293,22 @@ document.getElementById('jrClearHandledBtn')?.addEventListener('click', async ()
 // Presentation layer: keep every existing control mounted so drafts and API contracts survive navigation.
 const consolePages = {
   onboarding: ['机器人接入', '三步接入 OneBot，在反重力里开始养猫。', '配置 OneBot v11 连接方式与推理引擎。'],
+  wechat: ['微信接入', '微信与 QQ 并行在线，共享人格与记忆。', '独立配置并启停桌面微信并发通道、监听名单与跨端记忆互通。'],
+  telegram: ['Telegram 接入', '管理 Telegram Bot 和会话。', '设置白名单、语音和发言频率，查看最近会话。'],
+  discord: ['Discord 接入', '管理 Discord Bot 和会话。', '设置白名单、语音和发言频率，查看最近会话。'],
   bilibili: ['B站接入', '扫码连上哔哩哔哩，陪你一起看片聊天。', '扫码绑定 B 站账号，开启视频读取与私信评论。'],
   douyin: ['刷抖音', '在专用浏览器里自己刷抖音、看画面、写日报。', '打开专用浏览器自主浏览，并生成兴趣与日报。'],
   ncm: ['网易云接入', '独立小号扫码一起听歌，高潮试听按 Song ID 零重耗缓存。', '扫码绑定网易云小号，同步一起听房间、滚动歌词与听感卡片。'],
   overview: ['运行总览', '让每一次连接，都自然发生。', '实时查看 OneBot 网关、推理引擎与会话状态。'],
   live: ['实时围观', '所思所行，尽收眼底。', '实时查看模型思考流、工具调用，支持随时插话。'],
-  sessions: ['群聊与白名单', '一处管理允许发言的群/好友与实时对话上下文。', '管理允许发言的群和好友，查看上下文水位。'],
+  sessions: ['群聊与权限', '一处管理允许发言的群/好友与安全边界。', '管理允许发言的群和好友、查看上下文水位与访问权限。'],
   persona: ['猫猫形象', '赋予伙伴独特灵魂与声音。', '配置猫猫的角色设定、语音声线、表情包颜文字，日常心情作息及各群说话画风。'],
   memory: ['长期记忆', '记住每一份默契，也守住边界。', '查看群友画像、事实偏好记录与离线睡眠整理。'],
   'social-v2': ['发言模式', '自主参与，恰到好处。', '一键切换聊天节奏预设，按需开关触发与工具。'],
-  'social-v1': ['一代仿真', '为自然对话，设定合适的节奏。', '调整一代仿真参与概率、周期与分条发送。'],
   slang: ['黑话词库', '读懂群聊里的，言外之意。', '审核与维护群聊黑话，控制候选词自动学习。'],
   usage: ['令牌与花费', '每一次思考，都算得清楚。', '按会话与单轮统计 Token 消耗及估算花费。'],
   access: ['访问与安全', '明确边界，安心连接。', '管理允许对话范围、管理员 QQ 与访问令牌。'],
-  operations: ['调试与运维', '让桥接，始终井然有序。', '发送测试消息、管理扩展插件与桥接维护。'],
+  operations: ['设置与维护', '让桥接，始终井然有序。', '执行环境体检、在线升级、开发者开关与扩展维护。'],
   market: ['插件商店', '按需扩展，即装即用。', '浏览并一键安装热插拔扩展插件，管理插件胶囊与索引源。'],
   reference: ['工具参考', '每一种能力，都清晰可见。', '查看提供给猫猫的全部内置工具与用途说明。']
 };

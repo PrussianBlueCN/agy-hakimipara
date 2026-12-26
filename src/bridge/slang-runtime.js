@@ -4,18 +4,29 @@ import { unwrap } from '../turn-collector.js';
 import { truncateText } from '../md-to-plain.js';
 import {
   saveSlang,
-  upsertSlangEntry,
+  applySlangExtractionBatch,
+  selectSlangExtractionHints,
   applySlangReactionFeedback,
   buildSlangContext,
   selectConfirmedSlangForPrompt,
   buildExtractionPrompt,
+  normalizeSlangExtractMinMessages,
   parseExtractionJson,
   normalizeSlangScope,
   slangScopeVisible,
+  shouldReinferSlangEntry,
+  parseInlineSlangTeaching,
+  upsertSlangEntry,
   SLANG_STATUS,
+  SLANG_KIND,
   SLANG_MAX_ENTRIES,
 } from '../slang-learner.js';
+import { HIGH_RISK_SLANG_RE } from '../slang-packs.js';
+import { SENSITIVE_RE } from '../sensitive.js';
+import { createSlangVectorIndex } from '../slang-vector-index.js';
+import { createMemeWikiStore } from '../meme-wiki-store.js';
 import { evaluateSlangReaction } from '../turn-micro-tactics.js';
+import { isOnDemandPromptProfile, resolvePromptProfileFromConfig } from '../prompt-profile.js';
 
 export function createSlangRuntime({
   STATE_DIR,
@@ -44,12 +55,20 @@ export function createSlangRuntime({
   canonicalV2Key,
   getSocialV2State,
   maybeQueueSlangResearch,
+  semanticAux = null,
   readJsonSafe,
   atomicWriteJson,
   log,
 }) {
   let slangTaskChain = Promise.resolve();
   let nextLearnerWaiterId = 0;
+  const slangVectorIndex = createSlangVectorIndex({ stateDir: STATE_DIR, getCfg, semanticAux });
+  let memeWikiStore = null;
+  try {
+    memeWikiStore = createMemeWikiStore({ stateDir: STATE_DIR || '', lazyFile: true });
+  } catch (error) {
+    log?.('初始化离线梗百科底库失败（已降级跳过）:', error?.message ?? error);
+  }
 
   function saveSlangStore() {
     if (!getSlangStoreWritable()) {
@@ -61,6 +80,9 @@ export function createSlangRuntime({
       if (result?.dropped > 0) {
         setSlangEntries(result.entries);
         log(`黑话库超过 ${SLANG_MAX_ENTRIES} 条上限，已按「已确认优先」丢弃 ${result.dropped} 条最不活跃的词条`);
+      }
+      if (semanticAux && getCfg()?.semanticAux?.embeddingEnabled === true) {
+        void slangVectorIndex.syncMissingSlangEmbeddings(getSlangEntries(), { maxPerRun: 30 }).catch(() => {});
       }
     } catch (error) {
       log('保存黑话库失败:', error?.message ?? error);
@@ -140,9 +162,10 @@ export function createSlangRuntime({
     return createdId;
   }
 
-  function waitLearnerTurn(sessionId, timeoutMs = 120000) {
+  function waitLearnerTurn(sessionId, timeoutMs = 120000, opts = undefined) {
     let cancelFn = () => {};
     const waiterId = ++nextLearnerWaiterId;
+    const onDelta = typeof opts?.onDelta === 'function' ? opts.onDelta : null;
     const promise = new Promise((resolve, reject) => {
       const removeWaiter = (targetId) => {
         const arr = learnerWaiters.get(sessionId) ?? [];
@@ -154,7 +177,7 @@ export function createSlangRuntime({
         removeWaiter(waiterId);
         reject(new Error(`等待学习会话 turn 超时(${timeoutMs}ms)`));
       }, timeoutMs);
-      const waiter = { waiterId, resolve, reject, timer };
+      const waiter = { waiterId, resolve, reject, timer, onDelta, _accumText: '' };
       const arr = learnerWaiters.get(sessionId) ?? [];
       arr.push(waiter);
       learnerWaiters.set(sessionId, arr);
@@ -167,15 +190,24 @@ export function createSlangRuntime({
     return Object.assign(promise, { cancel: cancelFn, waiterId });
   }
 
+  function discardExtractedSlangMessages(key, messages) {
+    const win = slangWindows.get(key) ?? [];
+    const cutoff = win.indexOf(messages.at(-1));
+    // The rolling window may already have evicted this batch while the model ran.
+    // In that case all remaining messages are newer; don't remove any of them.
+    if (cutoff >= 0) slangWindows.set(key, win.slice(cutoff + 1));
+  }
+
   async function runSlangExtraction(key) {
     const cfg = getCfg();
     const api = getApi();
     const isAgyBackend = getIsAgyBackend();
     if (cfg.slang?.enabled === false) return;
     if (!getDshReady()) return;
-    const messages = slangWindows.get(key) ?? [];
-    const min = Math.max(1, Number(cfg.slang?.extractMinMessages ?? 10));
-    if (messages.length < min) return;
+    const min = normalizeSlangExtractMinMessages(cfg.slang?.extractMinMessages);
+    const win = slangWindows.get(key) ?? [];
+    if (win.length < min) return;
+    const messages = win.slice(-Math.max(80, min));
 
     let sessionId;
     try {
@@ -185,7 +217,8 @@ export function createSlangRuntime({
       return;
     }
 
-    const promptText = buildExtractionPrompt(messages);
+    const scope = canonicalV2Key(key) || key;
+    const promptText = buildExtractionPrompt(messages, selectSlangExtractionHints(getSlangEntries(), scope, messages));
     try {
       const accepted = await api.sessions.prompt({
         sessionId, mode: 'queue', content: [{ type: 'text', text: promptText }],
@@ -199,42 +232,33 @@ export function createSlangRuntime({
       const items = parseExtractionJson(output);
       if (!items.length) {
         log(`黑话提取：${key} 未发现候选`);
-        const win = slangWindows.get(key) ?? [];
-        slangWindows.set(key, win.slice(messages.length));
+        discardExtractedSlangMessages(key, messages);
         return;
       }
-      let added = 0;
-      let updated = 0;
-      const researchCandidates = [];
       const thresholds = Array.isArray(cfg.slang?.inferenceThresholds) ? cfg.slang.inferenceThresholds.map(Number).filter(Boolean) : [2, 4, 8];
-      const minThreshold = thresholds.length ? Math.min(...thresholds) : 2;
-      const seenContents = new Set();
-      const slangEntries = getSlangEntries();
-      for (const item of items) {
-        if (seenContents.has(item.content)) continue;
-        seenContents.add(item.content);
-        const idx = Number(item.source_id) - 1;
-        const src = Number.isInteger(idx) && idx >= 0 && idx < messages.length ? messages[idx] : null;
-        const evidence = src ? [{ key, sender: src.sender, text: src.text, time: src.time }] : [];
-        const result = upsertSlangEntry(slangEntries, item.content, { evidence, countIncrement: 1, scope: canonicalV2Key(key) || 'global' });
-        if (result.created) added += 1; else updated += 1;
-        const noMeaningYet = !String(result.entry?.meaning || '').trim();
-        if (
-          result.entry
-          && result.entry.status === SLANG_STATUS.CANDIDATE
-          && noMeaningYet
-          && result.entry.count >= minThreshold
-          && result.entry.count > result.entry.lastInferenceCount
-        ) {
-          researchCandidates.push(result.entry);
+      const minThreshold = cfg.slang?.autoConfirm === true ? 1 : (thresholds.length ? Math.min(...thresholds) : 2);
+      const { added, updated, researchable } = applySlangExtractionBatch(getSlangEntries(), items, messages, scope);
+      const researchCandidates = researchable.filter((entry) => (
+        !String(entry.meaning || '').trim() && entry.count >= minThreshold && entry.count > entry.lastInferenceCount
+      ));
+      const queuedIds = new Set(researchCandidates.map((e) => e.id || e.content));
+      const reinferCandidates = [];
+      for (const entry of getSlangEntries() || []) {
+        if (!entry || !slangScopeVisible(entry.scope, scope)) continue;
+        const k = entry.id || entry.content;
+        if (queuedIds.has(k)) continue;
+        if (entry.count >= minThreshold && shouldReinferSlangEntry(entry)) {
+          reinferCandidates.push(entry);
+          queuedIds.add(k);
+          if (reinferCandidates.length >= 3) break;
         }
       }
-      const win = slangWindows.get(key) ?? [];
-      slangWindows.set(key, win.slice(messages.length));
-      saveSlangStore();
-      log(`黑话提取：${key} 新增 ${added} 条，更新 ${updated} 条`);
-      if (researchCandidates.length) {
-        maybeQueueSlangResearch(researchCandidates);
+      const allResearchCandidates = [...researchCandidates, ...reinferCandidates];
+      discardExtractedSlangMessages(key, messages);
+      if (added || updated) saveSlangStore();
+      log(`黑话提取：${key} 新增 ${added} 条，更新 ${updated} 条${reinferCandidates.length ? `，触发阶梯纠偏重修 ${reinferCandidates.length} 条` : ''}`);
+      if (allResearchCandidates.length) {
+        maybeQueueSlangResearch(allResearchCandidates);
       }
     } catch (error) {
       const errMsg = String(error?.message ?? error);
@@ -259,23 +283,74 @@ export function createSlangRuntime({
     const last = slangExtractionCooldowns.get(key) ?? 0;
     if (Date.now() - last < cooldown) return;
     const messages = slangWindows.get(key) ?? [];
-    const min = Math.max(1, Number(cfg.slang?.extractMinMessages ?? 30));
+    const min = normalizeSlangExtractMinMessages(cfg.slang?.extractMinMessages);
     if (messages.length < min) return;
     slangExtractionCooldowns.set(key, Date.now());
     queueSlangTask(() => runSlangExtraction(key));
   }
 
-  function feedSlangWindow(key, sender, plainContent) {
+  function tryCaptureInlineSlangTeaching(key, rawText, { sender = '', isOwner = false } = {}) {
+    const cfg = getCfg();
+    if (cfg.slang?.enabled === false) return { captured: false };
+    const parsed = parseInlineSlangTeaching(rawText);
+    const term = String(parsed?.content ?? parsed?.term ?? '').trim();
+    if (!parsed || !term) return { captured: false };
+    const combinedCheck = `${term} ${parsed.meaning || ''} ${parsed.replyHint || ''}`;
+    if (HIGH_RISK_SLANG_RE.test(combinedCheck) || SENSITIVE_RE.test(combinedCheck)) {
+      return { captured: false, blocked: true };
+    }
+    const scope = normalizeSlangScope(canonicalV2Key(key) || key);
+    const entries = getSlangEntries();
+    const evidenceText = truncateText(String(rawText || '').trim(), 200);
+    const existing = entries.find((e) => (
+      String(e?.content || '').trim().toLowerCase() === term.toLowerCase()
+      && normalizeSlangScope(e?.scope) === scope
+    ));
+    if (isOwner) {
+      const { entry } = upsertSlangEntry(entries, term, {
+        meaning: parsed.meaning,
+        usage: parsed.usage || '',
+        kind: parsed.kind || SLANG_KIND.TERM,
+        replyHint: parsed.replyHint || '',
+        status: SLANG_STATUS.CONFIRMED,
+        source: 'manual',
+        scope,
+        evidence: [{ text: evidenceText }],
+      });
+      saveSlangStore();
+      log?.(`[slang-teach] 主人现场教学已入库 (${scope}): ${term} (${parsed.kind})`);
+      return { captured: true, confirmed: true, entry };
+    }
+    if (existing && existing.status === SLANG_STATUS.CONFIRMED && existing.source === 'manual') {
+      return { captured: false, protected: true };
+    }
+    const { entry } = upsertSlangEntry(entries, term, {
+      meaning: existing?.meaning || parsed.meaning,
+      usage: existing?.usage || parsed.usage || '',
+      kind: existing?.kind || parsed.kind || SLANG_KIND.TERM,
+      replyHint: existing?.replyHint || parsed.replyHint || '',
+      status: existing?.status === SLANG_STATUS.CONFIRMED ? SLANG_STATUS.CONFIRMED : SLANG_STATUS.CANDIDATE,
+      source: existing?.source || 'ai',
+      scope,
+      evidence: [{ text: sender ? `${sender}: ${evidenceText}` : evidenceText }],
+    });
+    saveSlangStore();
+    return { captured: true, confirmed: false, entry };
+  }
+
+  function feedSlangWindow(key, sender, plainContent, opts = undefined) {
     const cfg = getCfg();
     if (cfg.slang?.enabled === false) return;
     if (!key || !plainContent || typeof plainContent !== 'string') return;
     const text = plainContent.trim();
     if (!text || text.startsWith('/')) return;
     if (/进入角色扮演|退出角色扮演|切换角色|设置角色|改角色|换角色|关闭角色扮演|开启角色扮演/.test(text)) return;
+    tryCaptureInlineSlangTeaching(key, text, { sender, isOwner: Boolean(opts?.isOwner) });
     if (!slangWindows.has(key)) slangWindows.set(key, []);
     const win = slangWindows.get(key);
     win.push({ sender: String(sender || '未知'), text: truncateText(text, 200), time: Date.now() });
-    if (win.length > 80) win.splice(0, win.length - 80);
+    const limit = Math.max(80, normalizeSlangExtractMinMessages(cfg.slang?.extractMinMessages));
+    if (win.length > limit) win.splice(0, win.length - limit);
     maybeQueueSlangExtraction(key);
   }
 
@@ -299,6 +374,8 @@ export function createSlangRuntime({
       usage: e?.usage ?? '',
       example: e?.example ?? '',
       risk: e?.risk ?? '',
+      kind: e?.kind === SLANG_KIND.CALL_RESPONSE ? SLANG_KIND.CALL_RESPONSE : SLANG_KIND.TERM,
+      replyHint: e?.replyHint ?? '',
       status: e?.status ?? SLANG_STATUS.CANDIDATE,
       source: e?.source ?? 'ai',
       count: Number(e?.count) || 0,
@@ -353,7 +430,7 @@ export function createSlangRuntime({
     if (content === q) return 5;
     if (content.startsWith(q)) return 4;
     if (content.includes(q)) return 3;
-    if (content.length >= 2 && q.includes(content)) return 2;
+    if (content.length >= 1 && q.includes(content)) return 2;
     if (meaning.includes(q) || usage.includes(q) || example.includes(q)) return 1;
     return 0;
   }
@@ -366,7 +443,7 @@ export function createSlangRuntime({
     );
     if (isExplicitSearch) {
       const q = String(opts.query ?? '').trim().toLowerCase();
-      const max = Math.max(1, Math.min(500, Number(opts.limit) || 200));
+      const max = Math.max(1, Math.min(2000, Number(opts.limit) || 200));
       return getSlangEntries()
         .map((e, idx) => ({ e, idx, score: scoreSlangQueryMatch(e, q) }))
         .filter(({ e, score }) => e && e.status === SLANG_STATUS.CONFIRMED && e.content && e.meaning && slangScopeVisible(e.scope, currentKey) && score > 0)
@@ -394,14 +471,33 @@ export function createSlangRuntime({
       parts.push(`【私聊媒体工具】key="${currentKey}"；【会话令牌】${st.agentToken}。查看或发送收藏表情时必须带上此 key 和 token；仅限当前管理员私聊。`);
     }
     if (cfg.slang?.enabled !== false) {
+      const matchOnly = opts?.matchOnly !== undefined
+        ? Boolean(opts.matchOnly)
+        : isOnDemandPromptProfile(resolvePromptProfileFromConfig(cfg));
       const hasExplicitCtx = Boolean(opts && typeof opts === 'object' && Object.prototype.hasOwnProperty.call(opts, 'contextQuery'));
-      const contextQuery = hasExplicitCtx ? String(opts.contextQuery ?? '') : String(promptText ?? '');
+      const contextQuery = hasExplicitCtx ? String(opts.contextQuery ?? '') : (matchOnly ? '' : String(promptText ?? ''));
+      const vectorScores = contextQuery ? slangVectorIndex.getSlangVectorScoresSync(contextQuery) : null;
+      if (contextQuery && !vectorScores && semanticAux && cfg.semanticAux?.embeddingEnabled === true) {
+        void slangVectorIndex.querySlangVectorScores(contextQuery).catch(() => {});
+      }
       const block = buildSlangContext(getSlangEntries(), cfg.slang?.injectMax ?? 8, currentKey, {
         contextQuery,
+        matchOnly,
+        ...(vectorScores ? { vectorScores } : {}),
         ...(opts && typeof opts === 'object' && typeof opts.rng === 'function' ? { rng: opts.rng } : {}),
         ...(opts && typeof opts === 'object' && opts.nowMs !== undefined ? { nowMs: opts.nowMs } : {}),
       });
       if (block) parts.push(block);
+      if (contextQuery && memeWikiStore) {
+        try {
+          const blockLower = String(block || '').toLowerCase();
+          const wikiHits = memeWikiStore.lookupMemeWiki(contextQuery, { limit: 2 })
+            .filter((item) => item?.term && !blockLower.includes(`「${String(item.term).toLowerCase()}」`));
+          if (wikiHits.length > 0) {
+            parts.push('【离线梗百科参考】\n' + wikiHits.map((item) => `- 「${item.term}」：${item.meaning}${item.usage ? `（用法：${item.usage}）` : ''}`).join('\n'));
+          }
+        } catch {}
+      }
     }
     return parts.join('\n\n') + '\n\n' + promptText;
   }
@@ -414,6 +510,7 @@ export function createSlangRuntime({
     waitLearnerTurn,
     runSlangExtraction,
     maybeQueueSlangExtraction,
+    tryCaptureInlineSlangTeaching,
     feedSlangWindow,
     allowSlangSubmit,
     publicSlangEntry,
@@ -421,5 +518,7 @@ export function createSlangRuntime({
     withSlangContext,
     recordSlangUsedOnSendV2,
     observeIncomingSlangReactionV2,
+    slangVectorIndex,
+    memeWikiStore,
   };
 }

@@ -1,11 +1,11 @@
 // node --test scripts/test-market-frontend.mjs
 // 加载实际的商店页面脚本。用可手动完成的请求/时钟模拟 MCP 和 HTTP 延迟，不启动真实插件。
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readConsoleViewSource } from './helpers/console-view-vm.mjs';
 import { test } from 'node:test';
 import vm from 'node:vm';
 
-const source = readFileSync(new URL('../public/views/market.js', import.meta.url), 'utf8');
+const source = readConsoleViewSource('market');
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 const list = (id) => ({ ok: true, extensions: [{ id }], list: [{ id }], updatesCount: 1 });
 
@@ -25,7 +25,7 @@ function harness() {
   };
   const ctx = {
     currentConsolePage: 'market',
-    document: { getElementById: (id) => elements[id], querySelector: () => null },
+    document: { getElementById: (id) => elements[id], querySelector: () => null, querySelectorAll: () => [] },
     setTimeout(fn, ms) {
       const handle = { fn, ms };
       timers.add(handle);
@@ -162,6 +162,24 @@ test('权限确认覆盖整个安装锁；阶段之间暂停轮询，取消时�
   assert.equal(ctx.marketBusy, false);
 });
 
+test('安装状态在无 CSS.escape 环境仍可更新；重复点击不会清除进行中的状态', async () => {
+  const { ctx, calls } = harness();
+  const progress = [];
+  const button = { classList: { toggle: (name, value) => progress.push([name, value]) }, setAttribute: (name, value) => progress.push([name, value]) };
+  const id = 'fixture-plugin';
+  ctx.document.querySelectorAll = selector => {
+    assert.equal(selector, '[data-mkt-install="fixture-plugin"]');
+    return [button];
+  };
+  const installing = ctx.installMarketExtension(id);
+  await ctx.installMarketExtension(id);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(progress, [['is-installing', true], ['aria-busy', 'true']]);
+  calls[0].resolve({ ok: false, error: '模拟失败' });
+  await installing;
+  assert.deepEqual(progress.slice(-2), [['is-installing', false], ['aria-busy', 'false']]);
+});
+
 test('等待卸载确认时不重复弹窗，也不能同时开始批量更新', async () => {
   const { ctx, calls, updateAll } = harness();
   let prompts = 0;
@@ -227,10 +245,15 @@ test('已安装页按 P95 展示诊断，手动刷新仅读取本地统计', asy
   ];
   const chatDiagnostics = { queued: 4, active: 1, completed: 8, dropped: 2, timeouts: 1, errors: 0,
     stages: [{ name: 'onMessage', count: 11, p50: 0.4, p95: 2.5 }] };
-  ctx.marketState = { list: [], stats: { diagnostics, chatDiagnostics } };
+  const hookDiagnostics = [{ id:'<hook>', hookHealth:{stages:[{ name:'onBeforeWake', count:10, p50:3, p95:77 }],
+    slowCount:3, timeouts:2, slowRetryAt:Date.now()+60000} }];
+  ctx.marketState = { list: [], stats: { diagnostics, chatDiagnostics, hookDiagnostics } };
   const button = {};
-  const panelInstalled = { querySelector: () => button };
+  const panelInstalled = { querySelector: selector => selector === '[data-refresh-diagnostics]' ? button : null, querySelectorAll: () => [] };
   ctx.renderMarketInstalledPanel({ panelInstalled });
+  assert.match(panelInstalled.innerHTML, /&lt;hook>/);
+  assert.match(panelInstalled.innerHTML, /唤醒前 3 \/ 77/);
+  assert.match(panelInstalled.innerHTML, /后台冷却剩余/);
   assert.match(panelInstalled.innerHTML, /宿主超时 2/);
   assert.match(panelInstalled.innerHTML, /共享宿主.*编曲工坊.*10.0 MiB · CPU 35 ms/s);
   assert.match(panelInstalled.innerHTML, /消息 0.4 \/ 2.5/);

@@ -8,6 +8,7 @@ import {
   AgyApiClient,
   AGY_BACKEND_MODES,
   AGY_EFFORT_OPTIONS,
+  buildAgyCliEnv,
   classifyUpstreamError,
   DEFAULT_AGY_MODEL,
   FALLBACK_AGY_MODELS,
@@ -226,6 +227,36 @@ async function test(name, fn) {
 
 try {
   console.log('Running agy-client & guard-hook offline tests...');
+
+  await test('only Windows background AGY processes opt out of CLI auto-updates', () => {
+    const key = 'AGY_CLI_DISABLE_AUTO_UPDATE';
+    const alias = key.toLowerCase();
+    const envFor = (platform, baseEnv, extra = {}) =>
+      buildAgyCliEnv({ platform, baseEnv, injectSystemProxy: false, ...extra });
+
+    // Normal non-isolated wake, with no pre-existing updater setting.
+    const clean = Object.freeze({ KEEP_ME: 'yes' });
+    assert.equal(envFor('win32', clean)[key], 'true');
+    assert.equal(envFor('linux', clean)[key], undefined);
+    const parent = Object.freeze({ [key]: 'false', [alias]: '0', KEEP_ME: 'yes' });
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-win-wake-'));
+    try {
+      const scoped = envFor('win32', parent, { botAgyHome: home, boundKey: 'group:test' });
+      assert.equal(scoped[key], 'true');
+      assert.equal(scoped[alias], undefined);
+      assert.equal(scoped.KEEP_ME, 'yes');
+      assert.equal(scoped.AGY_HOME, home);
+      assert.equal(scoped.QQ_BRIDGE_SELF_KEY, 'group:test');
+      for (const platform of ['linux', 'darwin']) {
+        const untouched = envFor(platform, parent);
+        assert.equal(untouched[key], 'false');
+        assert.equal(untouched[alias], '0');
+      }
+      assert.equal(parent[key], 'false'); // no effect on terminals or future manual updates
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
+    }
+  });
 
   await test('exports & parseAgyModelsOutput', async () => {
     assert.deepEqual(AGY_EFFORT_OPTIONS, ['low', 'medium', 'high', 'xhigh']);
@@ -656,6 +687,7 @@ try {
       { name: 'mcp_agy-hakimipara_onebot_qq_status', args: {} },
       { name: 'call_mcp_tool', args: { ServerName: 'github', ToolName: 'list_issues' } },
       { name: 'invoke_subagent', args: { TypeName: 'research', Role: 'Scout', Prompt: 'hi' } },
+      { name: 'webview_browser', args: { intention: 'Inspect local page', script: 'await page.goto("http://127.0.0.1:5000")' } },
       { name: 'exit_plan_mode', args: { plan: 'ok' } },
     ]) {
       assert.deepEqual(
@@ -708,6 +740,14 @@ try {
       evaluateClientHook({
         conversationId: 'user-coding-conv-999',
         cwd: 'D:\\my-coding-project',
+        toolCall: { name: 'webview_browser', args: { intention: 'Inspect local page', script: '' } },
+      }, [mockDataDir]),
+      { decision: 'ask' }
+    );
+    assert.deepEqual(
+      evaluateClientHook({
+        conversationId: 'user-coding-conv-999',
+        cwd: 'D:\\my-coding-project',
         toolCall: { name: 'run_command', args: { CommandLine: 'npm test' } },
       }, [mockDataDir]),
       { decision: 'ask' }
@@ -729,14 +769,30 @@ try {
       }, [mockDataDir]).decision,
       'deny'
     );
+    assert.equal(
+      evaluateClientHook({
+        conversationId: 'cat-conv-uuid-1',
+        cwd: 'D:\\my-coding-project',
+        toolCall: { name: 'webview_browser', args: { intention: 'Inspect local page', script: '' } },
+      }, [mockDataDir]).decision,
+      'deny'
+    );
 
-    // 3. First-turn cat prompt with SANDBOX_PROMPT_MARKER -> blocks run_command even before registry read!
+    // 3. First-turn cat prompt with SANDBOX_PROMPT_MARKER -> blocks run_command & webview_browser even before registry read!
     const markerShell = evaluateClientHook({
       conversationId: 'brand-new-cat-conv',
       lastUserInput: `${SANDBOX_PROMPT_MARKER}\n群消息测试`,
       toolCall: { name: 'run_command', args: { CommandLine: 'dir' } },
     }, [mockDataDir]);
     assert.equal(markerShell.decision, 'deny');
+    assert.equal(
+      evaluateClientHook({
+        conversationId: 'brand-new-cat-conv',
+        lastUserInput: `${SANDBOX_PROMPT_MARKER}\n群消息测试`,
+        toolCall: { name: 'webview_browser', args: { intention: 'Inspect local page', script: '' } },
+      }, [mockDataDir]).decision,
+      'deny'
+    );
 
     // 4. Registered cat conversation calling agy-hakimipara_onebot -> allowed!
     const catMcp = evaluateClientHook({
@@ -2829,5 +2885,5 @@ process.stdin.on('end', () => {
 
   console.log(`\nAll ${passed} agy-client tests passed!`);
 } finally {
-  fs.rmSync(tmpDir, { recursive: true, force: true });
+  fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
 }

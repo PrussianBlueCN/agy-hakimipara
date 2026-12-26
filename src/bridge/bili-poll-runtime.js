@@ -1,6 +1,8 @@
+import { safeFetchBuffer } from '../safe-fetch.js';
+import { sniffImage } from '../media-normalize.js';
 import fs from 'node:fs';
 import path from 'node:path';
-import { normalizeBiliConfig } from '../bili-client.js';
+import { findBiliMemberBindingByMid, normalizeBiliConfig } from '../bili-client.js';
 import { loadStickerStore, findSticker } from '../sticker-lib.js';
 import { sanitizeUntrustedText } from '../qq-model-view.js';
 
@@ -11,6 +13,7 @@ export function createBiliPollRuntime({
   getCfg,
   biliRuntime,
   biliClient,
+  fetchSticker = safeFetchBuffer,
   getStickerEntries,
   mergeLocalStickersIntoLibrary,
   getVisibleStickerEntries,
@@ -42,7 +45,7 @@ export function createBiliPollRuntime({
     return [...new Set([c.ownerMid, ...c.allowMids].filter(Boolean))];
   }
 
-  function resolveBiliStickerFilePath(stickerId) {
+  async function resolveBiliStickerFilePath(stickerId) {
     const id = String(stickerId || '').trim();
     if (!id) return '';
     const stickerEntries = getStickerEntries();
@@ -68,6 +71,17 @@ export function createBiliPollRuntime({
             return cand;
           }
         } catch {}
+      }
+    } else if (url) {
+      try {
+        const { buffer } = await fetchSticker(url, 8 * 1024 * 1024, {
+          allowPorts: [80, 443],
+          allowHostname: host => /(?:^|\.)(?:qq\.com|qpic\.cn|qlogo\.cn|gtimg\.cn)$/i.test(host),
+        });
+        const info = sniffImage(buffer);
+        if (info?.width > 0 && info.height > 0 && info.width * info.height <= 16_000_000) return buffer;
+      } catch {
+        // Signed CDN URLs must never appear in logs or API errors.
       }
     }
     return '';
@@ -98,6 +112,7 @@ export function createBiliPollRuntime({
       }
 
       if (dms.length > 0) {
+        await biliClient.cacheDmPictures?.(dms);
         const byMid = new Map();
         for (const dm of dms) {
           const list = byMid.get(dm.talkerMid) || [];
@@ -106,8 +121,13 @@ export function createBiliPollRuntime({
         }
         for (const [mid, list] of byMid.entries()) {
           const isOwner = Boolean(bCfg.ownerMid && mid === bCfg.ownerMid);
-          const speakerLabel = isOwner ? `${bCfg.ownerName || '主人'} (UID:${mid})` : `B站白名单好友 (UID:${mid})`;
-          const msgLines = list.map((m) => `[${m.timeText || '刚刚'}] ${speakerLabel}：${sanitizeUntrustedText(m.text)}${m.imageUrl ? ` (图片: ${m.imageUrl})` : ''}`).join('\n');
+          const boundMember = !isOwner ? findBiliMemberBindingByMid(bCfg, mid) : null;
+          const speakerLabel = isOwner
+            ? `${bCfg.ownerName || '主人'} (UID:${mid})`
+            : (boundMember
+              ? `B站白名单好友·${boundMember.platform === 'wechat' ? '微信' : 'QQ'}群「${boundMember.groupName || boundMember.groupId}」群友「${boundMember.nickname || boundMember.userId}」(UID:${mid})`
+              : `B站白名单好友 (UID:${mid})`);
+          const msgLines = list.map((m) => `[${m.timeText || '刚刚'}] ${speakerLabel}：${sanitizeUntrustedText(m.text)}${m.localImagePath ? ` (图片：read_file(Path=${JSON.stringify(m.localImagePath)}))` : m.imageUrl ? ` (图片未缓存)` : ''}`).join('\n');
           log(`[bili] 收到来自 UID:${mid} 的 ${list.length} 条新 B 站私信，正在唤醒哈基米响应`);
           appendActivity(`B站私信 收到 UID:${mid} (${list.length} 条)：${list[list.length - 1].text.slice(0, 60)}`);
 
@@ -120,14 +140,21 @@ export function createBiliPollRuntime({
                 ? `请结合你的人格设定自然回应，直接调用工具 \`bili_send_dm\`（参数 \`toMid="${mid}"\`，可选附带 \`stickerId\` 发送表情包）将回复发回对方 B 站私信；如果对方发了 BV 视频号或分享卡片，你可以先调 \`bili_read_video\` 读懂视频内容与热评再聊！你的纯文本输出不会自动发出，务必通过 \`bili_send_dm\` 发送。`
                 : '当前控制台已关闭私信发送开关，请仅阅读理解，不要尝试发送。'),
           ].join('\n\n');
-          await dispatchBiliWakePrompt(`bili-dm:${mid}`, prompt);
+          // Only a real inbound DM batch may authorize an external reply.
+          await dispatchBiliWakePrompt(`bili-dm:${mid}`, prompt, {
+            ...(bCfg.allowSendDm ? { incomingDmMid: mid } : {}),
+          });
         }
       }
 
       if (mentions.length > 0) {
         for (const item of mentions) {
           const isOwner = Boolean(bCfg.ownerMid && item.mid === bCfg.ownerMid);
-          const who = `${sanitizeUntrustedText(item.uname || '用户')}${isOwner ? `（${bCfg.ownerName || '主人'}）` : ''} (UID:${item.mid})`;
+          const boundCommenter = !isOwner ? findBiliMemberBindingByMid(bCfg, item.mid) : null;
+          const boundTag = boundCommenter
+            ? `（已绑定${boundCommenter.platform === 'wechat' ? '微信' : 'QQ'}群「${boundCommenter.groupName || boundCommenter.groupId}」群友「${boundCommenter.nickname || boundCommenter.userId}」）`
+            : '';
+          const who = `${sanitizeUntrustedText(item.uname || '用户')}${isOwner ? `（${bCfg.ownerName || '主人'}）` : boundTag} (UID:${item.mid})`;
           log(`[bili] 收到 B 站收件箱(${item.kind}) 来自 ${item.mid}: ${item.content.slice(0, 50)}`);
           appendActivity(`B站通知(${item.kind}) UID:${item.mid}：${item.content.slice(0, 60)}`);
 

@@ -83,3 +83,44 @@ export function shapeFor(aspect) {
   const orientation = {'1:1':'square','9:16':'vertical','3:4':'portrait','16:9':'landscape','4:3':'landscape'};
   return aspect + ' ' + orientation[aspect];
 }
+
+function referenceIds(values) {
+  return Array.isArray(values)
+    ? values.map(value => String(value ?? '').trim()).filter(Boolean)
+    : [];
+}
+
+// Resolve all per-request choices before acquiring any image quota or fetching attachments.
+export function resolveStudioRequest(body, { provider, promptText, kind, conversation }) {
+  const at = String(body.atUserId ?? '').trim();
+  const reply = String(body.replyToMessageId ?? '').trim();
+  if (reply && !/^-?[1-9]\d*$/.test(reply)) invalid('replyToMessageId 必须为非零整数。');
+  if (at && !/^\d+$/.test(at)) invalid('atUserId 必须为 QQ 号。');
+  if (promptText.length > 3000) invalid('画面描述不得超过 3000 字。');
+
+  const recent = Array.isArray(conversation?.recentMessages) ? conversation.recentMessages : [];
+  const instruction = requestText(body, conversation?.unread) || requestText(body, recent);
+  let options;
+  if (provider === 'flow') {
+    options = qqFlowOptions(body, instruction);
+  } else {
+    if (body.fallback !== undefined && typeof body.fallback !== 'boolean') invalid('fallback 必须为布尔值。');
+    if ((body.model && body.model !== 'auto') || (body.resolution && body.resolution !== 'auto')) {
+      invalid('当前工作室未启用 Google Flow，无法指定 Flow 模型或分辨率。');
+    }
+    options = { shape: shapeFor(normalizeShape(body.aspect || body.shape)), fallback: body.fallback };
+  }
+
+  // Do not let another group member's latest comment select this drawing's references.
+  let context = instruction;
+  if (!context && kind === 'private' && body.requestMessageId == null) {
+    context = recent.filter(m => m && !m.isSelf && !m.recalled)
+      .slice(-3).map(m => m.plain ?? m.text).join('\n');
+  }
+  return {
+    options, hasAt: Boolean(at),
+    referenceMessageIds: referenceIds(body.referenceMessageIds).slice(0, 3),
+    referenceTagIds: referenceIds(body.referenceTagIds),
+    referenceText: [promptText, context].filter(Boolean).join('\n'),
+  };
+}

@@ -12,15 +12,31 @@
   var simpleFlag = null;
   var styleMode = null;
   var bgPrefsRaw = null;
+  var opticsRaw = null;
   var sidebarMode = null;
   try {
     saved = localStorage.getItem('agy-hakimipara-theme');
     simpleFlag = localStorage.getItem('agy-hakimipara-simple-mode');
     styleMode = localStorage.getItem('agy-hakimipara-style-mode');
     bgPrefsRaw = localStorage.getItem('agy-hakimipara-bg-prefs');
+    opticsRaw = localStorage.getItem('agy-hakimi-optics');
     sidebarMode = localStorage.getItem('agy-hakimipara-sidebar-mode');
+    var hiddenViewsRaw = localStorage.getItem('agy-hakimipara-hidden-views');
+    if (hiddenViewsRaw) {
+      var hv = JSON.parse(hiddenViewsRaw);
+      if (Array.isArray(hv) && hv.length) {
+        var st = document.createElement('style');
+        st.id = 'cat-prehide-sidebar-style';
+        st.textContent = hv
+          .filter(function (v) { return typeof v === 'string' && /^[a-z0-9:_-]{1,64}$/i.test(v); })
+          .map(function (v) { return 'html[data-prehide-sidebar="1"] #mainNav .nav-item[data-view="' + v + '"]{display:none!important}'; })
+          .join('');
+        document.head.appendChild(st);
+      }
+    }
   } catch (error) {}
   var root = document.documentElement;
+  root.dataset.prehideSidebar = '1';
   root.dataset.sidebarMode = sidebarMode === 'drawer' ? 'drawer' : 'list';
   var theme = (saved === 'dark' || saved === 'google-dark' || saved === 'google-frosted-dark') ? 'dark' : 'light';
   if (styleMode !== 'liquid' && styleMode !== 'frosted' && styleMode !== 'simple') {
@@ -55,6 +71,22 @@
       }
     } catch (e) {}
   }
+  if (opticsRaw) {
+    try {
+      var op = JSON.parse(opticsRaw);
+      if (op && typeof op === 'object') {
+        var opPct = Number.isFinite(Number(op.cardOpacity))
+          ? Math.max(10, Math.min(92, Math.round(Number(op.cardOpacity))))
+          : (Number.isFinite(Number(op.refract)) ? (Number(op.refract) < 1.33 ? 64 : (Number(op.refract) < 1.58 ? 38 : 22)) : 64);
+        var a = opPct / 100;
+        root.style.setProperty('--lg-surface-alpha', a.toFixed(3));
+        root.style.setProperty('--lg-surface-alpha-hi', Math.min(0.95, a + 0.04).toFixed(3));
+        root.style.setProperty('--lg-surface-alpha-lo', Math.max(0.06, a - 0.04).toFixed(3));
+        root.style.setProperty('--lg-surface-nested-alpha', Math.max(0.08, Math.min(0.62, a * 0.56)).toFixed(3));
+        root.style.setProperty('--lg-popover-alpha', Math.max(0.28, Math.min(0.94, a + 0.10)).toFixed(3));
+      }
+    } catch (e) {}
+  }
   try {
     if (
       window.__CAT_SIDECAR__ ||
@@ -71,7 +103,11 @@
 </script>
 <link rel="stylesheet" href="/styles/base.css">
 <link rel="stylesheet" href="/styles/components.css">
+<link rel="stylesheet" href="/styles/components-market-and-views.css">
+<link rel="stylesheet" href="/styles/components-sections.css">
 <link rel="stylesheet" href="/styles/liquid-glass.css">
+<link rel="stylesheet" href="/styles/liquid-glass-dark.css">
+<link rel="stylesheet" href="/styles/qzone-browse-history.css">
 <link rel="stylesheet" href="/styles/google-dark.css">
 </head>
 <body>
@@ -83,7 +119,7 @@
   <a class="skip-link" href="#mainContent">跳到主要内容</a>
   <aside class="sidebar" aria-label="控制台导航">
     <span class="lg-sidebar-lens" aria-hidden="true"></span>
-    <a href="#overview" class="brand"><span class="brand-avatar-wrap"><img src="/author-avatar.jpg?v=2" alt="陆嘉静" class="brand-avatar"></span><span class="brand-text-wrap"><span class="brand-title-row"><span class="brand-title">AGY哈基米控制台</span></span><span class="brand-sub-row"><span class="brand-ver-pill" id="brandVerBadge">v4.0.3</span><small id="brandSubtitle">客户端内置引擎工作台</small></span></span></a>
+    <a href="#overview" class="brand"><span class="brand-avatar-wrap"><img src="/author-avatar.jpg?v=2" alt="陆嘉静" class="brand-avatar"></span><span class="brand-text-wrap"><span class="brand-title-row"><span class="brand-title">AGY哈基米控制台</span></span><span class="brand-sub-row"><span class="brand-ver-pill" id="brandVerBadge">v4.8.1</span><small id="brandSubtitle">客户端内置引擎工作台</small></span></span></a>
     <div id="sidebarDrawerBar" class="sidebar-drawer-bar" role="tablist" aria-label="侧边栏模块抽屉" hidden>
       <button type="button" class="sidebar-drawer-tab is-active" data-drawer-module="daily" role="tab" aria-selected="true" aria-label="日常工作台" title="日常工作台">
         <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="1.6"/><rect x="14" y="3" width="7" height="5" rx="1.6"/><rect x="14" y="12" width="7" height="9" rx="1.6"/><rect x="3" y="16" width="7" height="5" rx="1.6"/></svg>
@@ -99,6 +135,10 @@
       </button>
       <button type="button" class="sidebar-drawer-tab" data-drawer-module="ops" role="tab" aria-selected="false" aria-label="管理与运维" title="管理与运维">
         <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 17l5.5-5L4 7"/><path d="M12.5 19H20"/></svg>
+        <span class="sidebar-drawer-dot" aria-hidden="true"></span>
+      </button>
+      <button type="button" class="sidebar-drawer-tab" data-drawer-module="installed" role="tab" aria-selected="false" aria-label="已安装插件" title="已安装插件" hidden>
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><path d="M14 17.5h7m-3.5-3.5v7" stroke-linecap="round"/></svg>
         <span class="sidebar-drawer-dot" aria-hidden="true"></span>
       </button>
     </div>
@@ -120,29 +160,34 @@
         <div class="nav-label"><span>聊天行为</span><span class="nav-label-count" hidden>2</span></div>
         <div class="nav-module-items">
           <button data-view="social-v2" class="nav-item"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/><path d="M18.5 15.5l.7 1.8 1.8.7-1.8.7-.7 1.8-.7-1.8-1.8-.7 1.8-.7z"/></svg></span>发言模式</button>
-          <button data-view="social-v1" class="nav-item" style="display:none"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/></svg></span>一代仿真<span class="nav-note">V1</span></button>
           <button data-view="slang" class="nav-item"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M2.5 4.5H8a4 4 0 0 1 4 4V21a3 3 0 0 0-3-3H2.5z"/><path d="M21.5 4.5H16a4 4 0 0 0-4 4V21a3 3 0 0 1 3-3h6.5z"/></svg></span>黑话词库</button>
         </div>
       </div>
       <div class="nav-module-group" data-nav-module="channels">
-        <div class="nav-label"><span>接入与频道</span><span class="nav-label-count" hidden>5</span></div>
+        <div class="nav-label"><span>接入与频道</span><span class="nav-label-count" hidden>8</span></div>
         <div class="nav-module-items">
           <button data-view="onboarding" class="nav-item"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M9 2.5v5M15 2.5v5"/><path d="M6 7.5h12v3.5a6 6 0 0 1-12 0z"/><path d="M12 17v4.5"/></svg></span>机器人接入<span class="nav-note" id="navOnebotBadge">向导</span></button>
-          <button data-view="sessions" class="nav-item"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 3l8 3v6c0 4.8-3.4 8-8 9-4.6-1-8-4.2-8-9V6z"/><path d="M9 12l2 2 4-4"/></svg></span>群聊与白名单</button>
+          <button data-view="sessions" class="nav-item"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 3l8 3v6c0 4.8-3.4 8-8 9-4.6-1-8-4.2-8-9V6z"/><path d="M9 12l2 2 4-4"/></svg></span>群聊与权限</button>
+          <button data-view="wechat" class="nav-item"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M21 14.5a2 2 0 0 1-2 2H8l-5 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></span>微信接入<span class="nav-note" id="navWechatBadge">未连</span></button>
+          <button data-view="telegram" class="nav-item"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><path d="M3 11 21 4l-4 16-6-5-3 3 1-5 8-6-10 6z"/></svg></span>Telegram 接入</button>
+          <button data-view="discord" class="nav-item"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><path d="M8 5 5 6Q2 11 2 17l5 2 2-2m7-12 3 1q3 5 3 11l-5 2-2-2M7 6q5-2 10 0M6 16q6 3 12 0M8 12h1m6 0h1"/></svg></span>Discord 接入</button>
           <button data-view="bilibili" class="nav-item"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="3" y="6.5" width="18" height="13" rx="2.6"/><path d="M8 2.5l4 4 4-4"/><path d="M9 12v2M15 12v2"/></svg></span>B站接入<span class="nav-note" id="navBiliBadge">扫码</span></button>
           <button data-view="douyin" class="nav-item"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M9 18a4 4 0 1 1-4-4V7a1 1 0 0 1 1-1h3v10a4 4 0 0 1 0 2z"/><path d="M9 6c1.6 3.5 4.2 5.2 8 5.5v3.3c-3.1-.1-5.6-1-8-2.6"/></svg></span>刷抖音<span class="nav-note" id="navDouyinBadge">空闲</span></button>
           <button data-view="ncm" class="nav-item"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3.2"/><path d="M12 6.2a5.8 5.8 0 0 1 5.8 5.8"/></svg></span>网易云接入<span class="nav-note" id="navNcmBadge">扫码</span></button>
         </div>
       </div>
       <div class="nav-module-group" data-nav-module="ops">
-        <div class="nav-label"><span>管理与运维</span><span class="nav-label-count" hidden>4</span></div>
+        <div class="nav-label"><span>管理与运维</span><span class="nav-label-count" hidden>3</span></div>
         <div class="nav-module-items">
           <button data-view="market" class="nav-item"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="3.5" y="3.5" width="7" height="7" rx="1.6"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.6"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.6"/><path d="M17 14v6M14 17h6"/></svg></span>插件商店<span class="nav-note" id="marketBadgeCount" hidden>0</span></button>
           <button data-view="usage" class="nav-item"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M3 20.5h18"/><path d="M6.5 16.5v-5M11.5 16.5V6M16.5 16.5v-3M21 16.5V9"/></svg></span>令牌与花费</button>
-          <button data-view="access" class="nav-item"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="4.5" y="10.5" width="15" height="10" rx="2.2"/><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3"/></svg></span>访问与安全</button>
-          <button data-view="operations" class="nav-item"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M4 17l5.5-5L4 7"/><path d="M12.5 19H20"/></svg></span>调试与运维</button>
+          <button data-view="operations" class="nav-item"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M4 17l5.5-5L4 7"/><path d="M12.5 19H20"/></svg></span>设置与维护</button>
           <button data-view="reference" class="nav-item" style="display:none"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="9"/><path d="M12 11v5.5M12 7.6v.1"/></svg></span>工具参考</button>
         </div>
+      </div>
+      <div class="nav-module-group" data-nav-module="installed" hidden>
+        <div class="nav-label"><span>已安装插件</span><span class="nav-label-count" hidden>0</span></div>
+        <div class="nav-module-items"></div>
       </div>
       <div class="nav-hidden-plugins" id="navHiddenPluginsGroup" hidden>
         <button type="button" class="nav-hidden-toggle" id="navHiddenPluginsToggle" aria-expanded="false" aria-controls="navHiddenPluginsList">
@@ -179,7 +224,7 @@
         <kbd class="search-kbd" aria-hidden="true">Ctrl K</kbd>
         <div id="searchResults" class="search-results" hidden></div>
       </div>
-      <div class="topbar-actions"><span class="status-badge" id="statusText" role="status">正在连接…</span><div class="lg-capsule-group" role="group" aria-label="版本与社区"><button id="openUpdaterBtn" class="update-pill-btn" type="button" title="检查 GitHub 在线更新与一键热升级"><span class="update-dot" id="updateBadgeDot" hidden></span><svg class="lg-sf-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m8.5 11.5 3.5-3.5 3.5 3.5M12 8v8"/></svg><span id="updateBtnLabel">v4.0.3</span></button><button id="openFeedbackBtn" class="icon-button" type="button" aria-label="加入官方反馈交流 QQ 群 (1139415109)" title="加入官方反馈交流 QQ 群 (1139415109)"><svg class="lg-sf-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></button></div><div class="lg-capsule-group" role="group" aria-label="外观与主题"><button id="simpleModeToggle" class="icon-button simple-mode-btn" type="button" aria-label="外观控制中心" aria-haspopup="dialog" aria-expanded="false" aria-controls="bgSettingsPopover" title="外观控制中心：主题、玻璃光学、侧栏与壁纸"><svg class="lg-sf-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="13.5" cy="6.5" r=".75" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".75" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".75" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".75" fill="currentColor"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.93 0 1.68-.75 1.68-1.68 0-.44-.17-.84-.44-1.14-.27-.29-.44-.68-.44-1.12 0-.93.75-1.68 1.68-1.68h2c3.04 0 5.52-2.48 5.52-5.52C22 5.96 17.52 2 12 2Z"/></svg></button><button id="themeToggle" class="icon-button" type="button" aria-label="切换深色模式" aria-pressed="false" title="切换深色 / 浅色主题"><svg class="lg-sf-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.5 14.5A8.5 8.5 0 0 1 9.5 3.5a8.5 8.5 0 1 0 11 11Z"/></svg></button></div><div class="lg-capsule-group" role="group" aria-label="窗口与服务"><button id="openExternalBrowser" class="icon-button" type="button" aria-label="在系统浏览器中全屏打开" title="在系统浏览器中免密全屏打开"><svg class="lg-sf-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8"/><path d="M12 3a13.5 13.5 0 0 1 0 18M12 3a13.5 13.5 0 0 0 0 18"/></svg></button><button id="refreshConsole" class="icon-button" type="button" aria-label="重启插件" title="重启插件"><svg class="lg-sf-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg></button></div></div>
+      <div class="topbar-actions"><span class="status-badge" id="statusText" role="status">正在连接…</span><div class="lg-capsule-group" role="group" aria-label="版本与社区"><button id="openUpdaterBtn" class="update-pill-btn" type="button" title="检查 GitHub 在线更新与一键热升级"><span class="update-dot" id="updateBadgeDot" hidden></span><svg class="lg-sf-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m8.5 11.5 3.5-3.5 3.5 3.5M12 8v8"/></svg><span id="updateBtnLabel">v4.8.1</span></button><button id="openFeedbackBtn" class="icon-button" type="button" aria-label="加入官方反馈交流 QQ 群 (1139415109)" title="加入官方反馈交流 QQ 群 (1139415109)"><svg class="lg-sf-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></button></div><div class="lg-capsule-group" role="group" aria-label="外观与主题"><button id="simpleModeToggle" class="icon-button simple-mode-btn" type="button" aria-label="外观控制中心" aria-haspopup="dialog" aria-expanded="false" aria-controls="bgSettingsPopover" title="外观控制中心：主题、玻璃光学、侧栏与壁纸"><svg class="lg-sf-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="13.5" cy="6.5" r=".75" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".75" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".75" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".75" fill="currentColor"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.93 0 1.68-.75 1.68-1.68 0-.44-.17-.84-.44-1.14-.27-.29-.44-.68-.44-1.12 0-.93.75-1.68 1.68-1.68h2c3.04 0 5.52-2.48 5.52-5.52C22 5.96 17.52 2 12 2Z"/></svg></button><button id="themeToggle" class="icon-button" type="button" aria-label="切换深色模式" aria-pressed="false" title="切换深色 / 浅色主题"><svg class="lg-sf-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.5 14.5A8.5 8.5 0 0 1 9.5 3.5a8.5 8.5 0 1 0 11 11Z"/></svg></button></div><div class="lg-capsule-group" role="group" aria-label="窗口与服务"><button id="openExternalBrowser" class="icon-button" type="button" aria-label="在系统浏览器中全屏打开" title="在系统浏览器中免密全屏打开"><svg class="lg-sf-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8"/><path d="M12 3a13.5 13.5 0 0 1 0 18M12 3a13.5 13.5 0 0 0 0 18"/></svg></button><button id="refreshConsole" class="icon-button" type="button" aria-label="重启插件" title="重启插件"><svg class="lg-sf-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg></button></div></div>
     </header>
     <main id="mainContent" tabindex="-1">
       <div class="page-heading"><div><h1 id="pageTitle">运行总览</h1><p id="pageDescription">实时查看 OneBot 网关、推理引擎与会话状态。</p></div></div>
@@ -312,10 +357,10 @@
         </div>
 
         <div class="lg-inset-box u-mt-10" style="padding:10px 12px">
-          <label for="localInstallPathInput" class="u-m-0" style="font-size:12px;font-weight:600">或从本机磁盘路径直接安装（免选文件 · 支持目录 / .zip / .mjs）</label>
+          <label for="localInstallPathInput" class="u-m-0" style="font-size:12px;font-weight:600">或从本机路径 / 未合并 PR 编号 / GitHub 链接一键试装</label>
           <div class="row u-mt-6" style="gap:8px;flex-wrap:wrap">
-            <input type="text" id="localInstallPathInput" data-no-autosave="1" class="u-flex-1-min220" placeholder="例如 ~/my-hakimi-plugin 或 /path/to/plugin.zip">
-            <button type="button" class="small primary" id="localInstallByPathBtn">从路径安装</button>
+            <input type="text" id="localInstallPathInput" data-no-autosave="1" class="u-flex-1-min220" placeholder="例如 pr:78、GitHub 仓库/Gist/.zip 直链 或 ~/my-hakimi-plugin">
+            <button type="button" class="small primary" id="localInstallByPathBtn">从路径 / 链接安装</button>
           </div>
         </div>
 
@@ -364,9 +409,15 @@
         </div>
         <div class="meta u-mt-4">自动完成静态权限扫描、敏感凭据脱敏审计、确定性 <code>.zip</code> 打包与 <code>index.json</code> 更新，无需本地配置 Git 命令行。</div>
 
+        <input type="file" id="modPubRawFileInput" data-no-autosave="1" accept=".zip,.mjs,.js,application/zip,text/javascript" hidden>
+        <input type="file" id="modPubRawDirInput" data-no-autosave="1" webkitdirectory directory multiple hidden>
         <div class="row u-mt-10" style="gap:8px;align-items:center;flex-wrap:wrap">
-          <label for="modPubPluginSelect" class="u-m-0" style="font-weight:600;font-size:12.5px">选择已安装插件：</label>
-          <select id="modPubPluginSelect" data-no-autosave="1" style="flex:1;min-width:220px"></select>
+          <label for="modPubPluginSelect" class="u-m-0" style="font-weight:600;font-size:12.5px">选择已装或直投包：</label>
+          <select id="modPubPluginSelect" data-no-autosave="1" style="flex:1;min-width:200px"></select>
+          <button type="button" class="small" id="modPubRawPickFileBtn" title="无需先安装到运行态，直接选 .zip 或 .mjs 投稿">免安装选 .zip/.mjs</button>
+          <button type="button" class="small" id="modPubRawPickDirBtn" title="无需先安装到运行态，直接选本地插件源码文件夹投稿">选文件夹</button>
+          <span class="pill g" id="modPubRawBadge" hidden></span>
+          <button type="button" class="small" id="modPubRawClearBtn" hidden>切回已装</button>
           <button type="button" class="small" id="modPubReinspectBtn">重新体检</button>
           <button type="button" class="small primary" id="modPubAutoFixBtn" hidden>一键补齐规范清单</button>
         </div>
@@ -428,7 +479,7 @@
             <div>
               <label for="modPubMode">提交方式</label>
               <select id="modPubMode" data-no-autosave="1">
-                <option value="pr">发起 Pull Request 投稿（自动 Fork · 通用推荐）</option>
+                <option value="pr">发起零冲突纯源码 PR 投稿（自动 Fork · 合并后自动打包上架）</option>
                 <option value="direct">维护者直推 mods-registry（仓库拥有者立即上架）</option>
               </select>
             </div>
@@ -440,6 +491,7 @@
               <span>记住 Token</span>
             </label>
             <button type="button" class="small" id="modPubVerifyBtn">验证账号</button>
+            <a id="modPubCreateTokenLink" href="https://github.com/settings/tokens/new?description=AGY-Hakimi-Mod-Publisher&scopes=public_repo" target="_blank" rel="noopener noreferrer" class="small apple-link-btn" title="打开 GitHub 并自动预填 public_repo 投稿权限">一键生成 Token ↗</a>
             <button type="button" class="small is-subtle-danger" id="modPubClearTokenBtn" hidden>清除已存</button>
           </div>
           <div class="meta u-mt-4" id="modPubAuthHint">本机加密保存（0600 权限）；支持 Classic Token (<code>public_repo</code>) 或 Fine-grained Token (Contents + Pull requests 写权限)。</div>
@@ -568,6 +620,12 @@
               <option value="">跟随全局默认</option>
             </select>
           </div>
+          <div class="lg-inset-row">
+            <label class="u-minw-110" for="sdModelSelect">专属模型覆写</label>
+            <select class="u-flex-1-min180" id="sdModelSelect">
+              <option value="">跟随全局默认</option>
+            </select>
+          </div>
           <div class="lg-inset-row" id="sdWakePresetWrap">
             <label class="u-minw-110" for="sdWakePresetSelect">群活跃度档位</label>
             <select class="u-flex-1-min180" id="sdWakePresetSelect" aria-label="本群活跃度设置">
@@ -610,6 +668,24 @@
           <button type="button" class="small is-subtle-danger" id="sdInitPromptClear">清空</button>
           <span class="meta" id="sdInitPromptMsg" role="status"></span>
         </div>
+      </div>
+
+      <div class="sess-drawer-card">
+        <div class="row" style="justify-content:space-between;align-items:center;margin:0 0 6px">
+          <h4 class="u-m-0">画风、记忆与功能速览</h4>
+          <div style="display:flex;gap:6px">
+            <button type="button" class="small" id="sdJumpStyleBtn">群画风</button>
+            <button type="button" class="small" id="sdJumpMemoryBtn">长期记忆</button>
+          </div>
+        </div>
+        <div class="meta u-mb-6" id="sdFeatureFlagsSummary">读取中…</div>
+        <div class="meta u-mb-6" id="sdGroupStyleSummary">暂无分群专属画风规则</div>
+        <div id="sdMemoryFacts" class="ops-mini-list"><span class="meta">读取记忆摘要中…</span></div>
+      </div>
+
+      <div class="sess-drawer-card">
+        <h4>最近拦截 / 决策轨迹</h4>
+        <div id="sdDecisionList" class="ops-mini-list"><span class="meta">近期无拦截或降级记录</span></div>
       </div>
 
       <div class="sess-drawer-card">
@@ -686,6 +762,14 @@
 
     <div class="cc-tile cc-sliders-panel">
       <div class="cc-vslider-group" id="ccLiquidSliders">
+        <div class="cc-vslider" data-cc-slider="1" title="统一调节液态玻璃全站面板、顶栏、侧栏与底栏 Dock 不透明度">
+          <div class="cc-vslider-track">
+            <div class="cc-vslider-fill"></div>
+            <input type="range" id="lgInOpacity" min="10" max="92" step="2" value="64" aria-label="液态玻璃面板不透明度">
+            <span class="cc-vslider-val" id="lgValOpacity">64%</span>
+          </div>
+          <span class="cc-vslider-name">不透</span>
+        </div>
         <div class="cc-vslider" data-cc-slider="1" title="调节全站玻璃雾度（从清亮水晶到温润柔雾）">
           <div class="cc-vslider-track">
             <div class="cc-vslider-fill"></div>
@@ -883,11 +967,11 @@
           <input type="checkbox" class="u-w-auto" id="wpModalMuteChk" checked>
           <span>静音播放</span>
         </label>
-        <label class="wp-foot-item wp-vol-wrap">
-          <span>音量</span>
-          <input type="range" class="lg-slider" id="wpVolumeRange" min="0" max="100" step="5" value="40">
+        <div class="wp-foot-item wp-vol-wrap">
+          <label for="wpVolumeRange">音量</label>
+          <input type="range" class="lg-slider" id="wpVolumeRange" min="0" max="100" step="5" value="40" style="width:112px">
           <strong id="wpVolumeVal">40%</strong>
-        </label>
+        </div>
         <label class="wp-foot-item">
           <input type="checkbox" class="u-w-auto" id="wpPauseHiddenChk" checked>
           <span>后台自动暂停省电</span>
@@ -913,27 +997,43 @@
   <div class="toast" id="consoleToast" role="status" hidden></div>
   <noscript><div class="connection-alert">控制台需要启用 JavaScript 才能加载状态及保存设置。</div></noscript>
 
+<template id="botChatStyles"><link rel="stylesheet" href="/styles/bot-chat.css"></template>
 <script src="/views/view-registry.js" defer></script>
   <script src="/views/poll-scheduler.js" defer></script>
+<script src="/views/store.js" defer></script>
 <script src="/views/core.js" defer></script>
 <script src="/views/persona.js" defer></script>
+<script src="/views/persona-soul-market.js" defer></script>
+<script src="/views/persona-companion-and-pet.js" defer></script>
+<script src="/views/external-reasoning.js" defer></script>
 <script src="/views/models.js" defer></script>
+<script src="/views/small-model-hub.js" defer></script>
 <script src="/views/sessions.js" defer></script>
 <script src="/views/social-v2.js" defer></script>
   <script src="/views/social-v2-proactive-and-groups.js" defer></script>
+  <script src="/views/social-v2-tts.js" defer></script>
+<script src="/views/qzone-browse-history.js" defer></script>
 <script src="/views/social-v2-addons.js" defer></script>
 <script src="/views/slang-security.js" defer></script>
 <script src="/views/overview-dashboard.js" defer></script>
+  <script src="/views/navigation-motion.js" defer></script>
   <script src="/views/router.js" defer></script>
+  <script src="/views/console-search.js" defer></script>
 <script src="/views/usage.js" defer></script>
 <script src="/views/live.js" defer></script>
 <script src="/views/onboarding.js" defer></script>
+<script src="/views/onboarding-presets-and-doctor.js" defer></script>
+<script src="/views/bot-chat.js" defer></script>
+  <script src="/views/onboarding-wechat.js" defer></script>
+<script src="/views/memory-growth.js" defer></script>
 <script src="/views/memory.js" defer></script>
   <script src="/views/memory-starmap.js" defer></script>
 <script src="/views/memory-audit-wiki.js" defer></script>
 <script src="/views/updater-shared.js" defer></script>
+  <script src="/views/whitelist-form.js" defer></script>
   <script src="/views/studio-and-shared-ops.js" defer></script>
 <script src="/views/market.js" defer></script>
+<script src="/views/market-publish.js" defer></script>
 <script src="/views/sticker-manager.js" defer></script>
 <script src="/views/bilibili.js" defer></script>
 <script src="/views/wallpaper-prism.js" defer></script>
@@ -941,8 +1041,10 @@
 <script src="/views/ncm.js" defer></script>
 <script src="/views/sidebar-nav-logic.js" defer></script>
 <script src="/views/sidebar-nav.js" defer></script>
+<script src="/views/sidebar-customizer.js" defer></script>
 <script src="/views/liquid-glass-optics.js" defer></script>
   <script src="/views/liquid-glass.js" defer></script>
   <script src="/views/liquid-glass-enhancers.js" defer></script>
+  <script src="/views/ops-hub.js" defer></script>
 </body>
 </html>

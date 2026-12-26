@@ -26,6 +26,15 @@ export const PROTECTED_LOCAL_FILES = new Set([
   'desktop/main.mjs',
 ]);
 
+export function weaveCdpMjs(src) {
+  let out = String(src || '');
+  out = out.replace(
+    /(?:export\s+)?const APP_DOCUMENT = `!!\(window\.__APP_CONFIG__ && document\.querySelector\('script\[src="\/main\.js"\]'\)\)`;/,
+    'export const APP_DOCUMENT = `!!(window.__APP_CONFIG__ && document.querySelector(\'script[src="/main.js"], script[src^="/main.js?"]\'))`;',
+  );
+  return out;
+}
+
 export function weaveSettingsMjs(src) {
   let out = String(src || '').replace(/\r\n/g, '\n');
   if (!out.includes('masterEnabled:')) {
@@ -641,26 +650,31 @@ async function handleAdminRequest(reqObj = {}) {
     /const checkUpdates = \(\) => \{ if \(settings\.value\.autoCheckUpdates\) updater\.check\(\{ auto: true \}\); \};/,
     'const checkUpdates = () => { if (!dormant && settings.value.autoCheckUpdates) updater.check({ auto: true }); };',
   );
-  out = out.replace(
-    /pollModel\(\)\.then\(pollQuota\);\s*(if \(settings\.value\.balance\.enabled\) pollBalance\(\);\s*)?monitor\.start\(\);\s*bridge\.start\(\);\s*panel\?\.start\(\)\.then\(port => \{\s*log\(`side pane on 127\.0\.0\.1:\$\{port\}`\);\s*\/\/[^\n]*\s*desktop\.port = port;\s*desktop\.token = panelToken;\s*desktop\.sync\(\);\s*placeHer\(\);\s*\}\)\.catch\(error => log\(`side pane unavailable: \$\{error\.message\}`\)\);\s*\/\/[^\n]*\s*timers\.push\(setInterval\(\(\) => \{[^\n]+\}, 10000\)\);/,
-    `if (!dormant) {
+  const wovenStartupBlock = `if (!dormant) {
   pollModel().then(pollQuota);
   if (settings.value.balance?.enabled && typeof pollBalance === 'function') pollBalance();
   monitor.start();
+}
+if (panel) {
+  panel.start().then(port => {
+    boundPanelPort = port;
+    log(\`side pane on 127.0.0.1:\${port}\${dormant ? ' (dormant: master switch off)' : ''}\`);
+    desktop.port = port;
+    desktop.token = panelToken;
+    if (!dormant) {
+      desktop.sync();
+      placeHer();
+      bridge.start();
+    } else {
+      syncSidecarManifest();
+    }
+  }).catch(error => {
+    log(\`side pane unavailable: \${error.message}\`);
+    if (!dormant) bridge.start();
+  });
+} else if (!dormant) {
   bridge.start();
 }
-panel?.start().then(port => {
-  boundPanelPort = port;
-  log(\`side pane on 127.0.0.1:\${port}\${dormant ? ' (dormant: master switch off)' : ''}\`);
-  desktop.port = port;
-  desktop.token = panelToken;
-  if (!dormant) {
-    desktop.sync();
-    placeHer();
-  } else {
-    syncSidecarManifest();
-  }
-}).catch(error => log(\`side pane unavailable: \${error.message}\`));
 timers.push(setInterval(() => {
   const bridgeMaster = readBridgePetMasterEnabled(bridgeStateDirs);
   if (typeof bridgeMaster === 'boolean' && bridgeMaster !== !dormant) {
@@ -675,8 +689,11 @@ timers.push(setInterval(() => {
   desktop.sync();
   if (desktop.status().installed !== before) placeHer();
   else syncSidecarManifest();
-}, 10000));`,
-  );
+}, 10000));`;
+  const legacyStartRe = /pollModel\(\)\.then\(pollQuota\);\s*(?:if \(settings\.value\.balance(?:\?)?\.enabled\) pollBalance\(\);\s*)?monitor\.start\(\);\s*bridge\.start\(\);\s*panel\?\.start\(\)\.then\(port => \{\s*(?:\/\/[^\n]*\s*)*log\(`side pane on 127\.0\.0\.1:\$\{port\}`\);\s*(?:\/\/[^\n]*\s*)*desktop\.port = port;\s*desktop\.token = panelToken;\s*desktop\.sync\(\);\s*placeHer\(\);\s*\}\)\.catch\(error => log\(`side pane unavailable: \$\{error\.message\}`\)\);\s*(?:\/\/[^\n]*\s*)*timers\.push\(setInterval\(\(\) => \{[^\n]+\}, 10000\)\);/;
+  const v0210StartRe = /pollModel\(\)\.then\(pollQuota\);\s*(?:if \(settings\.value\.balance(?:\?)?\.enabled\) pollBalance\(\);\s*)?monitor\.start\(\);\s*(?:\/\/[^\n]*\s*)*if \(panel\) \{\s*(?:\/\/[^\n]*\s*)*panel\.start\(\)\.then\(port => \{\s*(?:\/\/[^\n]*\s*)*log\(`side pane on 127\.0\.0\.1:\$\{port\}`\);\s*(?:\/\/[^\n]*\s*)*desktop\.port = port;\s*desktop\.token = panelToken;\s*desktop\.sync\(\);\s*placeHer\(\);\s*bridge\.start\(\);\s*\}\)\.catch\(error => \{\s*(?:\/\/[^\n]*\s*)*log\(`side pane unavailable: \$\{error\.message\}`\);\s*bridge\.start\(\);\s*\}\);\s*\} else \{\s*(?:\/\/[^\n]*\s*)*bridge\.start\(\);\s*\}\s*(?:\/\/[^\n]*\s*)*timers\.push\(setInterval\(\(\) => \{[^\n]+\}, 10000\)\);/;
+  if (v0210StartRe.test(out)) out = out.replace(v0210StartRe, wovenStartupBlock);
+  else out = out.replace(legacyStartRe, wovenStartupBlock);
   out = out.replace(
     /clearInterval\(keepAlive\);\s*monitor\.stop\(\);/,
     'clearInterval(keepAlive);\n  clearPetSidecarManifest(manifestDirs, process.pid);\n  monitor.stop();',
@@ -730,6 +747,7 @@ export async function verifySandboxIntegrity(sandboxRoot) {
   const stylesSrc = readFileSync(join(sandboxRoot, 'sidecars', 'pet', 'renderer', 'styles.js'), 'utf8');
   const requiredContracts = [
     [mainSrc.includes('handleAdminRequest') && mainSrc.includes('recordPetTurnToCatMemory') && mainSrc.includes('readBridgePetMasterEnabled'), 'main.mjs interop hooks missing'],
+    [mainSrc.includes('boundPanelPort = port') && mainSrc.includes('syncSidecarManifest()'), 'main.mjs startup panel port / sidecar manifest hook missing'],
     [!(/\bruntimeDir:\s*desktopRuntimeDir,\s*legacyRuntimeDir\s*,/.test(mainSrc)), 'main.mjs contains unbound legacyRuntimeDir shorthand'],
     [petSrc.includes('willReadFrequently') && petSrc.includes('lastStageLeft'), 'pet.js single-canvas anti-artifact patch missing'],
     [stylesSrc.includes('hagemiPopoverSpringIn') && stylesSrc.includes('data-home="desktop"'), 'styles.js Liquid Glass contract missing'],

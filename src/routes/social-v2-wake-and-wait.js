@@ -1,3 +1,6 @@
+import { recordReplySuccess } from '../reply-completion.js';
+import { sessionSendConfig, normalizeOwnerSendLimits } from '../send-limits.js';
+import { imageLimitDefaults, validImageLimit } from '../image-send-limits.js';
 import {
   MAX_CUSTOM_PRESETS,
   VALID_SOCIAL_V2_PRESETS,
@@ -23,7 +26,9 @@ import { buildAssistantStickerRecord, prepareOutboundV2Messages, raceAutoVoiceWi
  */
 import path from 'node:path';
 import { normalizeAffectionConfig } from '../affection-system.js';
+import { syncLiveFfmpegPathFromDisk } from '../voice-core.js';
 import { normalizeTrpgConfig } from '../trpg-dice.js';
+import { normalizeTabletopConfig } from '../tabletop-games.js';
 import { normalizeFactCheckConfig } from '../fact-check.js';
 import { normalizeMaxConcurrentTurns } from '../agy-client.js';
 import { resolveCodexBinary } from '../codex-imagegen.js';
@@ -59,6 +64,8 @@ import {
   stripKaomojiPlaceholders,
   stripKaomojiFromText,
 } from '../kaomoji-lib.js';
+import { DEFAULT_QQ_FACE_CONFIG, normalizeQqFaceConfig } from '../qq-faces.js';
+import { DEFAULT_LONG_MESSAGE_FOLD_CONFIG, normalizeLongMessageFoldConfig } from '../qq-model-view.js';
 import {
   parsePlatformKey,
   isPrivateSessionKey,
@@ -70,10 +77,17 @@ import {
   stripHiddenProactiveTags,
 } from '../owner-proactive.js';
 import {
+  DEFAULT_FRIEND_PROACTIVE_ITEM,
+  normalizeFriendProactiveKey,
+  normalizeFriendProactiveItem,
+  normalizeFriendProactiveConfigs,
+} from '../friend-proactive.js';
+import {
   DEFAULT_MUSIC_CONFIG,
   normalizeMusicConfig,
 } from '../music-client.js';
 import { normalizeIdentityLinks } from '../identity-links.js';
+import { normalizeLinkedGroupsConfigList } from '../memory/linked-groups.js';
 import { executeOneBotPoke, resolveGroupPokeTargetUid } from '../onebot-client.js';
 
 
@@ -86,11 +100,15 @@ export function createSocialV2WakeAndWaitRoutes(ctx) {
 
   const {
     VALID_SESSION_WAKE_PRESETS,
+    handleSocialV2CustomPresetRoute,
     CUSTOM_PRESET_V2_KEYS,
     SOCIAL_V2_SUB_OBJECTS,
     canonicalSessionKey,
+    resolveGroupWakeWriteKey,
     normalizeSessionHintOverridesMap,
     normalizeSessionWakeOverridesMap,
+    stripCustomTuningFromSessionWakeOverrides,
+    persistSessionWakeCustomTuning,
     parseTriStateHintValue,
     resolveEffectiveSessionHints,
     mergeBaseSocialV2,
@@ -105,6 +123,7 @@ export function createSocialV2WakeAndWaitRoutes(ctx) {
 
   return async function handleSocialV2WakeAndWaitRoutes(req, res, url, { readBody, sendJson }) {
     if (req.method === 'GET' && url.pathname === '/api/socialV2/config') {
+      syncLiveFfmpegPathFromDisk(ctx.cfg, ctx.ROOT);
       const maxConcurrentTurns = normalizeMaxConcurrentTurns(ctx.cfg.agy?.maxConcurrentTurns, 2);
       const nowMs = Date.now();
       let usedMax = 0;
@@ -181,6 +200,9 @@ export function createSocialV2WakeAndWaitRoutes(ctx) {
       if (isPlainObj(body.trpg)) {
         merged.trpg = normalizeTrpgConfig(body.trpg, current.trpg);
       }
+      if (isPlainObj(body.tabletop)) {
+        merged.tabletop = normalizeTabletopConfig(body.tabletop, current.tabletop);
+      }
       if (isPlainObj(body.affection)) {
         merged.affection = normalizeAffectionConfig(body.affection, current.affection);
         ctx.sqliteMemory?.setAffectionConfig?.(merged.affection);
@@ -208,7 +230,7 @@ export function createSocialV2WakeAndWaitRoutes(ctx) {
       }
       // tools：只接受布尔开关（setStickerRemark 与 sendVoice 默认必须为 false）
       const defaultOffTools = new Set(['setStickerRemark', 'sendVoice']);
-      const toolFlags = ['getPrompt', 'getUnread', 'getRecent', 'socialState', 'sendGroup', 'sendPrivate', 'reply', 'sendBurst', 'sendMessage', 'waitMessages', 'feedback', 'getMyRecent', 'getMessageDetail', 'getActiveMembers', 'setWakeConfig', 'markRead', 'memory', 'slangQuery', 'slangSubmit', 'getImages', 'getForwardMsg', 'sendPoke', 'reactEmoji', 'recallMessage', 'listStickers', 'getStickerImage', 'sendSticker', 'setStickerRemark', 'stickerNote', 'collectSticker', 'getSelfImage', 'sendSelfImage', 'sendGeneratedImage', 'sendWebImage', 'sendVoice', 'trpgDice', 'reminders', 'music'];
+      const toolFlags = ['getPrompt', 'getUnread', 'getRecent', 'socialState', 'sendGroup', 'sendPrivate', 'reply', 'sendBurst', 'sendMessage', 'waitMessages', 'feedback', 'getMyRecent', 'getMessageDetail', 'getActiveMembers', 'setWakeConfig', 'markRead', 'memory', 'slangQuery', 'slangSubmit', 'getImages', 'getForwardMsg', 'sendPoke', 'reactEmoji', 'recallMessage', 'listStickers', 'getStickerImage', 'sendSticker', 'setStickerRemark', 'stickerNote', 'collectSticker', 'getSelfImage', 'sendSelfImage', 'sendGeneratedImage', 'sendWebImage', 'sendExtractedVideo', 'sendVoice', 'trpgDice', 'reminders', 'music'];
       if (isPlainObj(body.tools)) {
         merged.tools = { ...(current.tools ?? {}), ...body.tools };
         for (const k of toolFlags) {
@@ -247,6 +269,10 @@ export function createSocialV2WakeAndWaitRoutes(ctx) {
         if (merged.wake.participationHintEnabled !== undefined) merged.wake.participationHintEnabled = merged.wake.participationHintEnabled !== false;
         if (merged.wake.proactiveHintEnabled !== undefined) merged.wake.proactiveHintEnabled = merged.wake.proactiveHintEnabled !== false;
         if (merged.wake.chineseThinkingEnabled !== undefined) merged.wake.chineseThinkingEnabled = merged.wake.chineseThinkingEnabled !== false;
+        if (merged.wake.promptProfile !== undefined) {
+          const pp = String(merged.wake.promptProfile || '').trim().toLowerCase().replace(/-/g, '_');
+          merged.wake.promptProfile = ['standard', 'on_demand', 'thin_shell'].includes(pp) ? pp : 'standard';
+        }
         merged.wake.sessionHintOverrides = normalizeSessionHintOverridesMap(
           body.wake.sessionHintOverrides !== undefined
             ? body.wake.sessionHintOverrides
@@ -268,12 +294,21 @@ export function createSocialV2WakeAndWaitRoutes(ctx) {
       // send：数值归一化
       if (isPlainObj(body.send)) {
         merged.send = { ...(current.send ?? {}), ...body.send };
+        if ('ownerPrivateOverride' in body.send) merged.send.ownerPrivateOverride = normalizeOwnerSendLimits(body.send.ownerPrivateOverride);
         for (const k of ['burstMaxMessages', 'burstIntervalMinMs', 'burstIntervalMaxMs', 'longGapProbability', 'longGapMinMs', 'longGapMaxMs', 'maxSendPerMinute', 'maxSendPerHour', 'maxMessageChars', 'maxGapMs', 'gapBaseMs', 'gapPerCharMs', 'stickerGapMs']) {
           if (merged.send[k] !== undefined) {
             const n = Number(merged.send[k]);
             merged.send[k] = Number.isFinite(n) ? n : current.send?.[k] ?? 0;
             // 次数/毫秒/字符数统一非负取整；概率字段单独 clamp。
             if (k !== 'longGapProbability') merged.send[k] = Math.max(0, Math.round(merged.send[k]));
+          }
+        }
+        for (const [key, fallback] of Object.entries(imageLimitDefaults)) {
+          if (!Object.hasOwn(body.send, key)) continue;
+          const value = body.send[key];
+          if (!validImageLimit(value) && !(fallback === null && value === null)) {
+            sendJson({ ok: false, error: key + ' 必须为非负整数，主人私聊可留空继承' }, 400);
+            return true;
           }
         }
         if (merged.send.longGapProbability !== undefined) merged.send.longGapProbability = Math.min(1, Math.max(0, Number(merged.send.longGapProbability) || 0));
@@ -305,12 +340,18 @@ export function createSocialV2WakeAndWaitRoutes(ctx) {
         }
         if (merged.proactive.enabled !== undefined) merged.proactive.enabled = merged.proactive.enabled === true;
         if (merged.proactive.ownerPrivateEnabled !== undefined) merged.proactive.ownerPrivateEnabled = merged.proactive.ownerPrivateEnabled === true;
+        if (merged.proactive.friendPrivateEnabled !== undefined) merged.proactive.friendPrivateEnabled = merged.proactive.friendPrivateEnabled === true;
         if (merged.proactive.probability !== undefined) merged.proactive.probability = Math.min(1, Math.max(0, Number(merged.proactive.probability) || 0));
         if (body.proactive.ownerSchedule !== undefined) {
           merged.proactive.ownerSchedule = normalizeOwnerProactiveSchedule(
             body.proactive.ownerSchedule,
             current.proactive?.ownerSchedule ?? DEFAULT_OWNER_PROACTIVE_SCHEDULE,
           );
+        }
+        if (body.proactive.friendPrivateConfigs !== undefined) {
+          merged.proactive.friendPrivateConfigs = normalizeFriendProactiveConfigs(body.proactive.friendPrivateConfigs);
+        } else {
+          merged.proactive.friendPrivateConfigs = normalizeFriendProactiveConfigs(current.proactive?.friendPrivateConfigs);
         }
       }
       // sticker：表情包体系参数归一化
@@ -337,6 +378,7 @@ export function createSocialV2WakeAndWaitRoutes(ctx) {
         if (isPlainObj(body.sticker.collect)) {
           merged.sticker.collect = { ...(current.sticker?.collect ?? {}), ...body.sticker.collect };
           if (merged.sticker.collect.enabled !== undefined) merged.sticker.collect.enabled = merged.sticker.collect.enabled === true;
+          if (merged.sticker.collect.shareAcrossGroups !== undefined) merged.sticker.collect.shareAcrossGroups = merged.sticker.collect.shareAcrossGroups === true;
           for (const k of ['maxPerMinute', 'maxPerHour', 'maxRemarkChars']) {
             if (merged.sticker.collect[k] !== undefined) {
               const n = Number(merged.sticker.collect[k]);
@@ -350,6 +392,9 @@ export function createSocialV2WakeAndWaitRoutes(ctx) {
       // kaomoji：颜文字开关与发送频率归一化
       if (isPlainObj(body.kaomoji)) {
         merged.kaomoji = normalizeKaomojiConfig(body.kaomoji, current.kaomoji ?? DEFAULT_KAOMOJI_CONFIG);
+      }
+      if (isPlainObj(body.qqFace)) {
+        merged.qqFace = normalizeQqFaceConfig({ ...(current.qqFace ?? DEFAULT_QQ_FACE_CONFIG), ...body.qqFace });
       }
       if (isPlainObj(body.music)) {
         merged.music = normalizeMusicConfig({ ...(current.music ?? DEFAULT_MUSIC_CONFIG), ...body.music });
@@ -377,6 +422,14 @@ export function createSocialV2WakeAndWaitRoutes(ctx) {
           merged.context[name] = Number.isFinite(n) ? Math.min(max, Math.max(min, Math.round(n))) : fallback;
         }
         if (merged.context.inlineWakeMessages !== undefined) merged.context.inlineWakeMessages = merged.context.inlineWakeMessages === true;
+        if (isPlainObj(body.context.longMessageFold)) {
+          merged.context.longMessageFold = normalizeLongMessageFoldConfig({
+            ...(isPlainObj(current.context?.longMessageFold) ? current.context.longMessageFold : DEFAULT_LONG_MESSAGE_FOLD_CONFIG),
+            ...body.context.longMessageFold,
+          });
+        } else if (current.context?.longMessageFold !== undefined) {
+          merged.context.longMessageFold = normalizeLongMessageFoldConfig(current.context.longMessageFold);
+        }
       }
       if (isPlainObj(body.repeatChain)) {
         merged.repeatChain = normalizeRepeatChainConfig({ ...(current.repeatChain ?? {}), ...body.repeatChain });
@@ -392,6 +445,11 @@ export function createSocialV2WakeAndWaitRoutes(ctx) {
       }
       if (isPlainObj(body.smartChime)) {
         merged.smartChime = normalizeSmartChimeConfig(body.smartChime, current.smartChime);
+        if (body.smartChime.chimeProbability !== undefined && !(isPlainObj(body.wake) && body.wake.recommendedProbability !== undefined)) {
+          merged.wake = { ...(isPlainObj(merged.wake) ? merged.wake : {}), recommendedProbability: merged.smartChime.chimeProbability };
+        }
+      } else if (isPlainObj(body.wake) && body.wake.recommendedProbability !== undefined) {
+        merged.smartChime = normalizeSmartChimeConfig({ chimeProbability: body.wake.recommendedProbability }, current.smartChime);
       }
       if (merged.enabled !== undefined) merged.enabled = merged.enabled === true;
       if (merged.provideRecommendations !== undefined) merged.provideRecommendations = merged.provideRecommendations === true;
@@ -426,15 +484,31 @@ export function createSocialV2WakeAndWaitRoutes(ctx) {
       if (body.identityLinks !== undefined) {
         ctx.sqliteMemory?.mergeAllUsersAffectionNow?.();
       }
+      if (isPlainObj(body.memoryV2)) {
+        const prevMem = isPlainObj(current.memoryV2) ? current.memoryV2 : {};
+        merged.memoryV2 = { ...prevMem, ...body.memoryV2 };
+        if (merged.memoryV2.enabled !== undefined) merged.memoryV2.enabled = merged.memoryV2.enabled !== false;
+        if (Object.prototype.hasOwnProperty.call(body.memoryV2, 'linkedGroups')) {
+          merged.memoryV2.linkedGroups = normalizeLinkedGroupsConfigList(body.memoryV2.linkedGroups);
+        } else if (Array.isArray(prevMem.linkedGroups)) {
+          merged.memoryV2.linkedGroups = normalizeLinkedGroupsConfigList(prevMem.linkedGroups);
+        }
+      }
       if (isPlainObj(body.fastPath)) {
         const prevFp = isPlainObj(current.fastPath) ? current.fastPath : {};
         merged.fastPath = { ...prevFp, ...body.fastPath };
         // 此项默认关闭，不能用其他提速项的“除 false 外都开启”规则。
         merged.fastPath.directAtTurbo = merged.fastPath.directAtTurbo === true;
-        for (const bk of ['enabled', 'lazyToolGuides', 'asyncVisionBackfill', 'clientLsSlimMcp', 'streamFirstBubble', 'streamSentenceSplit', 'compactGroupLifePrompt', 'promptDiet', 'debouncePrewarm', 'voiceQueueOverlap', 'punctFastDebounce', 'streamClosedShort', 'adaptiveQuestions', 'adaptiveMerge']) {
+        for (const bk of ['enabled', 'lazyToolGuides', 'asyncVisionBackfill', 'clientLsSlimMcp', 'streamFirstBubble', 'streamSentenceSplit', 'compactGroupLifePrompt', 'promptDiet', 'debouncePrewarm', 'voiceQueueOverlap', 'punctFastDebounce', 'streamClosedShort', 'adaptiveQuestions', 'adaptiveMerge', 'smartMergeCadence', 'dynamicPromptBudget', 'workerOffload', 'deltaSnapshot', 'shortChatSkipRemoteEmbed', 'streamDeferredActions', 'emptyPromiseGuard', 'inlineExternalLookup', 'localMediaFileUri']) {
           if (merged.fastPath[bk] !== undefined) merged.fastPath[bk] = merged.fastPath[bk] !== false;
         }
         merged.fastPath.simpleQuestionCompact = merged.fastPath.simpleQuestionCompact === true;
+      }
+      if (body.forceSyncSessions === 'all') {
+        merged.wake = { ...(isPlainObj(current.wake) ? current.wake : {}), ...(isPlainObj(merged.wake) ? merged.wake : {}) };
+        merged.wake.sessionWakeOverrides = stripCustomTuningFromSessionWakeOverrides(
+          merged.wake.sessionWakeOverrides ?? current.wake?.sessionWakeOverrides ?? ctx.cfg.socialV2?.wake?.sessionWakeOverrides,
+        );
       }
       file.socialV2 = merged;
       if (body.maxConcurrentTurns !== undefined) {
@@ -474,6 +548,13 @@ export function createSocialV2WakeAndWaitRoutes(ctx) {
       if (isPlainObj(body.proactive) && (body.proactive.ownerSchedule !== undefined || body.proactive.ownerPrivateEnabled !== undefined)) {
         ctx.scheduleOwnerProactiveV2?.('', { reschedule: true });
       }
+      if (isPlainObj(body.proactive) && (body.proactive.friendPrivateEnabled !== undefined || body.proactive.friendPrivateConfigs !== undefined)) {
+        const friendMap = ctx.cfg.socialV2?.proactive?.friendPrivateConfigs || {};
+        for (const k of Object.keys(friendMap)) {
+          ctx.cancelProactiveCheckV2?.(k);
+        }
+        ctx.syncProactiveTimersV2?.();
+      }
       const maskedPostConfig = isPlainObj(ctx.cfg.socialV2) && isPlainObj(ctx.cfg.socialV2.voice) && isPlainObj(ctx.cfg.socialV2.voice.tts)
         ? { ...ctx.cfg.socialV2, voice: { ...ctx.cfg.socialV2.voice, tts: maskTtsConfig(ctx.cfg.socialV2.voice.tts) } }
         : ctx.cfg.socialV2;
@@ -485,6 +566,223 @@ export function createSocialV2WakeAndWaitRoutes(ctx) {
         ? ctx.getOwnerProactiveStatusV2()
         : { ok: false, error: '当前运行态未启用管理员私聊主动搭话状态接口' };
       sendJson(status);
+      return true;
+    }
+
+    // ── 普通好友私聊主动搭话（按人独立参数，默认空列表仅主动私聊主人） ────────
+    const buildFriendProactivePayload = async ({ refreshContacts = false } = {}) => {
+      ctx.seedContactsCacheFromDisk?.();
+      const proCfg = ctx.cfg.socialV2?.proactive ?? {};
+      const masterEnabled = proCfg.friendPrivateEnabled === true;
+      const rawMap = normalizeFriendProactiveConfigs(proCfg.friendPrivateConfigs);
+      const isOwnerKey = (k) => Boolean(
+        ctx.isOwnerChatSessionKey?.(k) || ctx.isOwnerQqSessionKey?.(k) || ctx.isOwnerPrivateSessionKey?.(k),
+      );
+      const selfId = String(
+        (typeof ctx.getSelfUserId === 'function' ? ctx.getSelfUserId() : ctx.selfUserId) || '',
+      ).trim();
+      let contacts = ctx.memContactsCache || {};
+      if (refreshContacts || !Array.isArray(contacts?.friends) || !contacts.friends.length) {
+        if (typeof ctx.getMemContactsCached === 'function') {
+          try {
+            const loaded = await ctx.getMemContactsCached(refreshContacts);
+            if (loaded && typeof loaded === 'object') contacts = loaded;
+          } catch {}
+        }
+      }
+      const friendsList = Array.isArray(contacts?.friends) ? contacts.friends : [];
+      const nameByKey = new Map();
+      const availableMap = new Map();
+      for (const f of friendsList) {
+        const uid = String(f?.user_id ?? f?.id ?? '').trim();
+        const plat = String(f?.platform || 'qq').trim().toLowerCase() === 'wechat' ? 'wechat' : 'qq';
+        if (plat === 'qq' && selfId && uid === selfId) continue;
+        const fk = normalizeFriendProactiveKey(uid, plat);
+        if (!fk || isOwnerKey(fk)) continue;
+        const displayName = String(f?.remark || f?.nickname || f?.name || '').trim();
+        if (displayName) nameByKey.set(fk, displayName);
+        if (!Object.prototype.hasOwnProperty.call(rawMap, fk) && !availableMap.has(fk)) {
+          availableMap.set(fk, {
+            key: fk,
+            id: uid,
+            platform: plat,
+            name: displayName || uid,
+          });
+        }
+      }
+      const allowPrivs = Array.isArray(ctx.cfg.allow?.private) ? ctx.cfg.allow.private : [];
+      for (const rawEntry of allowPrivs) {
+        const fk = normalizeFriendProactiveKey(rawEntry);
+        if (!fk || isOwnerKey(fk) || Object.prototype.hasOwnProperty.call(rawMap, fk) || availableMap.has(fk)) continue;
+        const parsed = parsePlatformKey(fk);
+        if (!parsed) continue;
+        if (parsed.platform === 'qq' && selfId && parsed.id === selfId) continue;
+        const meta = ctx.resolveSessionDisplayMeta?.(fk)
+          || (parsed.platform === 'qq' ? ctx.resolveSessionDisplayMeta?.(`private:${parsed.id}`) : null);
+        const displayName = String(nameByKey.get(fk) || meta?.remark || meta?.nickname || meta?.displayName || '').trim();
+        availableMap.set(fk, {
+          key: fk,
+          id: parsed.id,
+          platform: parsed.platform,
+          name: displayName || parsed.id,
+        });
+      }
+      const availableFriends = [...availableMap.values()];
+      const items = Object.entries(rawMap)
+        .filter(([k]) => !isOwnerKey(k))
+        .map(([k, itemCfg]) => {
+          const parsed = parsePlatformKey(k);
+          const id = parsed?.id || k;
+          const platform = parsed?.platform || 'qq';
+          const meta = ctx.resolveSessionDisplayMeta?.(k)
+            || (platform === 'qq' ? ctx.resolveSessionDisplayMeta?.(`private:${id}`) : null);
+          const st = ctx.socialV2?.conversations?.get(k)
+            || (platform === 'qq' ? ctx.socialV2?.conversations?.get(`private:${id}`) : null);
+          const name = nameByKey.get(k) || meta?.remark || meta?.nickname || meta?.displayName || '';
+          const isAllowed = typeof ctx.isSessionAllowedInCurrentMode === 'function'
+            ? Boolean(ctx.isSessionAllowedInCurrentMode(k))
+            : true;
+          return {
+            key: k,
+            id,
+            platform,
+            name,
+            allowed: isAllowed,
+            config: itemCfg,
+            runtime: {
+              unanswered: Number(st?.friendProactiveUnanswered) || 0,
+              lastIncomingAt: Number(st?.lastIncomingAt) || 0,
+              lastTriggerAt: Number(st?.friendProactiveLastTriggerAt) || 0,
+              nextCheckAt: Number(st?.friendProactiveNextCheckAt) || 0,
+              timerActive: Boolean(st?.proactiveTimer),
+            },
+          };
+        });
+      return {
+        ok: true,
+        masterEnabled,
+        defaults: DEFAULT_FRIEND_PROACTIVE_ITEM,
+        items,
+        availableFriends,
+      };
+    };
+
+    if (req.method === 'GET' && url.pathname === '/api/socialV2/friend-proactive') {
+      sendJson(await buildFriendProactivePayload({ refreshContacts: url.searchParams.get('refresh') === '1' }));
+      return true;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/socialV2/friend-proactive') {
+      const body = await readBody();
+      const action = String(body?.action || '').trim();
+      const configFile = path.join(ctx.ROOT, 'config.json');
+      const isOwnerKey = (k) => Boolean(
+        ctx.isOwnerChatSessionKey?.(k) || ctx.isOwnerQqSessionKey?.(k) || ctx.isOwnerPrivateSessionKey?.(k),
+      );
+      const persistFriendProactive = (mutator) => {
+        const file = ctx.readConfigObject(configFile);
+        const fileV2 = isPlainObj(file.socialV2) ? file.socialV2 : {};
+        const filePro = isPlainObj(fileV2.proactive) ? fileV2.proactive : {};
+        const curEnabled = filePro.friendPrivateEnabled !== undefined
+          ? filePro.friendPrivateEnabled === true
+          : (ctx.cfg.socialV2?.proactive?.friendPrivateEnabled === true);
+        const curMap = normalizeFriendProactiveConfigs(
+          filePro.friendPrivateConfigs ?? ctx.cfg.socialV2?.proactive?.friendPrivateConfigs,
+        );
+        const next = mutator({ enabled: curEnabled, map: { ...curMap } });
+        file.socialV2 = {
+          ...fileV2,
+          proactive: {
+            ...filePro,
+            friendPrivateEnabled: next.enabled === true,
+            friendPrivateConfigs: normalizeFriendProactiveConfigs(next.map),
+          },
+        };
+        ctx.atomicWriteJson(configFile, file);
+        if (!isPlainObj(ctx.cfg.socialV2)) ctx.cfg.socialV2 = {};
+        if (!isPlainObj(ctx.cfg.socialV2.proactive)) ctx.cfg.socialV2.proactive = {};
+        ctx.cfg.socialV2.proactive.friendPrivateEnabled = file.socialV2.proactive.friendPrivateEnabled;
+        ctx.cfg.socialV2.proactive.friendPrivateConfigs = file.socialV2.proactive.friendPrivateConfigs;
+      };
+
+      if (action === 'master') {
+        if (typeof body?.enabled !== 'boolean') {
+          sendJson({ ok: false, error: '请提供有效的 enabled 开关状态' }, 400);
+          return true;
+        }
+        persistFriendProactive(({ map }) => ({ enabled: body.enabled, map }));
+        const map = ctx.cfg.socialV2?.proactive?.friendPrivateConfigs || {};
+        for (const k of Object.keys(map)) ctx.cancelProactiveCheckV2?.(k);
+        if (body.enabled) ctx.syncProactiveTimersV2?.();
+        sendJson(await buildFriendProactivePayload());
+        return true;
+      }
+
+      if (action === 'upsert') {
+        const plat = String(body?.platform || 'qq').trim().toLowerCase() === 'wechat' ? 'wechat' : 'qq';
+        const normKey = normalizeFriendProactiveKey(body?.key ?? body?.friendId ?? body?.qq, plat);
+        if (!normKey) {
+          sendJson({ ok: false, error: '请输入有效的 QQ 号或好友会话标识' }, 400);
+          return true;
+        }
+        if (isOwnerKey(normKey)) {
+          sendJson({ ok: false, error: '主人请使用「管理员私聊主动搭话」独立配置页' }, 400);
+          return true;
+        }
+        persistFriendProactive(({ enabled, map }) => {
+          const prev = map[normKey] || DEFAULT_FRIEND_PROACTIVE_ITEM;
+          map[normKey] = normalizeFriendProactiveItem(body?.config ?? body, prev);
+          return { enabled, map };
+        });
+        ctx.cancelProactiveCheckV2?.(normKey);
+        const savedItem = ctx.cfg.socialV2?.proactive?.friendPrivateConfigs?.[normKey];
+        if (ctx.cfg.socialV2?.proactive?.friendPrivateEnabled === true && savedItem?.enabled === true) {
+          ctx.scheduleProactiveCheckV2?.(normKey);
+        }
+        sendJson(await buildFriendProactivePayload());
+        return true;
+      }
+
+      if (action === 'remove') {
+        const normKey = normalizeFriendProactiveKey(body?.key ?? body?.friendId ?? body?.qq);
+        if (!normKey) {
+          sendJson({ ok: false, error: '缺少有效的好友会话标识' }, 400);
+          return true;
+        }
+        persistFriendProactive(({ enabled, map }) => {
+          delete map[normKey];
+          return { enabled, map };
+        });
+        ctx.cancelProactiveCheckV2?.(normKey);
+        sendJson(await buildFriendProactivePayload());
+        return true;
+      }
+
+      if (action === 'reset_cooldown') {
+        const normKey = normalizeFriendProactiveKey(body?.key ?? body?.friendId ?? body?.qq);
+        if (!normKey) {
+          sendJson({ ok: false, error: '缺少有效的好友会话标识' }, 400);
+          return true;
+        }
+        const st = ctx.socialV2?.conversations?.get(normKey);
+        if (st) {
+          st.friendProactiveUnanswered = 0;
+          ctx.saveSocialV2State?.({ key: normKey });
+        }
+        sendJson({ ...(await buildFriendProactivePayload()), message: '已重置该好友的未回冷却计数' });
+        return true;
+      }
+
+      if (action === 'check_now') {
+        const normKey = normalizeFriendProactiveKey(body?.key ?? body?.friendId ?? body?.qq);
+        const result = typeof ctx.runFriendProactiveCheckNowV2 === 'function'
+          ? ctx.runFriendProactiveCheckNowV2(normKey, { force: body?.force === true })
+          : { ok: false, error: '当前运行态未启用好友主动搭话测试接口' };
+        sendJson({ ...(await buildFriendProactivePayload()), actionResult: result, ok: result.ok, error: result.error });
+        return true;
+      }
+
+      sendJson({ ok: false, error: `未知操作: ${action}` }, 400);
       return true;
     }
     if (req.method === 'POST' && url.pathname === '/api/socialV2/owner-proactive/action') {
@@ -668,8 +966,8 @@ export function createSocialV2WakeAndWaitRoutes(ctx) {
     }
     if (req.method === 'POST' && url.pathname === '/api/socialV2/session-wake') {
       const body = await readBody();
-      const canonical = canonicalSessionKey(body?.key);
-      if (!canonical) {
+      const original = canonicalSessionKey(body?.key);
+      if (!original) {
         sendJson({ ok: false, error: 'key 格式应为 group:群号 或 private:QQ号' }, 400);
         return true;
       }
@@ -679,6 +977,11 @@ export function createSocialV2WakeAndWaitRoutes(ctx) {
         : String(rawPreset).trim();
       if (nextPreset && !VALID_SESSION_WAKE_PRESETS.has(nextPreset)) {
         sendJson({ ok: false, error: `无效的活跃度预设: ${nextPreset}` }, 400);
+        return true;
+      }
+      const canonical = nextPreset ? resolveGroupWakeWriteKey(original) : original;
+      if (!canonical) {
+        sendJson({ ok: false, error: '群号存在跨平台歧义，请使用 qq:group:群号 或 wechat:group:群号' }, 409);
         return true;
       }
 
@@ -691,7 +994,13 @@ export function createSocialV2WakeAndWaitRoutes(ctx) {
       const baseOverrides = normalizeSessionWakeOverridesMap(
         currentWake.sessionWakeOverrides ?? ctx.cfg.socialV2?.wake?.sessionWakeOverrides,
       );
-      if (nextPreset) baseOverrides[canonical] = { preset: nextPreset };
+      const prevEntry = baseOverrides[canonical] && typeof baseOverrides[canonical] === 'object'
+        ? { ...baseOverrides[canonical] }
+        : {};
+      delete prevEntry.probability;
+      if (nextPreset) prevEntry.preset = nextPreset;
+      else delete prevEntry.preset;
+      if (Object.keys(prevEntry).length > 0) baseOverrides[canonical] = prevEntry;
       else delete baseOverrides[canonical];
 
       const nextWake = { ...currentWake, sessionWakeOverrides: baseOverrides };
@@ -711,299 +1020,7 @@ export function createSocialV2WakeAndWaitRoutes(ctx) {
       return true;
     }
     if (req.method === 'POST' && url.pathname === '/api/socialV2/custom-preset') {
-      const body = await readBody();
-      const action = String(body?.action || 'save').trim();
-      const configFile = path.join(ctx.ROOT, 'config.json');
-      const file = ctx.readConfigObject(configFile);
-      const fileV2 = (file.socialV2 && typeof file.socialV2 === 'object' && !Array.isArray(file.socialV2)) ? file.socialV2 : {};
-
-      if (action === 'clear') {
-        const prevActive = String(fileV2.activePreset ?? ctx.cfg.socialV2?.activePreset ?? '');
-        const nextActive = (prevActive === 'custom' || prevActive.startsWith('custom:')) ? '' : prevActive;
-        file.socialV2 = { ...fileV2, customPreset: null, customPresets: [], activePreset: nextActive };
-        ctx.atomicWriteJson(configFile, file);
-        if (!ctx.cfg.socialV2 || typeof ctx.cfg.socialV2 !== 'object') ctx.cfg.socialV2 = {};
-        ctx.cfg.socialV2.customPreset = null;
-        ctx.cfg.socialV2.customPresets = [];
-        ctx.cfg.socialV2.activePreset = nextActive;
-        ctx.log('控制台：已清空全部自定义场景预设快照');
-        sendJson({ ok: true, action: 'clear', customPreset: null, customPresets: [], activePreset: nextActive });
-        return true;
-      }
-
-      if (action === 'delete') {
-        const targetId = sanitizeCustomPresetId(body?.id);
-        if (!targetId) {
-          sendJson({ ok: false, error: '缺少要删除的预设 id' }, 400);
-          return true;
-        }
-        const presetsList = resolveNormalizedCustomPresets(fileV2, ctx.cfg.socialV2);
-        const idx = presetsList.findIndex((p) => p.id === targetId);
-        if (idx < 0) {
-          sendJson({ ok: false, error: '未找到对应的自定义预设' }, 404);
-          return true;
-        }
-        const [removed] = presetsList.splice(idx, 1);
-        const nextLegacy = presetsList.length > 0 ? clonePlainJson(presetsList[0]) : null;
-        const prevActive = String(fileV2.activePreset ?? ctx.cfg.socialV2?.activePreset ?? '');
-        const wasActive = prevActive === `custom:${targetId}`
-          || (prevActive === 'custom' && targetId === 'default')
-          || (presetsList.length === 0 && (prevActive === 'custom' || prevActive.startsWith('custom:')));
-        const nextActive = wasActive ? '' : prevActive;
-        file.socialV2 = { ...fileV2, customPreset: nextLegacy, customPresets: presetsList, activePreset: nextActive };
-        ctx.atomicWriteJson(configFile, file);
-        if (!ctx.cfg.socialV2 || typeof ctx.cfg.socialV2 !== 'object') ctx.cfg.socialV2 = {};
-        ctx.cfg.socialV2.customPreset = clonePlainJson(nextLegacy);
-        ctx.cfg.socialV2.customPresets = clonePlainJson(presetsList);
-        ctx.cfg.socialV2.activePreset = nextActive;
-        ctx.log(`控制台：已删除自定义场景预设「${removed?.name || targetId}」`);
-        sendJson({
-          ok: true,
-          action: 'delete',
-          deletedId: targetId,
-          customPreset: nextLegacy,
-          customPresets: presetsList,
-          activePreset: nextActive,
-        });
-        return true;
-      }
-
-      if (action === 'rename') {
-        const targetId = sanitizeCustomPresetId(body?.id);
-        const rawName = String(body?.name ?? '').trim();
-        if (!targetId || !rawName) {
-          sendJson({ ok: false, error: '预设 id 与新名称不能为空' }, 400);
-          return true;
-        }
-        const presetsList = resolveNormalizedCustomPresets(fileV2, ctx.cfg.socialV2);
-        const target = presetsList.find((p) => p.id === targetId);
-        if (!target) {
-          sendJson({ ok: false, error: '未找到对应的自定义预设' }, 404);
-          return true;
-        }
-        target.name = sanitizeCustomPresetName(rawName, target.name);
-        let nextLegacy = fileV2.customPreset ?? ctx.cfg.socialV2?.customPreset ?? null;
-        if (nextLegacy && typeof nextLegacy === 'object') {
-          const legId = sanitizeCustomPresetId(nextLegacy.id) || 'default';
-          if (legId === targetId) {
-            nextLegacy = { ...clonePlainJson(nextLegacy), name: target.name };
-          }
-        }
-        const curActive = String(fileV2.activePreset ?? ctx.cfg.socialV2?.activePreset ?? '');
-        file.socialV2 = { ...fileV2, customPreset: nextLegacy, customPresets: presetsList, activePreset: curActive };
-        ctx.atomicWriteJson(configFile, file);
-        if (!ctx.cfg.socialV2 || typeof ctx.cfg.socialV2 !== 'object') ctx.cfg.socialV2 = {};
-        ctx.cfg.socialV2.customPreset = clonePlainJson(nextLegacy);
-        ctx.cfg.socialV2.customPresets = clonePlainJson(presetsList);
-        ctx.log(`控制台：已将自定义场景预设重命名为「${target.name}」`);
-        sendJson({
-          ok: true,
-          action: 'rename',
-          preset: clonePlainJson(target),
-          customPreset: nextLegacy,
-          customPresets: presetsList,
-          activePreset: curActive,
-        });
-        return true;
-      }
-
-      if (action === 'apply') {
-        const reqId = sanitizeCustomPresetId(body?.id);
-        const presetsList = resolveNormalizedCustomPresets(fileV2, ctx.cfg.socialV2);
-        let snap = null;
-        if (reqId) {
-          snap = presetsList.find((p) => p.id === reqId) || null;
-          if (!snap) {
-            sendJson({ ok: false, error: '未找到该自定义预设，可能已被删除' }, 404);
-            return true;
-          }
-        } else {
-          snap = fileV2.customPreset ?? ctx.cfg.socialV2?.customPreset ?? (presetsList[0] || null);
-        }
-        if (!snap || typeof snap !== 'object' || !snap.socialV2 || typeof snap.socialV2 !== 'object') {
-          sendJson({ ok: false, error: '尚未保存自定义配置，请先点击「+ 另存当前为预设」' }, 400);
-          return true;
-        }
-        const restoredV2 = mergeBaseSocialV2(ctx.cfg.socialV2, fileV2);
-        const liveSessionHints = normalizeSessionHintOverridesMap(restoredV2.wake?.sessionHintOverrides);
-        const liveSessionWakes = normalizeSessionWakeOverridesMap(restoredV2.wake?.sessionWakeOverrides);
-        for (const k of CUSTOM_PRESET_V2_KEYS) {
-          if (snap.socialV2[k] === undefined) continue;
-          const snapVal = clonePlainJson(snap.socialV2[k]);
-          if (k === 'kaomoji') {
-            restoredV2.kaomoji = normalizeKaomojiConfig(
-              snapVal,
-              isPlainObj(restoredV2.kaomoji) ? restoredV2.kaomoji : DEFAULT_KAOMOJI_CONFIG,
-            );
-          } else if (k === 'smartChime') {
-            restoredV2.smartChime = normalizeSmartChimeConfig(
-              snapVal,
-              isPlainObj(restoredV2.smartChime) ? restoredV2.smartChime : DEFAULT_SMART_CHIME_CONFIG,
-            );
-          } else if (k === 'repeatChain') {
-            restoredV2.repeatChain = normalizeRepeatChainConfig({ ...(isPlainObj(restoredV2.repeatChain) ? restoredV2.repeatChain : {}), ...(isPlainObj(snapVal) ? snapVal : {}) });
-          } else if (k === 'longForward') {
-            restoredV2.longForward = normalizeLongForwardConfig({ ...(isPlainObj(restoredV2.longForward) ? restoredV2.longForward : {}), ...(isPlainObj(snapVal) ? snapVal : {}) });
-          } else if (k === 'groupWelcome') {
-            restoredV2.groupWelcome = normalizeGroupWelcomeConfig({ ...(isPlainObj(restoredV2.groupWelcome) ? restoredV2.groupWelcome : {}), ...(isPlainObj(snapVal) ? snapVal : {}) });
-          } else if (k === 'silenceJudge') {
-            const mergedSj = { ...(isPlainObj(restoredV2.silenceJudge) ? restoredV2.silenceJudge : {}), ...(isPlainObj(snapVal) ? snapVal : {}) };
-            restoredV2.silenceJudge = typeof ctx.silenceJudge?.updateConfig === 'function'
-              ? ctx.silenceJudge.updateConfig(mergedSj)
-              : mergedSj;
-          } else if (isPlainObj(snapVal) && isPlainObj(restoredV2[k])) {
-            restoredV2[k] = { ...restoredV2[k], ...snapVal };
-            if (k === 'sticker' && (isPlainObj(restoredV2.sticker?.collect) || isPlainObj(snapVal.collect))) {
-              restoredV2.sticker.collect = {
-                ...(isPlainObj(ctx.cfg.socialV2?.sticker?.collect) ? ctx.cfg.socialV2.sticker.collect : {}),
-                ...(isPlainObj(fileV2?.sticker?.collect) ? fileV2.sticker.collect : {}),
-                ...(isPlainObj(snapVal.collect) ? snapVal.collect : {}),
-              };
-            }
-          } else {
-            restoredV2[k] = snapVal;
-          }
-        }
-        if (isPlainObj(snap.socialV2.wake) && snap.socialV2.wake.privateMessageMergeWaitMs === undefined && snap.socialV2.wake.messageMergeWaitMs !== undefined && isPlainObj(restoredV2.wake)) {
-          restoredV2.wake.privateMessageMergeWaitMs = Math.min(30000, Math.max(200, Math.round(Number(snap.socialV2.wake.messageMergeWaitMs) || 600)));
-        }
-        if (isPlainObj(snap.socialV2.send) && snap.socialV2.send.stickerGapMs === undefined && (snap.socialV2.send.burstIntervalMinMs !== undefined || snap.socialV2.send.gapBaseMs !== undefined) && isPlainObj(restoredV2.send)) {
-          restoredV2.send.stickerGapMs = 900;
-        }
-        if (isPlainObj(restoredV2.wake)) {
-          restoredV2.wake.sessionHintOverrides = liveSessionHints;
-          restoredV2.wake.sessionWakeOverrides = liveSessionWakes;
-        }
-        restoredV2.customPreset = stripNestedPresetFieldsFromSnapshot(snap);
-        restoredV2.customPresets = clonePlainJson(presetsList);
-        restoredV2.activePreset = reqId ? `custom:${snap.id}` : 'custom';
-        file.socialV2 = restoredV2;
-        ctx.cfg.socialV2 = { ...(ctx.cfg.socialV2 ?? {}), ...restoredV2 };
-
-        if (snap.slang && typeof snap.slang === 'object') {
-          const curSlang = (file.slang && typeof file.slang === 'object') ? file.slang : (ctx.cfg.slang ?? {});
-          const nextSlang = {
-            ...curSlang,
-            enabled: snap.slang.enabled === true,
-            autoExtract: snap.slang.autoExtract === true,
-            autoResearch: snap.slang.autoResearch === true,
-          };
-          file.slang = nextSlang;
-          ctx.cfg.slang = { ...(ctx.cfg.slang ?? {}), ...nextSlang };
-        }
-
-        let maxConcurrentTurns = normalizeMaxConcurrentTurns(ctx.cfg.agy?.maxConcurrentTurns, 2);
-        if (snap.maxConcurrentTurns !== undefined) {
-          maxConcurrentTurns = normalizeMaxConcurrentTurns(snap.maxConcurrentTurns, 2);
-          file.agy = { ...(file.agy && typeof file.agy === 'object' ? file.agy : {}), maxConcurrentTurns };
-          if (ctx.cfg.agy && typeof ctx.cfg.agy === 'object') ctx.cfg.agy.maxConcurrentTurns = maxConcurrentTurns;
-          ctx.api?.setMaxConcurrentTurns?.(maxConcurrentTurns);
-        }
-
-        ctx.atomicWriteJson(configFile, file);
-        if (snap.socialV2.tools !== undefined || snap.socialV2.wake?.preSleepWaitEnabled !== undefined) {
-          import('../client-ls-runner.js')
-            .then((m) => m.refreshClientLsOnebotMcp?.({ log: ctx.log }))
-            .catch(() => {});
-        }
-        if (snap.socialV2.proactive !== undefined) {
-          ctx.scheduleOwnerProactiveV2?.('', { reschedule: true });
-        }
-        const forceSyncAllApply = body?.forceSyncSessions === 'all';
-        const forceSyncedCount = syncRuntimeWakeAndProactiveV2({
-          forceSync: body?.forceSyncSessions !== false,
-          resetAdminOverrides: forceSyncAllApply,
-          wakeDefaultChanged: true,
-          mergedProactive: restoredV2.proactive,
-        });
-        const appliedLabel = snap.name || '自定义配置';
-        ctx.log(`控制台：已恢复「${appliedLabel}」预设（刷新 ${forceSyncedCount} 个存量会话）`);
-        const maskedApplyConfig = isPlainObj(ctx.cfg.socialV2) && isPlainObj(ctx.cfg.socialV2.voice) && isPlainObj(ctx.cfg.socialV2.voice.tts)
-          ? { ...ctx.cfg.socialV2, voice: { ...ctx.cfg.socialV2.voice, tts: maskTtsConfig(ctx.cfg.socialV2.voice.tts) } }
-          : ctx.cfg.socialV2;
-        sendJson({
-          ok: true,
-          action: 'apply',
-          config: maskedApplyConfig,
-          preset: clonePlainJson(snap),
-          customPreset: restoredV2.customPreset,
-          customPresets: restoredV2.customPresets,
-          activePreset: restoredV2.activePreset,
-          maxConcurrentTurns,
-          forceSyncedCount,
-        });
-        return true;
-      }
-
-      // action === 'save'（默认：兼容旧版无参保存，同时支持新建多套命名预设与按 id 覆盖指定预设）
-      const snapshot = stripNestedPresetFieldsFromSnapshot(buildCustomPresetSnapshot(file));
-      const presetsList = resolveNormalizedCustomPresets(fileV2, ctx.cfg.socialV2);
-      const reqId = sanitizeCustomPresetId(body?.id);
-      const hasExplicitName = typeof body?.name === 'string' && body.name.trim().length > 0;
-      const createNew = body?.createNew === true;
-      const setActive = body?.setActive !== false;
-      const prevActive = String(fileV2.activePreset ?? ctx.cfg.socialV2?.activePreset ?? '');
-
-      let savedEntry = null;
-      let legacySnap = snapshot;
-      let nextActive = prevActive;
-
-      if (!reqId && !hasExplicitName && !createNew) {
-        // 旧版单槽兼容调用
-        const defIdx = presetsList.findIndex((p) => p.id === 'default');
-        const keepName = defIdx >= 0 ? presetsList[defIdx].name : '自定义';
-        savedEntry = { ...clonePlainJson(snapshot), id: 'default', name: keepName };
-        if (defIdx >= 0) presetsList[defIdx] = savedEntry;
-        else if (presetsList.length < MAX_CUSTOM_PRESETS) presetsList.unshift(savedEntry);
-        legacySnap = snapshot;
-        nextActive = setActive ? 'custom' : prevActive;
-      } else if (reqId && !createNew && presetsList.some((p) => p.id === reqId)) {
-        // 按 id 定向更新既有预设，绝不触碰其他预设存档
-        const idx = presetsList.findIndex((p) => p.id === reqId);
-        const nextName = hasExplicitName
-          ? sanitizeCustomPresetName(body.name, presetsList[idx].name)
-          : presetsList[idx].name;
-        savedEntry = { ...clonePlainJson(snapshot), id: reqId, name: nextName };
-        presetsList[idx] = savedEntry;
-        legacySnap = clonePlainJson(savedEntry);
-        nextActive = setActive ? `custom:${reqId}` : prevActive;
-      } else {
-        // 新建命名场景预设
-        if (presetsList.length >= MAX_CUSTOM_PRESETS) {
-          sendJson({ ok: false, error: `自定义场景预设最多保存 ${MAX_CUSTOM_PRESETS} 套，请先删除或更新已有预设` }, 400);
-          return true;
-        }
-        const newId = (reqId && !presetsList.some((p) => p.id === reqId))
-          ? reqId
-          : `cp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-        const nextName = sanitizeCustomPresetName(body?.name, `预设 ${presetsList.length + 1}`);
-        savedEntry = { ...clonePlainJson(snapshot), id: newId, name: nextName };
-        presetsList.push(savedEntry);
-        legacySnap = clonePlainJson(savedEntry);
-        nextActive = setActive ? `custom:${newId}` : prevActive;
-      }
-
-      file.socialV2 = {
-        ...fileV2,
-        customPreset: legacySnap,
-        customPresets: presetsList,
-        activePreset: nextActive,
-      };
-      ctx.atomicWriteJson(configFile, file);
-      if (!ctx.cfg.socialV2 || typeof ctx.cfg.socialV2 !== 'object') ctx.cfg.socialV2 = {};
-      ctx.cfg.socialV2.customPreset = clonePlainJson(legacySnap);
-      ctx.cfg.socialV2.customPresets = clonePlainJson(presetsList);
-      ctx.cfg.socialV2.activePreset = nextActive;
-      ctx.log(`控制台：已保存发言模式场景预设「${savedEntry?.name || '自定义配置'}」`);
-      sendJson({
-        ok: true,
-        action: 'save',
-        preset: clonePlainJson(savedEntry),
-        customPreset: legacySnap,
-        customPresets: presetsList,
-        activePreset: nextActive,
-      });
-      return true;
+      return handleSocialV2CustomPresetRoute({ readBody, sendJson });
     }
     if (req.method === 'GET' && url.pathname === '/api/socialV2/activity') {
       sendJson({ ok: true, paused: ctx.socialV2.paused });
@@ -1055,6 +1072,7 @@ export function createSocialV2WakeAndWaitRoutes(ctx) {
         }
         delete ctx.state.sessionPolicies[key];
         ctx.forgetAgentToken(key);
+        ctx.ownerContext?.resetSession?.(key);
         ctx.socialV2.conversations.delete(key);
         ctx.seenForwardIds.delete(key);
       }
@@ -1134,8 +1152,13 @@ export function createSocialV2WakeAndWaitRoutes(ctx) {
     }
     if (req.method === 'POST' && url.pathname === '/api/socialV2/wake-config') {
       const body = await readBody();
-      const key = String(body.key ?? '').trim();
-      if (!key) { sendJson({ ok: false, error: 'key 不能为空' }, 400); return true; }
+      const original = String(body.key ?? '').trim();
+      if (!original) { sendJson({ ok: false, error: 'key 不能为空' }, 400); return true; }
+      const key = req.headers['x-agent-token'] ? original : resolveGroupWakeWriteKey(original);
+      if (!key) {
+        sendJson({ ok: false, error: '群号存在跨平台歧义，请使用 qq:group:群号 或 wechat:group:群号' }, 409);
+        return true;
+      }
       if (req.headers['x-agent-token'] && !ctx.agentTokenOk(key, req.headers['x-agent-token'])) { sendJson({ ok: false, error: 'agent token 无效' }, 403); return true; }
       if (req.headers['x-agent-token'] && !ctx.v2SessionAllowed(key)) { sendJson({ ok: false, error: '目标不在当前模式允许范围内' }, 403); return true; }
       if (req.headers['x-agent-token'] && !ctx.v2ToolEnabled('setWakeConfig')) { sendJson({ ok: false, error: '工具未启用：qq_set_wake_config' }, 403); return true; }
@@ -1212,6 +1235,11 @@ export function createSocialV2WakeAndWaitRoutes(ctx) {
         }
       } else if (Number(current.maxWakePerHour) > 0) {
         next.maxWakePerHour = Math.min(200, Math.round(Number(current.maxWakePerHour)));
+      } else {
+        const persistedMaxHour = Number(ctx.resolveSessionWakeCustomV2?.(key)?.maxWakePerHour) || 0;
+        if (persistedMaxHour > 0) {
+          next.maxWakePerHour = Math.min(200, Math.round(persistedMaxHour));
+        }
       }
       // 控制台档位锁定：禁止智能体在群聊里自己切回 active / anyMessage=true 或擅自调高随机概率导致 100% 参团刷屏。
       if (req.headers['x-agent-token'] && ctx.cfg.socialV2?.wake?.lockAgentWakeOverride !== false && !isPrivateSessionKey(key)) {
@@ -1296,6 +1324,12 @@ export function createSocialV2WakeAndWaitRoutes(ctx) {
       }
 
       const markedCount = acknowledgeOnClose ? ctx.acknowledgeMessagesV2(st, throughSeq) : 0;
+      if (!req.headers['x-agent-token']) {
+        const customPatch = {};
+        if ('maxWakePerHour' in input) customPatch.maxWakePerHour = next.maxWakePerHour || 0;
+        if ('probability' in inputTriggers) customPatch.probability = next.triggers.probability;
+        if (Object.keys(customPatch).length > 0) persistSessionWakeCustomTuning(key, customPatch);
+      }
       st.wakeConfig = next;
       st.wakeConfig.lastWakeAt = st.wakeConfig.lastWakeAt || 0;
       st.wakeConfig.wakeCount = st.wakeConfig.wakeCount || 0;
@@ -1371,14 +1405,50 @@ export function createSocialV2WakeAndWaitRoutes(ctx) {
           if (ck) seenKeys.add(ck);
         }
       };
+      const checkSessionPermitted = (rawKey) => {
+        const m = /^(?:(qq|wechat):)?(group|private):(\S+)$/i.exec(String(rawKey ?? '').trim());
+        if (!m) return true;
+        if (typeof ctx.allowed !== 'function') return true;
+        return Boolean(ctx.allowed(m[2].toLowerCase(), m[3], ctx.cfg, m[1] ? m[1].toLowerCase() : 'qq'));
+      };
+      const cachedContacts = typeof ctx.getMemContactsCached === 'function' ? await ctx.getMemContactsCached() : null;
+      const resolveWxMeta = (rawKey) => {
+        const kStr = String(rawKey || '');
+        if (!kStr.startsWith('wechat:')) return null;
+        const rec = ctx.whaleWechatAdapter?.idStore?.getBySessionKey?.(kStr)
+          || ctx.whaleWechatAdapter?.idStore?.findBySessionKey?.(kStr)
+          || null;
+        if (rec) {
+          return {
+            displayName: String(rec.name || rec.nickname || rec.remark || '').trim(),
+            rawId: String(rec.wxid || rec.rawId || '').trim(),
+          };
+        }
+        const mKey = /^wechat:(group|private):(\S+)$/i.exec(kStr);
+        if (cachedContacts && mKey) {
+          const pool = mKey[1].toLowerCase() === 'group' ? (cachedContacts.groups || []) : (cachedContacts.friends || []);
+          const hit = pool.find((it) => it?.platform === 'wechat' && String(it.group_id ?? it.user_id ?? it.id ?? '') === mKey[2]);
+          if (hit) {
+            return {
+              displayName: String(hit.group_name || hit.nickname || hit.card || hit.name || '').trim(),
+              rawId: String(hit.rawId || hit.wxid || '').trim(),
+            };
+          }
+        }
+        return null;
+      };
       for (const [key, st] of ctx.socialV2.conversations) {
         addSeen(key);
         const wakeTimes = Array.isArray(st.wakeTimes) ? st.wakeTimes : [];
         const wakesLastMinute = wakeTimes.filter((t) => nowTs - t < 60000).length;
         const wakesLastHour = wakeTimes.filter((t) => nowTs - t < 3600000).length;
         const wakeOverride = typeof ctx.resolveSessionWakeOverrideV2 === 'function' ? ctx.resolveSessionWakeOverrideV2(key) : null;
+        const wxMeta = resolveWxMeta(key);
         list.push({
           key,
+          ...(wxMeta?.displayName ? { displayName: wxMeta.displayName } : {}),
+          ...(wxMeta?.rawId ? { rawId: wxMeta.rawId } : {}),
+          isAllowed: checkSessionPermitted(key),
           wakeConfig: st.wakeConfig,
           sessionWakePreset: wakeOverride?.preset || '',
           modelOverride: resolveModelOv(key),
@@ -1394,7 +1464,7 @@ export function createSocialV2WakeAndWaitRoutes(ctx) {
         });
       }
       // 重启桥接后尚未收到新消息的白名单群与已配置单群预设的群也需在监控列表可见，方便随时原地切换档位
-      const candidateGroupKeys = [];
+      const candidateGroupKeys = new Set();
       const normalizeAllowGroup = (raw) => {
         const s = String(raw ?? '').trim();
         if (!s || s === '*') return '';
@@ -1411,9 +1481,20 @@ export function createSocialV2WakeAndWaitRoutes(ctx) {
         if (/^(?:qq|wechat):group:/i.test(cand)) return cand;
         return `qq:group:${bareId}`;
       };
-      for (const g of (Array.isArray(ctx.cfg?.allow?.groups) ? ctx.cfg.allow.groups : [])) {
-        const gk = normalizeAllowGroup(g);
-        if (gk) candidateGroupKeys.push(gk);
+      if ((ctx.cfg?.groupAccessMode ?? ctx.cfg?.accessMode) === 'blacklist') {
+        const cachedGroups = Array.isArray(cachedContacts?.groups) ? cachedContacts.groups : [];
+        for (const g of cachedGroups) {
+          const gid = String(g?.group_id ?? g?.id ?? '').trim();
+          if (!gid) continue;
+          const plat = g?.platform === 'wechat' ? 'wechat' : 'qq';
+          const gk = `${plat}:group:${gid}`;
+          if (checkSessionPermitted(gk)) candidateGroupKeys.add(gk);
+        }
+      } else {
+        for (const g of (Array.isArray(ctx.cfg?.allow?.groups) ? ctx.cfg.allow.groups : [])) {
+          const gk = normalizeAllowGroup(g);
+          if (gk) candidateGroupKeys.add(gk);
+        }
       }
       const overridesObj = ctx.cfg.socialV2?.wake?.sessionWakeOverrides;
       if (overridesObj && typeof overridesObj === 'object') {
@@ -1421,11 +1502,16 @@ export function createSocialV2WakeAndWaitRoutes(ctx) {
           const ck = typeof ctx.canonicalV2Key === 'function'
             ? String(ctx.canonicalV2Key(rawK) || '').trim()
             : String(rawK || '').trim();
-          if (/^(?:(?:qq|wechat):)?group:\S+$/i.test(ck)) candidateGroupKeys.push(ck);
+          if (/^(?:(?:qq|wechat):)?group:\S+$/i.test(ck)) candidateGroupKeys.add(ck);
         }
       }
       for (const gKey of candidateGroupKeys) {
         if (seenKeys.has(gKey)) continue;
+        // 只省略旧配置生成的空闲占位。真实会话和原始覆盖项保留，显式平台各自独立。
+        if (/^group:\d+$/.test(gKey) && ['qq', 'wechat'].some((platform) => {
+          const target = `${platform}:${gKey}`;
+          return seenKeys.has(target) || candidateGroupKeys.has(target);
+        })) continue;
         addSeen(gKey);
         const wakeOverride = typeof ctx.resolveSessionWakeOverrideV2 === 'function' ? ctx.resolveSessionWakeOverrideV2(gKey) : null;
         const wakeConfig = typeof ctx.defaultWakeConfigV2 === 'function'
@@ -1439,8 +1525,12 @@ export function createSocialV2WakeAndWaitRoutes(ctx) {
                 probability: Number(ctx.cfg.socialV2?.wake?.recommendedProbability ?? 0.05) || 0,
               },
             };
+        const wxMeta = resolveWxMeta(gKey);
         list.push({
           key: gKey,
+          ...(wxMeta?.displayName ? { displayName: wxMeta.displayName } : {}),
+          ...(wxMeta?.rawId ? { rawId: wxMeta.rawId } : {}),
+          isAllowed: checkSessionPermitted(gKey),
           wakeConfig,
           sessionWakePreset: wakeOverride?.preset || '',
           modelOverride: resolveModelOv(gKey),
@@ -1458,6 +1548,9 @@ export function createSocialV2WakeAndWaitRoutes(ctx) {
       }
       sendJson({
         ok: true,
+        accessMode: ctx.cfg?.accessMode === 'blacklist' ? 'blacklist' : 'whitelist',
+        groupAccessMode: (ctx.cfg?.groupAccessMode ?? ctx.cfg?.accessMode) === 'blacklist' ? 'blacklist' : 'whitelist',
+        privateAccessMode: (ctx.cfg?.privateAccessMode ?? ctx.cfg?.accessMode) === 'blacklist' ? 'blacklist' : 'whitelist',
         conversations: list,
         sessionWakeOverrides: ctx.cfg.socialV2?.wake?.sessionWakeOverrides || {},
         sessionModelOverrides,
@@ -1527,11 +1620,15 @@ export function createSocialV2WakeAndWaitRoutes(ctx) {
       if (firstWake) st.bootstrapSent = true;
       const effectiveReason = firstWake ? 'bootstrap' : reason;
       ctx.saveSocialV2State();
-      // 和其它唤醒入口保持一致：sendWakePromptV2 是异步的，这里不 await（不能让 HTTP 回复
-      // 等一个可能卡几十秒的模型回合），但必须挂 catch。裸调用一旦 reject 就是
-      // unhandledRejection：Node 会打警告甚至按配置退出进程，而 HTTP 那边已经回了 {ok:true}，
-      // 表面上"唤醒成功"，实际上谁也不知道它失败了。
-      void ctx.sendWakePromptV2(resolvedKey, effectiveReason).catch((error) => ctx.log(`[reserved2] 手动唤醒异常 ${resolvedKey}:`, error?.message ?? error));
+      void Promise.resolve()
+        .then(() => ctx.sendWakePromptV2(resolvedKey, effectiveReason))
+        .catch((error) => {
+          if (firstWake && st.bootstrapSent === true && !(Number(st.wakeConfig?.lastWakeAt) > 0)) {
+            st.bootstrapSent = false;
+            try { ctx.saveSocialV2State(); } catch {}
+          }
+          ctx.log(`[reserved2] 手动唤醒异常 ${resolvedKey}:`, error?.message ?? error);
+        });
       ctx.log(`控制台：手动唤醒 ${resolvedKey}（${effectiveReason}${firstWake && reason !== effectiveReason ? `，首次唤醒，请求原因 ${reason} 已升级为 bootstrap` : ''}）`);
       sendJson({ ok: true, key: resolvedKey, reason: effectiveReason, requestedReason: reason, firstWake });
       return true;
@@ -1592,22 +1689,6 @@ export function createSocialV2WakeAndWaitRoutes(ctx) {
       });
       return true;
     }
-    const parseRouteMessagesList = (input) => {
-      let raw = input;
-      if (typeof raw === 'string') {
-        const t = raw.trim();
-        if (t.startsWith('[') || t.startsWith('"')) {
-          try {
-            const p = JSON.parse(t);
-            if (Array.isArray(p)) raw = p.map(String);
-            else if (typeof p === 'string') raw = p;
-          } catch {}
-        }
-      }
-      return Array.isArray(raw)
-        ? raw.map((m) => String(m ?? '').trim()).filter(Boolean)
-        : (typeof raw === 'string' ? [String(raw).trim()].filter(Boolean) : []);
-    };
     if (req.method === 'POST' && url.pathname === '/api/socialV2/send-poke') {
       const body = await readBody();
       const key = String(body.key ?? '').trim();
@@ -1622,8 +1703,10 @@ export function createSocialV2WakeAndWaitRoutes(ctx) {
       const target = validateRouteSessionTarget(key, body.platform ?? body.channel, ctx);
       if (!target.ok) { sendJson({ ok: false, error: target.error }, target.status); return true; }
       const { kind, id, platform } = target;
-      if (platform === 'wechat') {
-        sendJson({ ok: false, error: '当前 PC 微信通道暂不支持发送拍一拍，请改用文字或表情互动' }, 400);
+      const targetBot = ctx.getBotForKey ? ctx.getBotForKey(key) : ctx.bot;
+      const isWhaleWechat4x = platform === 'wechat' && Boolean(targetBot?.peerId === 'whale-wechat-4x' || ctx.whaleWechatAdapter?.isTransportReady?.());
+      if (platform === 'wechat' && !isWhaleWechat4x) {
+        sendJson({ ok: false, error: '当前 PC 微信 3.9 通道暂不支持发送拍一拍；若使用微信 4.x 外部桥请先确保桥接在线' }, 400);
         return true;
       }
       if (!ctx.modeAllowed(key, kind, id, ctx.cfg, ctx.currentMode, platform)) {
@@ -1632,7 +1715,6 @@ export function createSocialV2WakeAndWaitRoutes(ctx) {
       }
       if (ctx.shouldBlockSilentReply(key)) { sendJson({ ok: false, error: '静默模式已开启，当前不允许拍一拍' }, 403); return true; }
       const st = ctx.getSocialV2State(key);
-      const targetBot = ctx.getBotForKey ? ctx.getBotForKey(key) : ctx.bot;
       let resolvedTargetUid = '';
       let resolvedDisplayName = '';
       if (kind === 'group') {
@@ -1641,15 +1723,22 @@ export function createSocialV2WakeAndWaitRoutes(ctx) {
           targetBot,
           groupId: id,
         });
-        if (!resolved.userId) {
+        if (!resolved.userId && isWhaleWechat4x) {
+          const cleanWxTarget = rawTargetInput.replace(/^@+/, '').trim();
+          const lastPeer = [...(st.unread || []), ...(st.recentMessages || [])].findLast((m) => m && !m.isSelf);
+          resolvedTargetUid = String(lastPeer?.userId || id);
+          resolvedDisplayName = (!/^(?:auto|back|回拍|拍回去)$/i.test(cleanWxTarget) && cleanWxTarget)
+            || String(lastPeer?.sender || '').trim();
+        } else if (!resolved.userId) {
           sendJson({ ok: false, error: resolved.error || 'targetUserId 必须是正整数 QQ 号或群内成员昵称' }, 400);
           return true;
+        } else {
+          resolvedTargetUid = resolved.userId;
+          resolvedDisplayName = resolved.displayName || '';
         }
-        resolvedTargetUid = resolved.userId;
-        resolvedDisplayName = resolved.displayName || '';
       } else {
         const cleanPrivTarget = rawTargetInput.replace(/^@+/, '').trim();
-        if (cleanPrivTarget && !/^[1-9]\d*$/.test(cleanPrivTarget)) {
+        if (cleanPrivTarget && !/^[1-9]\d*$/.test(cleanPrivTarget) && !isWhaleWechat4x) {
           const peerMatched = /^(?:你|对方|auto|back|回拍|拍回去|主人|老大|管理员)$/i.test(cleanPrivTarget)
             || [...(st.recentMessages || [])].some((m) => m && !m.isSelf && String(m.sender || '').trim() === cleanPrivTarget);
           if (!peerMatched) {
@@ -1658,10 +1747,13 @@ export function createSocialV2WakeAndWaitRoutes(ctx) {
           }
         }
         resolvedTargetUid = String(id);
+        if (isWhaleWechat4x && cleanPrivTarget && !/^(?:你|对方|auto|back|回拍|拍回去)$/i.test(cleanPrivTarget)) {
+          resolvedDisplayName = cleanPrivTarget;
+        }
       }
       const sendGuard = ctx.captureSendGuard(key, { ai: true });
-      // 群聊必须确认目标确实是本群成员（私聊天然只有双方，无需校验）。
-      if (kind === 'group') {
+      // 群聊必须确认目标确实是本群成员（私聊与微信 4.x UIA 桥接无 QQ 群成员号表时豁免）。
+      if (kind === 'group' && !isWhaleWechat4x) {
         const memberError = await ctx.assertGroupMember(id, resolvedTargetUid, platform);
         if (memberError) { sendJson({ ok: false, error: memberError }, 403); return true; }
       }
@@ -1669,7 +1761,7 @@ export function createSocialV2WakeAndWaitRoutes(ctx) {
         const pPoke = ctx.botPermissions.evaluate({ action: 'sendPoke', actorRole: 'autonomous', groupId: String(id), sessionKey: key, commit: true });
         if (!pPoke.allowed) { sendJson({ ok: false, error: pPoke.reason }, 403); return true; }
       }
-      const sendCfg = ctx.cfg.socialV2?.send ?? {};
+      const sendCfg = sessionSendConfig(ctx.cfg, key, ctx.isOwnerChatSessionKey);
       const now = Date.now();
       const maxPerMinute = Number(sendCfg.maxSendPerMinute) || 0;
       const maxPerHour = Number(sendCfg.maxSendPerHour) || 0;
@@ -1688,14 +1780,14 @@ export function createSocialV2WakeAndWaitRoutes(ctx) {
           blocked.statusCode = 403;
           throw blocked;
         }
-        const pokeRes = await executeOneBotPoke(targetBot, {
-          kind,
-          groupId: id,
-          userId: resolvedTargetUid,
-        });
-        st.lastActionAt = now;
-        st.lastAiReplyAt = now;
-        st.wakeConfig.noActionCount = 0;
+        const pokeRes = isWhaleWechat4x && typeof ctx.whaleWechatAdapter?.enqueuePatAction === 'function'
+          ? { actionUsed: 'whale_wechat_pat', ...(ctx.whaleWechatAdapter.enqueuePatAction(target.key || key, { targetUid: resolvedTargetUid, targetName: resolvedDisplayName })) }
+          : await executeOneBotPoke(targetBot, {
+              kind,
+              groupId: id,
+              userId: resolvedTargetUid,
+            });
+        recordReplySuccess(st, now);
         const canonKey = typeof ctx.canonicalV2Key === 'function' ? (ctx.canonicalV2Key(key) || key) : key;
         const sid = ctx.state?.sessions?.[canonKey] || ctx.state?.sessions?.[key];
         if (sid) ctx.sendToolSucceededSessions?.add(sid);
@@ -1818,7 +1910,7 @@ export function createSocialV2WakeAndWaitRoutes(ctx) {
       }
       const sendGuard = ctx.captureSendGuard(key, { ai: true });
       const now = Date.now();
-      const sendCfg = ctx.cfg.socialV2?.send ?? {};
+      const sendCfg = sessionSendConfig(ctx.cfg, key, ctx.isOwnerChatSessionKey);
       const maxPerMinute = Number(sendCfg.maxSendPerMinute) || 0;
       const maxPerHour = Number(sendCfg.maxSendPerHour) || 0;
       if (!Array.isArray(st.reactionTimes)) st.reactionTimes = [];
@@ -1912,6 +2004,10 @@ export function createSocialV2WakeAndWaitRoutes(ctx) {
     if (req.method === 'POST' && url.pathname === '/api/socialV2/affection-adjust') {
       const body = await readBody();
       const key = String(body?.key ?? '').trim();
+      if (ctx.ownerContext?.isTargetKey?.(key)) {
+        sendJson({ ok: false, error: '主人私聊已使用 外部角色，禁止本地记忆或好感度双写' }, 403);
+        return true;
+      }
       if (!key) { sendJson({ ok: false, error: 'key 不能为空' }, 400); return true; }
       if (req.headers['x-agent-token'] && !ctx.agentTokenOk(key, req.headers['x-agent-token'])) { sendJson({ ok: false, error: 'agent token 无效' }, 403); return true; }
       if (req.headers['x-agent-token'] && !ctx.v2SessionAllowed(key)) { sendJson({ ok: false, error: '目标不在当前模式允许范围内' }, 403); return true; }

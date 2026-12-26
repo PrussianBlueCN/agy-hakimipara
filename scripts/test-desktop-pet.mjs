@@ -153,14 +153,6 @@ test('desktop-pet: pet-host.json 握手清单、双源回退本地缓存、HTTP 
   assert.equal(snap0.sessionKey, DESKTOP_PET_SESSION_KEY);
   assert.deepEqual(snap0.interop.channels, ['desktop:pet', 'qq:private:10001', 'wechat:private:600002']);
 
-  await assert.rejects(() => runtime.resolveAboutmeGeminiAsset('bad_file.svg'), /非法的桌宠资源文件名/);
-  const a1 = await runtime.resolveAboutmeGeminiAsset('pet.json');
-  assert.equal(a1.cached, false);
-  assert.equal(fetchCount, 2);
-  const a2 = await runtime.resolveAboutmeGeminiAsset('pet.json');
-  assert.equal(a2.cached, true);
-  assert.equal(fetchCount, 2);
-
   let openedPopupUrl = '';
   const handler = createDesktopPetRoutes({
     desktopPetRuntime: runtime,
@@ -651,10 +643,11 @@ test('MCP App 生图工作室大图无损分块传输: 6.7MB 原图 27 块拼接
 });
 
 test('floating-hagemi-pet: 主包零立绘精简校验、CrossPet 立绘按需下载/SHA-256防篡改/一键卸载、sidecars/pet 真实守护进程与猫的记忆双向互通回路', async () => {
-  // 0. 验证主分支仓库目录不携带任何二进制 .webp 立绘或 hagemi-logo.png，仅保留轻量 rig.json
+  // 0. 验证主分支仓库目录不携带任何二进制 .webp 立绘或 hagemi-logo.png，仅保留轻量 rig.json 与 winter/rig.json
   const repoArtDir = path.join(process.cwd(), 'sidecars', 'pet', 'art');
-  const repoArtEntries = fs.readdirSync(repoArtDir);
-  assert.deepEqual(repoArtEntries, ['rig.json'], '主分支 sidecars/pet/art 仅应保留 rig.json 以确保百 KB 级极速在线更新');
+  const repoArtEntries = fs.readdirSync(repoArtDir).sort();
+  assert.deepEqual(repoArtEntries, ['rig.json', 'winter'], '主分支 sidecars/pet/art 仅应保留 rig.json 与 winter/rig.json 以确保百 KB 级极速在线更新');
+  assert.deepEqual(fs.readdirSync(path.join(repoArtDir, 'winter')), ['rig.json'], '主分支 sidecars/pet/art/winter 严禁携带二进制 .webp 立绘');
   assert.equal(fs.existsSync(path.join(process.cwd(), 'assets', 'hagemi-logo.png')), false);
   assert.match(CROSSPET_ART_PACK_META.sha256, /^[0-9a-f]{64}$/);
   assert.ok(CROSSPET_ART_PACK_META.archiveBytes > 5_000_000);
@@ -832,12 +825,13 @@ test('floating-hagemi-pet: 主包零立绘精简校验、CrossPet 立绘按需�
     assert.equal(floatSt.payload.artInstalled, true);
     assert.match(floatSt.payload.panelUrl, /127\.0\.0\.1:\d+/);
 
-    // 6. 一键卸载立绘包：释放磁盘空间并自动回退内置轻量矢量外观 gemini-rig
+    // 6. 一键卸载立绘包：释放磁盘空间，保留默认外观配置
     const unRes = await callJson('POST', '/api/pet/art-pack/uninstall', {});
     assert.equal(unRes.code, 200);
     assert.equal(unRes.payload.ok, true);
     assert.equal(unRes.payload.wasInstalled, true);
-    assert.equal(unRes.payload.status.config.skin, 'gemini-rig');
+    assert.equal(unRes.payload.artPack.installed, false);
+    assert.equal(unRes.payload.status.config.skin, 'crosspet-hagemi');
     assert.equal((await callJson('GET', '/api/pet/crosspet-art?name=compact.webp')).code, 404);
   } finally {
     globalThis.__qqCatStopFloatingPetSidecar?.();

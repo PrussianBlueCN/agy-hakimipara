@@ -12,7 +12,7 @@ import { remoteCatalog, taskSelection } from '../remote-task-cli.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { refreshClientLsOnebotMcp } from '../client-ls-runner.js';
-import { normalizeRemoteTaskConfig } from '../remote-task-runner.js';
+import { normalizeRemoteTaskConfig } from '../remote-task/command-and-prompt.js';
 
 export function createRemoteTaskRoutes(ctx) {
   return async function handleRemoteTaskRoutes(req, res, url, { readBody, sendJson }) {
@@ -46,6 +46,11 @@ export function createRemoteTaskRoutes(ctx) {
       return true;
     }
 
+    if (url.pathname === '/api/remote-task/agent/owner-chat') {
+      sendJson({ ok: false, error: '日常聊天不派活。请使用 /agy 或引用任务消息。' }, 403, { safeError: true });
+      return true;
+    }
+
     // 以下管理端接口严禁带 x-agent-call 的智能体调用
     if (url.pathname.startsWith('/api/remote-task/') && req.headers['x-agent-call'] !== undefined) {
       sendJson({ ok: false, error: '该接口仅限管理端访问' }, 403, { safeError: true });
@@ -55,14 +60,18 @@ export function createRemoteTaskRoutes(ctx) {
     if (req.method === 'GET' && url.pathname === '/api/remote-task/config') {
       const liveCfg = typeof ctx.getCfg === 'function' ? ctx.getCfg() : (ctx.cfg || {});
       const config = normalizeRemoteTaskConfig(liveCfg?.remoteTask);
-      const catalog = ctx.api?.routing ? await remoteCatalog(ctx.api) : null;
+      // Keep the shutdown switch and history usable even when AGY is offline.
+      const catalog = ctx.api?.routing ? await remoteCatalog(ctx.api).catch(() => ({
+        policy: 'account-only', ids: [], source: 'fallback', probed: false,
+      })) : null;
       let selection = null;
-      if (catalog) {
+      if (catalog && catalog.source !== 'fallback') {
         try { selection = taskSelection(catalog, config.model, config.effort); } catch {}
       }
       sendJson({
         ok: true, config, catalog, selection,
-        backend: ctx.api?.getLiveStatus?.().backend,
+        availableModels: catalog?.source === 'fallback' ? [] : (catalog?.models || []),
+        backend: ctx.api?.getLiveStatus?.()?.backend,
         status: runner.getStatusSnapshot(),
       });
       return true;
@@ -70,6 +79,10 @@ export function createRemoteTaskRoutes(ctx) {
 
     if (req.method === 'POST' && url.pathname === '/api/remote-task/config') {
       const body = await readBody();
+      if (body?.resumeCount !== undefined && ![3, 4, 5].includes(body.resumeCount)) {
+        sendJson({ ok: false, error: '/agy resume 显示的对话数只能选 3、4 或 5。' }, 400, { safeError: true });
+        return true;
+      }
       const liveCfg = typeof ctx.getCfg === 'function' ? ctx.getCfg() : (ctx.cfg || {});
       const prevCfg = normalizeRemoteTaskConfig(liveCfg?.remoteTask);
       const mergedInput = {
@@ -78,9 +91,16 @@ export function createRemoteTaskRoutes(ctx) {
       };
       const nextCfg = normalizeRemoteTaskConfig(mergedInput);
       // Always allow switching off even when discovery/login is unavailable.
-      if (nextCfg.enabled && ctx.api?.routing && (body.model !== undefined || body.effort !== undefined)) {
+      if (nextCfg.enabled && ctx.api?.routing && (body?.model !== undefined || body?.effort !== undefined)) {
         try {
           const catalog = await remoteCatalog(ctx.api);
+          // A model probe can finish after a different client has revoked
+          // access or stopped the runner. Never restore that old snapshot.
+          const latest = typeof ctx.getCfg === 'function' ? ctx.getCfg() : ctx.cfg;
+          if (JSON.stringify(normalizeRemoteTaskConfig(latest?.remoteTask)) !== JSON.stringify(prevCfg)) {
+            sendJson({ ok: false, error: '远程任务配置已经变化，请刷新后再保存。' }, 409, { safeError: true });
+            return true;
+          }
           if (!catalog.probed && catalog.source === 'fallback') throw new Error('未获取到 AGY 实际模型清单');
           Object.assign(nextCfg, taskSelection(catalog, mergedInput.model, mergedInput.effort));
         } catch (error) {

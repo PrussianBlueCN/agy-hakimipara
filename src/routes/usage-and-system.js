@@ -8,7 +8,8 @@ import { pathToFileURL } from 'node:url';
 import { estimatePreToggleSavings } from '../prompt-audit.js';
 import { ensureRuntimeInitialized, resolveNodeRuntimeExecutable } from '../runtime-paths.js';
 import { runSystemDoctor } from '../doctor.js';
-import { probeClientLsSpeedupHealth } from '../client-ls-runner.js';
+import { cleanupArchivedCatConversations } from '../client-ls-maintenance.js';
+import { probeClientLsSpeedupHealth, unregisterCatClientConversation } from '../client-ls-runner.js';
 import {
   CUSTOM_UPDATE_NOTICE,
   requiresManualMerge,
@@ -16,8 +17,14 @@ import {
   normalizeUpdaterConfig,
   resolveUpdaterTarget,
 } from '../self-updater.js';
-
-const PROCESS_BOOT_ID = `${process.pid}-${Date.now().toString(36)}`;
+import {
+  PROCESS_BOOT_AT,
+  PROCESS_BOOT_ID,
+  computeBridgeCodeFingerprint,
+  createBridgeRuntimeOwnerState,
+  readLiveSidecarGuardian,
+  spawnReplacementBridgeDetached,
+} from '../bridge-lifecycle.js';
 
 /**
  * 在线热更新前静默备份用户配置、角色状态与角色卡，防止升级中断或外部覆盖导致配置丢失。
@@ -96,6 +103,47 @@ export function createUsageAndSystemRoutes(ctx) {
     appendActivity,
     log,
   } = ctx;
+
+  const resolveStateDir = () => ctx.STATE_DIR || (ROOT ? path.join(ROOT, 'state') : '');
+  const collectLiveActiveConvIds = () => {
+    const ids = new Set();
+    try {
+      const live = ctx.getApi?.()?.getLiveStatus?.();
+      for (const s of (Array.isArray(live?.sessions) ? live.sessions : [])) {
+        for (const v of [s?.sessionId, s?.convId, s?.cascadeId, s?.standbyConvId]) {
+          if (typeof v === 'string' && v.trim()) ids.add(v.trim());
+        }
+      }
+    } catch {}
+    try {
+      for (const t of (ctx.remoteTaskRunner?.listTasks?.() || [])) {
+        if (t?.status === 'running' && typeof t?.conversationId === 'string' && t.conversationId.trim()) {
+          ids.add(t.conversationId.trim());
+        }
+      }
+    } catch {}
+    return [...ids];
+  };
+
+  if (ctx.enableFullBridgeRoutes === true && resolveStateDir()) {
+    const autoTimer = setInterval(() => {
+      const curCfg = typeof getCfg === 'function' ? getCfg() : null;
+      const hrs = Number(curCfg?.agy?.autoCleanupArchivedHours) || 0;
+      if (hrs <= 0) return;
+      void cleanupArchivedCatConversations({
+        stateDir: resolveStateDir(),
+        activeIds: collectLiveActiveConvIds(),
+        maxAgeMs: Math.max(1, hrs) * 3600_000,
+        discoverClientLanguageServer,
+        callClientLsRpc,
+        unregisterSandbox: unregisterCatClientConversation,
+        log,
+      }).then((r) => {
+        if (r?.deleted > 0) log?.(`[client-ls] 定时自动清理已废弃猫猫归档会话 ${r.deleted} 条（保留阈值 ${hrs}h）`);
+      }).catch(() => {});
+    }, 3600_000);
+    autoTimer.unref?.();
+  }
 
   return async function handleUsageAndSystemRoutes(req, _res, url, { readBody, sendJson }) {
     const cfg = getCfg();
@@ -234,6 +282,8 @@ export function createUsageAndSystemRoutes(ctx) {
           directAtTurbo: fp.directAtTurbo === true,
           adaptiveQuestions: fp.adaptiveQuestions !== false,
           adaptiveMerge: fp.adaptiveMerge !== false,
+          smartMergeCadence: fp.smartMergeCadence !== false,
+          dynamicPromptBudget: fp.dynamicPromptBudget !== false,
           streamClosedShort: fp.streamClosedShort !== false,
           voiceQueueOverlap: fp.voiceQueueOverlap !== false,
           lazyToolGuides: fp.lazyToolGuides !== false,
@@ -279,14 +329,68 @@ export function createUsageAndSystemRoutes(ctx) {
         }
         return true;
       }
+      if (req.method === 'POST' && url.pathname === '/api/system/cleanup-archived-sessions') {
+        try {
+          let body = {};
+          try { body = (await readBody()) || {}; } catch { body = {}; }
+          const olderThanHours = Math.max(0, Number(body?.olderThanHours) || 0);
+          const out = await cleanupArchivedCatConversations({
+            stateDir: resolveStateDir(),
+            activeIds: collectLiveActiveConvIds(),
+            maxAgeMs: olderThanHours > 0 ? olderThanHours * 3600_000 : 0,
+            discoverClientLanguageServer,
+            callClientLsRpc,
+            unregisterSandbox: unregisterCatClientConversation,
+            log,
+          });
+          if (out.ok) {
+            log?.(`控制台：一键清理已废弃猫猫归档会话完成（删除 ${out.deleted} 条，跳过活跃 ${out.skippedActive} 条，清理陈旧登记 ${out.prunedStale} 条）`);
+            appendActivity?.(`[system] 清理猫猫旧归档会话：删除 ${out.deleted} 条 / 扫描 ${out.scanned} 条`);
+          }
+          sendJson(out, out.ok ? 200 : 400);
+        } catch (err) {
+          sendJson({ ok: false, error: err?.message ?? String(err) }, 500, { safeError: true });
+        }
+        return true;
+      }
+      const resolveOwnerState = () => {
+        if (!globalThis.__qqCatBridgeOwnerState) {
+          globalThis.__qqCatBridgeOwnerState = createBridgeRuntimeOwnerState(process.env, { codeRoot: CODE_ROOT });
+        }
+        return globalThis.__qqCatBridgeOwnerState;
+      };
       if (req.method === 'GET' && url.pathname === '/api/system/version') {
+        const ownerState = resolveOwnerState();
         sendJson({
           ok: true,
           bootId: PROCESS_BOOT_ID,
+          bootAt: PROCESS_BOOT_AT,
+          pid: process.pid,
+          codeRoot: CODE_ROOT,
+          codeFingerprint: computeBridgeCodeFingerprint(CODE_ROOT),
+          restarting: Boolean(ownerState.restarting),
+          ownerState: ownerState.snapshot(),
           uiAssetVer: typeof getConsoleAssetVer === 'function' ? getConsoleAssetVer() : '',
           local: getLocalVersionInfo(CODE_ROOT),
           updaterConfig: normalizeUpdaterConfig(cfg?.updater),
           installedDir: getInstalledPluginDir(),
+        });
+        return true;
+      }
+      if (req.method === 'POST' && url.pathname === '/api/system/claim-owner') {
+        const body = (await readBody()) || {};
+        const ownerState = resolveOwnerState();
+        const snap = ownerState.claim({
+          kind: body?.kind,
+          pid: body?.pid,
+          ppid: body?.ppid,
+        });
+        sendJson({
+          ok: true,
+          bootId: PROCESS_BOOT_ID,
+          bootAt: PROCESS_BOOT_AT,
+          pid: process.pid,
+          ownerState: snap,
         });
         return true;
       }
@@ -539,22 +643,34 @@ export function createUsageAndSystemRoutes(ctx) {
                 }
 
                 if (shouldRecycle) {
+                  const ownerState = resolveOwnerState();
+                  ownerState.restarting = true;
                   log('[updater] 在线更新完成，正在平滑退出子进程以便守护器加载新版代码…');
+                  try { globalThis.__qqCatGracefulStopSubsystems?.({ closeServers: true }); } catch {}
                   try { saveState(); } catch {}
-                  try { saveSocialV2State(); } catch {}
+                  try { saveSocialV2State({ immediate: true }); } catch {}
                   releaseLock();
-                  if (!process.env.QQ_CAT_SIDECAR_MODE && !process.env.ANTIGRAVITY_SIDECAR_WEB_PORT) {
+                  const stateDir = ROOT ? path.join(ROOT, 'state') : '';
+                  const hasLiveSidecar = Boolean(process.env.QQ_CAT_SIDECAR_MODE && readLiveSidecarGuardian(stateDir).alive);
+                  if (!hasLiveSidecar && !process.env.ANTIGRAVITY_SIDECAR_WEB_PORT && process.env.QQ_CAT_SUPERVISED !== '1') {
                     try {
                       const nextBridge = path.join(fs.existsSync(targetPluginDir) ? targetPluginDir : CODE_ROOT, 'src', 'bridge.js');
-                      const bootExpr = `setTimeout(() => { import(${JSON.stringify(pathToFileURL(nextBridge).href)}).catch(() => {}); }, 450);`;
                       const nodeRuntime = resolveNodeRuntimeExecutable();
-                      spawnDetached(nodeRuntime.command, ['-e', bootExpr], {
-                        cwd: ROOT,
-                        env: { ...process.env, ...nodeRuntime.env, QQ_CAT_DATA_DIR: ROOT },
-                        detached: true,
-                        stdio: 'ignore',
-                        windowsHide: true,
-                      }).unref();
+                      spawnReplacementBridgeDetached({
+                        nextBridgePath: nextBridge,
+                        dataDir: ROOT,
+                        nodeRuntime,
+                        spawnFn: spawnDetached,
+                        delayMs: 420,
+                        extraEnv: {
+                          QQ_CAT_OWNER_KIND: 'self-update',
+                          QQ_CAT_OWNER_PID: '0',
+                          QQ_CAT_OWNER_PPID: '0',
+                          QQ_CAT_MCP_CONSOLE_PID: '',
+                          QQ_CAT_MCP_CONSOLE_PPID: '',
+                          QQ_CAT_ATTACHED_MCP_JSON: '',
+                        },
+                      });
                     } catch {}
                   }
                   process.exit(0);

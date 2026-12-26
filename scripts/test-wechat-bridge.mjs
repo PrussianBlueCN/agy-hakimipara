@@ -161,12 +161,15 @@ async function run() {
     const mapData = JSON.parse(fs.readFileSync(mapFile, 'utf8'));
     assert.ok(mapData.entries?.['g:wx_group_demo']?.id === firstMsg.group_id);
 
-    // The WebSocket receipt and mock stdout arrive over separate pipes.
-    const stdoutDeadline = Date.now() + 2000;
-    while (Date.now() < stdoutDeadline && !stdoutLines.join('').includes('wx_img_')) {
+    // The WebSocket acknowledgement and the child's stdout use separate
+    // pipes. The acknowledgement may arrive before the final log chunk.
+    const outputDeadline = Date.now() + 3000;
+    let joinedOut = stdoutLines.join('');
+    while (Date.now() < outputDeadline && !child.stdout.readableEnded
+      && !['收到喵～这是微信测试回复', '看图', 'wx_img_'].every(part => joinedOut.includes(part))) {
       await new Promise(resolve => setTimeout(resolve, 20));
+      joinedOut = stdoutLines.join('');
     }
-    const joinedOut = stdoutLines.join('');
     assert.ok(joinedOut.includes('收到喵～这是微信测试回复'), 'mock stdout should record group text reply');
     assert.ok(joinedOut.includes('看图'), 'mock stdout should record private text reply');
     assert.ok(joinedOut.includes('wx_img_'), 'mock stdout should materialize base64 image file');
@@ -1171,7 +1174,7 @@ async function run() {
     try { child.kill(); } catch {}
     try { bot.close(); } catch {}
     await new Promise((resolve) => server.close(resolve));
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
   }
 }
 

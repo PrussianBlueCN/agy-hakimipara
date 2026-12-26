@@ -14,6 +14,8 @@
   var STORAGE_DRAWER_MOD_KEY = 'agy-hakimipara-sidebar-drawer-module';
   var STORAGE_HIDDEN_COLLAPSED_KEY = 'agy-hakimipara-hidden-plugins-collapsed';
   var STORAGE_HIDDEN_PLUGINS_KEY = 'agy-hakimipara-hidden-plugins';
+  var STORAGE_HIDDEN_VIEWS_KEY = 'agy-hakimipara-hidden-views';
+  var STORAGE_DISABLED_FEATURES_KEY = 'agy-hakimipara-disabled-features';
   var LONG_PRESS_MS = 320;
   var MOVE_CANCEL_PX = 8;
   var sidebarEditGen = 0;
@@ -41,9 +43,11 @@
   var state = {
     mode: logic.normalizeSidebarMode(readStorage(STORAGE_MODE_KEY) || document.documentElement.dataset.sidebarMode),
     orderByModule: readJsonStorage(STORAGE_ORDER_KEY, {}),
-    expandedByModule: readJsonStorage(STORAGE_EXPANDED_KEY, {}),
+    expandedByModule: Object.assign({ channels: true }, readJsonStorage(STORAGE_EXPANDED_KEY, {})),
     activeDrawerModule: logic.normalizeModuleId(readStorage(STORAGE_DRAWER_MOD_KEY) || 'daily'),
     hiddenPluginsCollapsed: readStorage(STORAGE_HIDDEN_COLLAPSED_KEY) !== '0',
+    hiddenViews: Array.isArray(readJsonStorage(STORAGE_HIDDEN_VIEWS_KEY, [])) ? readJsonStorage(STORAGE_HIDDEN_VIEWS_KEY, []) : [],
+    disabledFeatures: Array.isArray(readJsonStorage(STORAGE_DISABLED_FEATURES_KEY, [])) ? readJsonStorage(STORAGE_DISABLED_FEATURES_KEY, []) : [],
     activeView: '',
     dynamicViewToModule: {},
     suppressNextClickUntil: 0,
@@ -119,6 +123,19 @@
       : [];
   }
 
+  function collectAllCandidateViewIds() {
+    var ids = [];
+    getModuleGroups().forEach(function (g) {
+      getGroupCapsules(g).forEach(function (btn) {
+        if (!isBaseHiddenCapsule(btn)) {
+          var cid = getCapsuleId(btn);
+          if (cid && ids.indexOf(cid) === -1) ids.push(cid);
+        }
+      });
+    });
+    return ids;
+  }
+
   function getSidebarPrefsSnapshot() {
     return {
       mode: state.mode === 'drawer' ? 'drawer' : 'list',
@@ -127,6 +144,8 @@
       orderByModule: clonePlainMap(state.orderByModule),
       expandedByModule: clonePlainMap(state.expandedByModule),
       hiddenPlugins: readHiddenPluginsArray(),
+      hiddenViews: logic.sanitizeHiddenViews(state.hiddenViews, collectAllCandidateViewIds()),
+      disabledFeatures: Array.isArray(state.disabledFeatures) ? state.disabledFeatures.slice() : [],
     };
   }
 
@@ -164,6 +183,8 @@
     writeStorage(STORAGE_HIDDEN_COLLAPSED_KEY, state.hiddenPluginsCollapsed ? '1' : '0');
     try { writeStorage(STORAGE_ORDER_KEY, JSON.stringify(state.orderByModule)); } catch (_) {}
     try { writeStorage(STORAGE_EXPANDED_KEY, JSON.stringify(state.expandedByModule)); } catch (_) {}
+    try { writeStorage(STORAGE_HIDDEN_VIEWS_KEY, JSON.stringify(state.hiddenViews || [])); } catch (_) {}
+    try { writeStorage(STORAGE_DISABLED_FEATURES_KEY, JSON.stringify(state.disabledFeatures || [])); } catch (_) {}
     if (!opts || !opts.skipRemoteSync) {
       scheduleSidebarPrefsSync(opts && typeof opts.syncDelayMs === 'number' ? opts.syncDelayMs : 180);
     }
@@ -295,7 +316,21 @@
 
   function renderSidebar(opts) {
     syncModeButtons();
+    try { delete document.documentElement.dataset.prehideSidebar; } catch (_) {}
     var groups = getModuleGroups();
+    var candidateIds = collectAllCandidateViewIds();
+    var sanitizedHidden = logic.sanitizeHiddenViews(state.hiddenViews, candidateIds);
+    var userHiddenSet = new Set(sanitizedHidden);
+    var installedTab = drawerBarEl?.querySelector?.('[data-drawer-module="installed"]');
+    if (installedTab) {
+      var hasInstalled = getGroupCapsules(getGroupById('installed')).some(function (btn) {
+        return !isBaseHiddenCapsule(btn) && !userHiddenSet.has(getCapsuleId(btn));
+      });
+      installedTab.hidden = !hasInstalled;
+      if (!hasInstalled && state.activeDrawerModule === 'installed') {
+        state.activeDrawerModule = 'ops';
+      }
+    }
 
     groups.forEach(function (groupEl) {
       var modId = groupEl.dataset.navModule;
@@ -304,22 +339,26 @@
       var allCapsules = getGroupCapsules(groupEl);
       var enabledCapsules = [];
       allCapsules.forEach(function (btn) {
-        if (!isBaseHiddenCapsule(btn)) {
-          enabledCapsules.push(btn);
+        if (isBaseHiddenCapsule(btn)) return;
+        var cid = getCapsuleId(btn);
+        if (userHiddenSet.has(cid)) {
+          btn.dataset.sidebarUserHidden = '1';
+          btn.dataset.sidebarFolded = '1';
+          btn.hidden = true;
+          btn.setAttribute('data-nav-draggable', '0');
+          return;
         }
+        btn.dataset.sidebarUserHidden = '0';
+        enabledCapsules.push(btn);
       });
 
       var enabledIds = enabledCapsules.map(getCapsuleId);
       var vis = logic.computeModuleVisibility(enabledIds, {
         mode: state.mode,
-        maxVisible: logic.MAX_VISIBLE_CAPSULES,
-        expanded: Boolean(state.expandedByModule[modId]),
+        maxVisible: 99,
+        expanded: true,
         activeId: state.activeView,
       });
-
-      if (vis.autoExpandedForActive) {
-        state.expandedByModule[modId] = true;
-      }
 
       var shownSet = new Set(vis.shownIds);
       var canReorder = vis.shownIds.length >= 2;
@@ -333,38 +372,35 @@
       });
 
       var expandBtn = ensureExpandButton(groupEl);
-      if (state.mode === 'list' && vis.hasOverflow) {
-        expandBtn.hidden = false;
-        expandBtn.setAttribute('aria-expanded', String(vis.isExpanded));
-        expandBtn.classList.toggle('is-expanded', vis.isExpanded);
-        var labelEl = expandBtn.querySelector('.nav-expand-label');
-        if (labelEl) {
-          labelEl.textContent = vis.isExpanded
-            ? '收起多余胶囊'
-            : '展开更多 (+' + vis.hiddenCount + ')';
-        }
-      } else {
-        expandBtn.hidden = true;
-      }
+      if (expandBtn) expandBtn.hidden = true;
 
       if (state.mode === 'drawer') {
         var isCurrentDrawer = modId === state.activeDrawerModule;
         groupEl.hidden = !isCurrentDrawer;
         groupEl.classList.toggle('is-drawer-open', isCurrentDrawer);
       } else {
-        groupEl.hidden = false;
+        groupEl.hidden = enabledCapsules.length === 0;
         groupEl.classList.remove('is-drawer-open');
       }
 
       var countBadge = groupEl.querySelector('.nav-label-count');
       if (countBadge) {
         countBadge.textContent = String(enabledCapsules.length);
-        countBadge.hidden = enabledCapsules.length <= logic.MAX_VISIBLE_CAPSULES;
+        countBadge.hidden = true;
       }
     });
 
     syncDrawerBar();
     renderHiddenPluginsSection();
+    try {
+      window.dispatchEvent(new CustomEvent('cat:sidebar-visibility-changed', {
+        detail: {
+          hiddenViews: sanitizedHidden,
+          disabledFeatures: Array.isArray(state.disabledFeatures) ? state.disabledFeatures.slice() : [],
+          activeView: state.activeView,
+        },
+      }));
+    } catch (_) {}
     if (!(opts && opts.skipThumbSync) && typeof window.syncPrimaryNavThumb === 'function') {
       var wantAnim = Boolean(opts && opts.animateThumb);
       requestAnimationFrame(function () {
@@ -1101,7 +1137,7 @@
     });
     drawerBarEl.addEventListener('keydown', function (ev) {
       if (ev.key !== 'ArrowLeft' && ev.key !== 'ArrowRight') return;
-      var tabs = Array.from(drawerBarEl.querySelectorAll('.sidebar-drawer-tab[data-drawer-module]'));
+      var tabs = Array.from(drawerBarEl.querySelectorAll('.sidebar-drawer-tab[data-drawer-module]')).filter(tab => !tab.hidden);
       var cur = tabs.indexOf(document.activeElement);
       if (cur < 0) return;
       ev.preventDefault();
@@ -1300,6 +1336,12 @@
       });
       state.expandedByModule = nextExpanded;
     }
+    if (Array.isArray(remote.hiddenViews)) {
+      state.hiddenViews = logic.sanitizeHiddenViews(remote.hiddenViews, collectAllCandidateViewIds());
+    }
+    if (Array.isArray(remote.disabledFeatures)) {
+      state.disabledFeatures = remote.disabledFeatures.map(function (x) { return String(x || '').trim(); }).filter(Boolean);
+    }
     var prevHiddenStr = JSON.stringify(readHiddenPluginsArray());
     var hiddenChanged = false;
     if (Array.isArray(remote.hiddenPlugins)) {
@@ -1328,12 +1370,43 @@
     }
   }
 
+  function setSidebarHiddenAndDisabled(nextHiddenViews, nextDisabledFeatures, featureToggles) {
+    var candidates = collectAllCandidateViewIds();
+    state.hiddenViews = logic.sanitizeHiddenViews(nextHiddenViews, candidates);
+    if (Array.isArray(nextDisabledFeatures)) {
+      state.disabledFeatures = nextDisabledFeatures.map(function (x) { return String(x || '').trim(); }).filter(Boolean);
+    }
+    persistState({ skipRemoteSync: true });
+    renderSidebar();
+    if (state.activeView && state.hiddenViews.indexOf(state.activeView) !== -1) {
+      var firstVisible = candidates.find(function (id) { return state.hiddenViews.indexOf(id) === -1; });
+      if (firstVisible && typeof window.setConsolePage === 'function') {
+        window.setConsolePage(firstVisible);
+      } else if (firstVisible) {
+        var btn = navEl.querySelector('.nav-item[data-view="' + firstVisible + '"]');
+        if (btn && typeof btn.click === 'function') btn.click();
+      }
+    }
+    sidebarEditGen += 1;
+    if (typeof api === 'function') {
+      var payload = { sidebar: getSidebarPrefsSnapshot() };
+      if (featureToggles && typeof featureToggles === 'object' && Object.keys(featureToggles).length > 0) {
+        payload.featureToggles = featureToggles;
+      }
+      return api('/api/ui-prefs', 'POST', payload).catch(function () { return null; });
+    }
+    return Promise.resolve(null);
+  }
+
   window.__catSidebarPrefs = {
     get: getSidebarPrefsSnapshot,
     applyFromRemote: applySidebarPrefsFromRemote,
     scheduleSync: scheduleSidebarPrefsSync,
     syncNow: syncSidebarPrefsToBackendNow,
     getEditGen: function () { return sidebarEditGen; },
+    getCandidateViewIds: collectAllCandidateViewIds,
+    getActiveView: function () { return state.activeView; },
+    setHiddenAndDisabled: setSidebarHiddenAndDisabled,
   };
 
   window.setSidebarLayoutMode = setSidebarMode;

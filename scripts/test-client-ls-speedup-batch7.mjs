@@ -4,7 +4,7 @@ import { installSplitSourceTestShim as __installSplitShim } from './helpers/spli
 __installSplitShim(__shimResolve(__shimDir(__shimFileUrl(import.meta.url)), '..'));
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { archiveWriter, observePendingSubmit } from '../src/client-ls-maintenance.js';
+import { archiveWriter, cleanupSemanticTurn, observePendingSubmit } from '../src/client-ls-maintenance.js';
 import { setClientConversationArchived } from '../src/client-ls-runner.js';
 import { createRuntimeMetrics, beginTextReceipt, captureTextReceipt } from '../src/runtime-metrics.js';
 import { performanceOptions } from '../src/turn-performance.js';
@@ -12,6 +12,37 @@ import { replay, createSlots } from './fixtures/perf7-turn.mjs';
 
 const enabled = { archiveMerge: true, backgroundArchive: true, observeSubmission: true };
 const endpoint = { address: 'local.invalid' };
+
+
+import { maskSemanticAuxConfig } from '../src/semantic-backend.js';
+
+test('一次性语义会话只在显式开启、仍属本轮且已空闲归档时删除', async () => {
+  assert.equal(maskSemanticAuxConfig({}).deleteCompletedSemanticTurn, false);
+  assert.equal(maskSemanticAuxConfig({deleteCompletedSemanticTurn: 'true'}).deleteCompletedSemanticTurn, false);
+  assert.equal(maskSemanticAuxConfig({deleteCompletedSemanticTurn: true}).deleteCompletedSemanticTurn, true);
+  const calls = [];
+  const annotations = { archived: true, title: '[QQ猫猫] semantic-aux', tags: ['qq-cat', 'semantic-aux'] };
+  const info = {conversationId: 'test', state: {runState:'RUN_STATE_IDLE'}, annotations};
+  const run = (opts, data = info) => cleanupSemanticTurn({
+    enabled:true, fresh:true, sessionKey:'semantic-aux', id:'test', current:()=>true,
+    rpc: async (name, body) => {
+      if (name.endsWith('/GetConversation')) return {conversation:data};
+      calls.push([name,body]);
+    }, ...opts,
+  });
+  let checks = 0;
+  for (const opts of [{enabled:false},{fresh:false},{sessionKey:'qq:group:123'},{current:()=>++checks === 1},
+    {rpc:async()=>{throw Error('unsupported');}}]) assert.equal(await run(opts),false);
+  for (const patch of [{archived:false},{tags:['qq-cat']},{title:'project'},{tags:['qq-cat','semantic-aux','needs-approval']}]) {
+    assert.equal(await run({}, {...info,annotations:{...annotations,...patch}}),false);
+  }
+  for (const data of [{}, {...info,conversationId:'other'}, {...info,state:{runState:'RUN_STATE_RUNNING'}}]) {
+    assert.equal(await run({}, data),false);
+  }
+  assert.deepEqual(calls,[]);
+  assert.equal(await run({}),true);
+  assert.deepEqual(calls,[['exa.language_server_pb.LanguageServerService/DeleteCascadeTrajectory',{cascadeId:'test'}]]);
+});
 
 test('慢归档只发一次，普通续聊先释放名额，关闭或试点外仍等待确认', async () => {
   const fast = await replay('archive', enabled);
@@ -237,7 +268,7 @@ test('会话增量保存合并脏键，退出刷盘，同数量替换和重启�
   t.after(() => {
     globalThis.__qqCatFlushSocialV2State = prev;
     db.close();
-    fs.rmSync(stateDir, { recursive: true, force: true });
+    fs.rmSync(stateDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
   });
   const make = () => ({ recentMessages: [], unread: [], wakeTimes: [], sendTimes: [] });
   const a = 'qq:group:1', b = 'qq:group:2', c = 'qq:group:3';
@@ -641,7 +672,7 @@ test('Perf26 自动发现 Client-LS 后立即按原优先级放行一个前台�
   const path = await import('node:path');
   const os = await import('node:os');
   const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'perf26-auto-'));
-  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 }));
   const dir = path.join(homeDir, ['.', 'ge', 'mini'].join(''), 'antigravity', 'daemon');
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, 'ls_perf.json'), JSON.stringify({
@@ -742,4 +773,31 @@ test('QQ same-clock durations are valid zeros, later text cannot precede the fir
   assert.equal(single.stages.oneBotMs.p50, 0);
   assert.equal(single.stages.firstTextMs, undefined);
   assert.equal(single.stages.textToReadyMs, undefined);
+});
+
+test('慢会话积压时有界预读，多个等待者共享恢复信号', async () => {
+  const gate = Promise.withResolvers();
+  const seen = [];
+  const mux = createMuxQueue(async ({ payload }) => {
+    if (payload.n === 0) await gate.promise;
+    seen.push(payload.n);
+  }, { maxBacklog: 16, burstReserve: 128, onError: assert.fail });
+  const send = (n, sessionId = 'slow') => mux.enqueue({payload: { n, sessionId }});
+  for (let n = 0; n <= 160; n++) {
+    send(n);
+    if (n === 48) {
+      assert.equal(mux.waitForCapacity(), null);
+      await send(-1, 'fast').drainPromise;
+      assert.deepEqual(seen, [-1]);
+    }
+    const wait = mux.waitForCapacity();
+    if (n === 64) {
+      assert.ok(wait);
+      assert.equal(wait, mux.waitForCapacity());
+      gate.resolve();
+    }
+    if (wait) await wait;
+  }
+  await mux.flushAll();
+  assert.deepEqual(seen, [-1, ...Array.from({length: 161}, (_, i) => i)]);
 });

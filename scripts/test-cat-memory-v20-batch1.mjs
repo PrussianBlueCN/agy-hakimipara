@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
+import { getAffectionBeijingDate } from '../src/affection-system.js';
 import { createSqliteMemoryEngine, MEMORY_SCHEMA_VERSION } from '../src/memory-sqlite.js';
 import {
   matchCompletedPromises,
@@ -96,7 +97,7 @@ test('1. SelfFacts 猫猫自述一致性记忆：0-Token 自动捕获、排除�
     assert.match(thunderInj, /\[我自己说过的·害怕\].*打雷/);
   } finally {
     mem.close();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 60 });
   }
 });
 
@@ -163,7 +164,7 @@ test('2. Promises 未了约定账本：中文口语相对时间解析、到期�
     assert.match(doneList[0].content, /周报/);
   } finally {
     mem.close();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 60 });
   }
 });
 
@@ -302,7 +303,7 @@ test('3. 前瞻检索钩子 Hooks + 6 跳循环安全 superseded_by 追新 + 短
     assert.match(turnAfter21m, /分体水冷 ITX 主机/);
   } finally {
     mem.close();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 60 });
   }
 });
 
@@ -365,7 +366,7 @@ test('4. groundSleepFact 后台提炼确定性防幻觉核验：拦截编造数�
     assert.match(saved[0].quote, /养了两只银渐层小猫/);
   } finally {
     mem.close();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 60 });
   }
 });
 
@@ -384,27 +385,153 @@ test('5. 双权重解耦 (intrinsic_weight) + FSRS <lookup/> 解冻回弹 + epis
       importance: 4,
       nowMs: t0,
     });
-    // 同时放三条 >7d 的同主题零散 episodic 近期动态（都聊到「夜跑」）
-    const ep1 = mem.addFact({ scope: 'group:50001', kind: 'episodic', ownerUid: '9001', content: '周一晚上十点去江边夜跑打卡了五公里', importance: 3, nowMs: t0 + 1 * DAY });
-    const ep2 = mem.addFact({ scope: 'group:50001', kind: 'episodic', ownerUid: '9001', content: '周三晚饭后又去江边夜跑吹风很舒服', importance: 3, nowMs: t0 + 3 * DAY });
-    const ep3 = mem.addFact({ scope: 'group:50001', kind: 'episodic', ownerUid: '9001', content: '周五换了新跑鞋继续坚持江边夜跑锻炼', importance: 3, nowMs: t0 + 5 * DAY });
-
-    // 第 25 天第 1 次 Sleep：★4 -> ★3，3 条夜跑 episodic 自动归纳为 1 条 habit！
-    const s1 = mem.runSleepConsolidation({ nowMs: t0 + 25 * DAY });
-    assert.equal(s1.habitsRolledUp, 1, '3 条同主题陈旧 episodic 应自动归纳为 1 条长期 habit');
-    assert.ok(s1.decayedFacts >= 1);
-
-    const habitHits = mem.recall({ scope: 'group:50001', query: '阿杰平时有什么夜跑习惯', nowMs: t0 + 25 * DAY });
-    const habitRow = habitHits.find((f) => f.kind === 'habit');
-    assert.ok(habitRow, '应召回新归纳出的长期习惯事实');
-    assert.match(habitRow.content, /长期习惯/);
-
-    // 确认 3 条源 episodic 已软归档并记录 rolled_into = habitRow.id（保留溯源不丢失）
-    const det = mem.getGroupDetail('group:50001');
-    for (const eid of [ep1.id, ep2.id, ep3.id]) {
-      const archEp = det.archivedFacts.find((f) => f.id === eid);
-      assert.ok(archEp, `源 episodic #${eid} 应软归档保留`);
+    // Three verified, date-bound user observations, not algorithmic hit counts.
+    const group = 'group:50001';
+    const uid = '9001';
+    const tracked = [
+      '周一晚上十点去江边夜跑打卡了五公里',
+      '周三晚饭后又去江边夜跑吹风很舒服',
+      '周五换了新跑鞋继续坚持江边夜跑锻炼',
+    ];
+    const seedEpisode = (scope, userId, content, ts, source = {}) => {
+      if (!source.skipRaw) {
+        mem.recordEvent({ scope, userId: source.rawUser || userId, nickname: '示例', text: content,
+          ts, habitEvidence: source.evidence !== false, isSelf: source.isSelf === true });
+      }
+      return mem.addFact({ scope, kind: 'episodic', ownerUid: userId, content: source.summary || content, quote: content,
+        eventDate: getAffectionBeijingDate(ts), importance: 3, nowMs: ts });
+    };
+    const days = [1, 3, 5];
+    const eps = tracked.map((line, i) => seedEpisode(group, uid, line, t0 + days[i] * DAY));
+    // Untrusted legacy rows, bot/quoted rows, same day, and mismatched owners
+    // (including same numeric ids on another platform) are not pooled.
+    for (const [scope, actor, options] of [
+      ['group:50002', uid, { evidence: false }],
+      ['group:50003', uid, { isSelf: true }],
+      ['group:50004', uid, { singleDay: true }],
+      ['wechat:group:50001', uid, { rawUser: '9002' }],
+      ['private:9001', uid, { skipRaw: true }],
+    ]) {
+      tracked.forEach((line, i) => seedEpisode(scope, actor, line, t0 + (options.singleDay ? DAY + i : days[i] * DAY), options));
     }
+    const correctionScope = 'group:50005';
+    tracked.forEach((line, i) => seedEpisode(correctionScope, uid, line, t0 + days[i] * DAY));
+    mem.recordEvent({ scope: correctionScope, userId: uid, text: '别再这么叫我', ts: t0 + 8 * DAY, habitEvidence: true });
+
+    const dm = 'private:9001';
+    const examples = ['收工咯', '到家咯', '开饭咯'].map((line, i) =>
+      seedEpisode(dm, uid, line, t0 + days[i] * DAY, { summary: ['工作结束后告诉我已经收工咯', '晚上报平安说自己到家咯', '午餐准备好后喊大家开饭咯'][i] }));
+    const s1 = mem.runSleepConsolidation({ nowMs: t0 + 25 * DAY });
+    assert.equal(s1.habitsRolledUp, 2, 'one topic and one ending in separate conversations');
+    const inspect = (query, scope = dm) => mem.explainRecall({ scope, query, speakerId: uid, nowMs: t0 + 25 * DAY })
+      .rejected.find(r => r.content.includes('短句末尾使用'));
+    const match = inspect('放假咯');
+    assert.equal(mem.setTopicApproval(match.id, true), false);
+    const phrase = { userId: uid, plain: '放假咯', time: t0 + 25 * DAY + 1 };
+    const hint = () => mem.privateInteractionHint(dm, phrase, phrase.time);
+    assert.equal(mem.reviewPrivateHabit(match.id, 'allow_ending'), true);
+    assert.equal(hint(), '', 'an unverified quote cannot trigger familiarity');
+    mem.recordEvent({ scope: dm, userId: uid, text: phrase.plain, ts: phrase.time, habitEvidence: true });
+    assert.match(hint(), /「咯」/);
+    assert.equal(mem.privateInteractionHint(group, phrase, phrase.time), '');
+    assert.equal(mem.privateInteractionHint(dm, phrase, phrase.time + DAY), '');
+    assert.equal(mem.approvedPrivateTopic(dm), '');
+    assert.equal(mem.reviewPrivateHabit(match.id, 'revoke_ending'), true);
+    assert.equal(hint(), '');
+    assert.equal(match.reasonCode, 'habit_review_match');
+    assert.ok(match.reason.includes('#' + examples[2].id));
+    assert.equal(inspect('今天聊别的').reasonCode, 'habit_review_unrelated');
+    assert.equal(inspect('放假咯', group), undefined);
+    mem.recordEvent({ scope: dm, userId: uid, text: '别再用咯', ts: t0 + 26 * DAY, habitEvidence: true });
+    assert.equal(inspect('放假咯').reasonCode, 'archived');
+    assert.ok(s1.decayedFacts >= 1);
+    const det = mem.getGroupDetail(group);
+    const habitRow = det.facts.find((f) => f.kind === 'habit');
+    assert.ok(habitRow, 'eligible candidate is visible for manual review');
+    assert.equal(mem.setTopicApproval(habitRow.id, true), false);
+    const personal = 'private:9022';
+    const sourceIds = tracked.map((line, i) => seedEpisode(personal, '9022', line, t0 + days[i] * DAY).id);
+    ['周末去公园练习夜景摄影', '昨天买了夜景摄影的入门教材', '这次夜景摄影终于拍到了月亮']
+      .forEach((line, i) => seedEpisode(personal, '9022', line, t0 + days[i] * DAY + 1000));
+    mem.runSleepConsolidation({ nowMs: t0 + 25 * DAY });
+    const interest = mem.explainRecall({ scope: personal, query: '江边夜跑', nowMs: t0 + 25 * DAY })
+      .rejected.find(r => r.reasonCode === 'habit_review_match');
+    assert.ok(interest);
+    assert.equal(mem.approvedPrivateTopic(personal), '');
+    assert.equal(mem.setTopicApproval(interest.id, true), true);
+    const theme = mem.approvedPrivateTopic(personal);
+    assert.ok(theme && '江边夜跑'.includes(theme));
+    const second = mem.explainRecall({ scope: personal, query: '夜景摄影', nowMs: t0 + 25 * DAY })
+      .rejected.find(r => r.reasonCode === 'habit_review_match');
+    const sent = t0 + 25 * DAY;
+    const later = sent + 2 * 3600_000;
+    assert.equal(mem.recordTopicSent(personal, theme, sent), true);
+    assert.equal(mem.approvedPrivateTopic(personal, later - 1), '');
+    assert.equal(mem.approvedPrivateTopic(personal, later), theme);
+    const tone = time => mem.privateInteractionHint(personal, { userId: '9022', time, plain: '在吗' }, time);
+    assert.match(tone(sent + 3600000), /放缓/);
+    assert.equal(tone(later + 1), '');
+    assert.ok(mem.setTopicApproval(second.id, true, sent));
+    const other = mem.approvedPrivateTopic(personal, later);
+    assert.ok(other && other !== theme);
+    const reply = { scope: personal, userId: '9022', text: '今天也去江边夜跑', habitEvidence: true };
+    mem.recordEvent({ ...reply, isSelf: true, ts: sent + 1 });
+    mem.recordEvent({ ...reply, scope: 'wechat:private:9022', ts: sent + 2 });
+    mem.recordEvent({ ...reply, text: '我不喜欢江边夜跑', ts: sent + 3 });
+    assert.equal(mem.approvedPrivateTopic(personal, later), other);
+    mem.recordEvent({ ...reply, ts: sent + 4 });
+    assert.match(tone(sent + 5), /轻快/);
+    assert.equal(mem.approvedPrivateTopic(personal, later - 1), other);
+    assert.equal(mem.approvedPrivateTopic(personal, later), theme);
+    assert.equal(mem.approvedPrivateTopic(personal, sent + 8 * DAY), other);
+    assert.equal(mem.reviewPrivateHabit(interest.id, 'reset_feedback'), true);
+    assert.equal(tone(sent + 6), '');
+    assert.ok(mem.approvedPrivateTopic(personal, sent + 7));
+    mem.recordEvent({ ...reply, text: '以后别提夜景摄影了', ts: sent + 5 });
+    assert.equal(mem.setTopicApproval(second.id, true), false);
+    assert.equal(mem.approvedPrivateTopic('wechat:private:9022'), '');
+    assert.equal(mem.approvedPrivateTopic(dm), '');
+    assert.equal(mem.setTopicApproval(interest.id, false), true);
+    assert.equal(mem.approvedPrivateTopic(personal), '');
+    mem.setTopicApproval(interest.id, true);
+    mem.archiveFact(sourceIds[0]);
+    assert.equal(mem.approvedPrivateTopic(personal), '');
+    mem.restoreFact(sourceIds[0]);
+    mem.recordEvent({ scope: personal, userId: '9022', text: '别再提江边夜跑', ts: t0 + 26 * DAY, habitEvidence: true });
+    assert.equal(mem.approvedPrivateTopic(personal), '');
+    assert.equal(mem.restoreFact(interest.id), true);
+    assert.equal(mem.setTopicApproval(interest.id, true), false);
+    assert.equal(mem.approvedPrivateTopic(personal), '');
+    assert.equal(habitRow.no_inject, 1);
+    assert.deepEqual(mem.updateFact({ id: habitRow.id, kind: 'fact', category: '其他', factKey: 'manual', noInject: false }),
+      { ok: false, reason: 'habit_candidate_read_only' });
+    assert.deepEqual(mem.addFact({ scope: group, factKey: habitRow.fact_key, content: habitRow.content }),
+      { ok: false, reason: 'habit_candidate_reserved' });
+    assert.match(habitRow.content, /候选习惯.*3 个不同日期/);
+    assert.equal(habitRow.quote, '', 'candidate does not duplicate source chat excerpts');
+    for (const scope of [group, 'private:9001', 'wechat:private:9001', 'wechat:group:50001']) {
+      const recalled = mem.recall({ scope, query: '江边夜跑习惯', ownerUid: uid,
+        includeDm: true, includeNoInject: true, nowMs: t0 + 25 * DAY });
+      assert.ok(!recalled.some((f) => f.id === habitRow.id), 'review-only candidate does not enter tool recall');
+    }
+    for (const ep of eps) {
+      assert.equal(det.facts.find((f) => f.id === ep.id)?.rolled_into, habitRow.id, 'source stays live and links to candidate');
+    }
+    assert.ok(mem.recall({ scope: group, query: '江边夜跑五公里', nowMs: t0 + 25 * DAY }).some((f) => f.id === eps[0].id), 'original episode remains ordinarily retrievable');
+    assert.equal(mem.archiveFact(habitRow.id, t0 + 26 * DAY), true);
+    const newEvidence = [
+      '星期日我在江边参加夜跑训练还有朋友同行',
+      '下雨天我还是沿江边慢慢夜跑跑了十二公里',
+      '今晚我在江边夜跑遇见以前队友',
+    ];
+    newEvidence.forEach((line, i) => seedEpisode(group, uid, line, t0 + (10 + i) * DAY));
+    mem.runSleepConsolidation({ nowMs: t0 + 27 * DAY });
+    assert.ok(!mem.getGroupDetail(group).facts.some((f) => f.fact_key === habitRow.fact_key), 'archived exact-theme candidate is not recreated');
+    assert.equal(mem.restoreFact(habitRow.id, t0 + 28 * DAY), true);
+    mem.recordEvent({ scope: 'wechat:group:50001', userId: uid, text: '别再这么叫我', ts: t0 + 29 * DAY, habitEvidence: true });
+    assert.ok(mem.getGroupDetail(group).facts.some((f) => f.id === habitRow.id), 'cross-platform correction cannot alter the candidate');
+    mem.recordEvent({ scope: group, userId: uid, text: '别再这么叫我', ts: t0 + 29 * DAY + 1, habitEvidence: true });
+    assert.ok(mem.getGroupDetail(group).archivedFacts.some((f) => f.id === habitRow.id), 'explicit same-session correction archives immediately');
 
     // 第 50 天第 2 次 Sleep (importance 3 -> 2)，第 85 天第 3 次 Sleep（已超 30d 且当前 importance=2，但 intrinsic_weight=4 免于删除！）
     mem.runSleepConsolidation({ nowMs: t0 + 50 * DAY });
@@ -423,7 +550,7 @@ test('5. 双权重解耦 (intrinsic_weight) + FSRS <lookup/> 解冻回弹 + epis
     assert.equal(afterThaw[0]?.importance, 4, '主动回想命中后应回弹至初始固有权重 ★4');
   } finally {
     mem.close();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 60 });
   }
 });
 
@@ -477,14 +604,14 @@ test('6. 情绪同频召回加成 (1.15x Mood-Congruent Recall) 与沉睡记忆�
     assert.ok(privDormant && (privDormant.id === posFact.id || privDormant.id === negFact.id));
   } finally {
     mem.close();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 60 });
   }
 });
 
 test('预召回补全指代、发送确认、按会话清理和过期结果复核', async t => {
   const stateDir = makeTempDir();
   const mem = createSqliteMemoryEngine({stateDir});
-  t.after(() => { mem.close(); fs.rmSync(stateDir,{recursive:true,force:true}); });
+  t.after(() => { mem.close(); fs.rmSync(stateDir,{ recursive: true, force: true, maxRetries: 5, retryDelay: 60 }); });
   for (const id of ['11','22']) {
     const scope = 'private:'+id;
     mem.addFact({scope, ownerUid:id, importance:4, content:'小夏的布偶猫雪球正在家里养病',quote:'布偶猫雪球生病了'});
@@ -528,7 +655,7 @@ test('冲突裁决写入失败时回滚归档，重复裁决不能翻转取代�
   const stateDir = makeTempDir();
   const mem = createSqliteMemoryEngine({ stateDir });
   const db = new DatabaseSync(mem.dbPath);
-  t.after(()=>{db.close(); mem.close(); fs.rmSync(stateDir,{recursive:true,force:true});});
+  t.after(()=>{db.close(); mem.close(); fs.rmSync(stateDir,{ recursive: true, force: true, maxRetries: 5, retryDelay: 60 });});
   db.exec(`INSERT INTO memory_facts (id,scope,content,created_at,updated_at)
     VALUES (1,'group:12','爱喝牛奶',1,1),(2,'group:12','不喝牛奶',2,2);
     INSERT INTO memory_conflicts (scope,left_fact_id,right_fact_id,created_at) VALUES ('group:12',1,2,3);
@@ -544,7 +671,7 @@ test('冲突裁决写入失败时回滚归档，重复裁决不能翻转取代�
 test('预算截断不能抑制没有显示的事实，编辑正文后原话失效', t => {
   const stateDir = makeTempDir();
   const mem = createSqliteMemoryEngine({stateDir});
-  t.after(()=>{mem.close();fs.rmSync(stateDir,{recursive:true,force:true});});
+  t.after(()=>{mem.close();fs.rmSync(stateDir,{ recursive: true, force: true, maxRetries: 5, retryDelay: 60 });});
   const scope='group:593';
   const rows = ['业余时间喜欢参加城市定向越野活动','家里的白色猫咪叫小满','经常去西湖拍摄晚霞','周末喜欢去图书馆看书','喜欢听古典音乐交响曲','刚开始学钢琴练习曲','计划月底去青海湖旅行','养了一只叫小橘的猫'].map((content,i)=>
     mem.addFact({scope,content:content+'，这是第'+i+'条独立的测试记忆',quote:content,importance:4}));
@@ -561,7 +688,7 @@ test('预算截断不能抑制没有显示的事实，编辑正文后原话失�
 test('显式日期能找到正文不含日期的记忆，群内按说话人和注入权限筛选', t => {
   const stateDir = makeTempDir();
   const mem = createSqliteMemoryEngine({stateDir});
-  t.after(()=>{mem.close();fs.rmSync(stateDir,{recursive:true,force:true});});
+  t.after(()=>{mem.close();fs.rmSync(stateDir,{ recursive: true, force: true, maxRetries: 5, retryDelay: 60 });});
   const scope='qq:group:521';
   const common={scope,ownerUid:'83',eventDate:'2026-03-05',kind:'episodic'};
   const wanted=mem.addFact({...common,content:'去西湖边拍了一组白鹭照片'});

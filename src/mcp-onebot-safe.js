@@ -155,10 +155,11 @@ const {
 } = mcpRuntimeHttp;
 const cfg = getConfig();
 
-// 与 bridge.allowed 保持一致：allow 列表为空时按 allowAllWhenEmpty 放行
-function isAllowed(allowList, denyList, id, allowAllWhenEmpty) {
+// 与 bridge.allowed 保持一致：支持 blacklist 模式，whitelist 模式下 allow 为空时按 allowAllWhenEmpty 放行
+function isAllowed(allowList, denyList, id, allowAllWhenEmpty, accessMode = 'whitelist') {
   const s = String(id);
   if (denyList.includes(s)) return false;
+  if (accessMode === 'blacklist') return true;
   if (allowList.length > 0) return allowList.includes(s);
   return allowAllWhenEmpty;
 }
@@ -193,7 +194,7 @@ async function legacyReadToolAllowed() {
   return String(status?.mode ?? '') === 'closed-agent';
 }
 
-const server = new McpServer({ name: 'onebot-safe', version: '4.0.3' });
+const server = new McpServer({ name: 'onebot-safe', version: '4.8.1' });
 
 // ── 工具开关必须在**注册期**生效，而不是只在校验期 ──────────────────────────
 //
@@ -242,13 +243,16 @@ const TOOL_CONFIG_FLAGS = {
   qq_get_message_images: 'getImages',
   qq_get_forward_msg: 'getForwardMsg',
   qq_list_stickers: 'listStickers',
+  qq_list_faces: 'listStickers',
   qq_get_sticker_image: 'getStickerImage',
   qq_send_sticker: 'sendSticker',
   qq_collect_sticker: 'collectSticker',
   qq_get_self_image: 'getSelfImage',
   qq_send_self_image: 'sendSelfImage',
   qq_send_generated_image: 'sendGeneratedImage',
+  qq_codex_generate_image: 'codexGenerateImage',
   qq_send_web_image: 'sendWebImage',
+  qq_extract_and_send_video: 'sendExtractedVideo',
   qq_sticker_note: 'stickerNote',
   qq_set_sticker_remark: 'setStickerRemark',
   qq_roll_dice: 'trpgDice',
@@ -259,6 +263,13 @@ const TOOL_CONFIG_FLAGS = {
   music_listen: 'music',
   music_search: 'music',
   qq_share_music: 'music',
+  qq_compose_music: 'composeMusic',
+  bili_read_video: 'biliReadVideo',
+  bili_get_user_dynamics: 'biliReadVideo',
+  bili_read_dynamic_comments: 'biliReadVideo',
+  bili_search_videos: 'biliSearchVideos',
+  wechat_pat: 'sendPoke',
+  wechat_send_file: 'sendGeneratedImage',
 };
 const disabledTools = [];
 // 别名必须同时出现在 schema 与规范化入口中，否则 Zod 会先把它丢弃。
@@ -271,15 +282,21 @@ const TOOL_ARGUMENT_ALIASES = {
     replyToMessageId: ['replyTo'],
   },
   qq_get_message_detail: { key: ['target'], messageId: ['id', 'msgId', 'seq'] },
-  qq_get_forward_msg: { key: ['target'], id: ['forwardId', 'messageId', 'msgId'] },
-  qq_get_message_images: { key: ['target'], messageId: ['id', 'msgId', 'seq'] },
+  qq_get_forward_msg: { key: ['target'], id: ['forwardId', 'messageId', 'msgId'], imageOffset: ['offset'], videoOffset: ['vOffset'], imageIndex: ['index'], sliceIndex: ['slice'] },
+  qq_get_message_images: { key: ['target'], messageId: ['id', 'msgId', 'seq'], imageIndex: ['index'], sliceIndex: ['slice'] },
+  wechat_pat: { key: ['target'], targetUserId: ['targetName', 'userId', 'uid', 'to'], throughSeq: ['readThroughSeq', 'seq'] },
+  wechat_send_file: { key: ['target'], filePath: ['path', 'file'], throughSeq: ['readThroughSeq', 'seq'] },
   qq_get_message_video: { key: ['target'], messageId: ['id', 'msgId', 'seq'] },
+  qq_extract_and_send_video: { key: ['target'], url: ['videoUrl', 'link', 'targetUrl'], replyToMessageId: ['replyTo'], throughSeq: ['readThroughSeq', 'seq'] },
+  qq_send_bili_digest_forward: { key: ['targetKey'], target: ['url', 'bvid', 'videoUrl'], summary: ['digest', 'text', 'content'], replyToMessageId: ['replyTo'], throughSeq: ['readThroughSeq', 'seq'] },
   qq_get_message_audio: { key: ['target'], messageId: ['id', 'msgId', 'seq'] },
   qq_react_emoji: { key: ['target'], messageId: ['id', 'msgId', 'seq'] },
   qq_recall_message: { key: ['target'], messageId: ['id', 'msgId', 'seq'] },
   qq_send_poke: { key: ['target'], targetUserId: ['userId', 'qq', 'uid', 'to'], throughSeq: ['readThroughSeq', 'seq'] },
   qq_send_sticker: { key: ['target'], stickerId: ['id', 'emojiId'], replyToMessageId: ['replyTo'] },
   qq_mark_read: { key: ['target'], throughSeq: ['readThroughSeq', 'seq'] },
+  qq_compose_music: { key: ['target'], replyText: ['comment', 'message', 'text'], throughSeq: ['readThroughSeq', 'seq'] },
+  ncm_room_join: { input: ['url', 'link', 'inviteUrl', 'roomUrl', 'roomId', 'room_id', 'target', 'text'] },
 };
 
 function foldArgumentAliases(args, aliases, required = new Set()) {
@@ -325,6 +342,8 @@ function normalizeWakeArguments(config) {
   return next;
 }
 
+// 独立 MCP 客户端不加载账本或检索模块。协议测试会核对这里与账本的分类一致。
+const SHARED_MEMORY_CATEGORIES = ['preference', 'event', 'note', 'group_fun', 'qzone'];
 const SHARED_MEMORY_KEY_TOOLS = new Set(['qq_shared_memory_list', 'qq_shared_memory_add']);
 const RAW_OWNER_QQ_FOR_MCP = cfg.ownerQQ != null && String(cfg.ownerQQ).trim() !== '' ? String(cfg.ownerQQ).trim() : '';
 const RAW_OWNER_WX_FOR_MCP = resolveOwnerWechatUidForMcp(cfg);
@@ -437,16 +456,23 @@ const GROUP_ACTION_TOOL_CATEGORY = new Map([
   ['qq_send_voice', 'voice'],
   ['qq_list_voices', 'voice'],
   ['qq_send_self_image', 'imageGen'],
-  ['qq_send_generated_image', 'imageGen'],
+  ['qq_send_generated_image', 'imageSend'],
   ['qq_send_web_image', 'imageGen'],
+  ['qq_extract_and_send_video', 'videoExtract'],
+  ['qq_send_bili_digest_forward', 'biliDigest'],
   ['qq_codex_generate_image', 'imageGen'],
   ['qq_share_music', 'music'],
+  ['qq_compose_music', 'music'],
   ['music_listen', 'music'],
   ['music_search', 'music'],
   ['ncm_analyze_track', 'music'],
   ['qq_reminder_add', 'reminder'],
+  ['qq_reminder_list', 'reminder'],
   ['qq_reminder_remove', 'reminder'],
   ['qq_send_poke', 'poke'],
+  ['wechat_pat', 'poke'],
+  ['wechat_send_file', 'imageGen'],
+  ['qq_list_faces', 'stickerOp'],
   ['qq_collect_sticker', 'stickerOp'],
   ['qq_sticker_note', 'stickerOp'],
   ['qq_set_sticker_remark', 'stickerOp'],
@@ -454,6 +480,8 @@ const GROUP_ACTION_TOOL_CATEGORY = new Map([
   ['qq_recall_message', 'reactionOrRecall'],
   ['qq_schedule_adjust', 'scheduleAdjust'],
   ['qq_qzone', 'qzone'],
+  ['qq_roll_dice', 'trpgDice'],
+  ['qq_trpg_sheet', 'trpgDice'],
 ]);
 
 const CLIENT_LS_SLIM_REDUNDANT_TOOLS = new Set([
@@ -493,22 +521,26 @@ const CLIENT_LS_SLIM_TOOL_DESCRIPTIONS = Object.freeze({
   qq_get_unread_messages: '分页读取当前会话未读消息（不自动标已读）。',
   qq_get_recent_messages: '读取当前会话最近消息上下文（支持 offset 向前翻看）。',
   qq_search_history: '在当前会话历史聊天记录中按关键词、发言人或时间检索。',
-  qq_get_history_context: '按历史 eventId 还原前后对话上下文，或按 beforeId 向前翻页。',
-  qq_get_message_detail: '按 messageId 或 seq 查看单条消息的发送者、引用与正文摘要。',
+  qq_get_history_context: '按 QQ 快照 messageId 或历史 eventId 查看前后对话，或按 beforeId 向前翻页。',
+  qq_get_message_detail: '按 messageId 或 seq 查看单条消息完整原文（含快照 folded:true 折叠长消息或公众号文章全文，最长 8000 字）及发送者、引用。',
   qq_get_group_members: '查询当前群成员列表（userId、昵称、群名片）。',
-  qq_get_message_images: '查看消息中的图片或表情（动图自动拼网格返回图像块）。',
-  qq_get_message_video: '提取消息短视频（默认返回受控 mp4 filePath 供 read_file 原生观看，或 mode="grid" 看九宫格）。',
-  qq_get_message_audio: '提取消息语音转写及受控音频 filePath（供 read_file 原生收听）。',
-  qq_get_forward_msg: '读取合并转发聊天记录及其中包含的图片。',
+  qq_get_message_images: '查看消息图片或表情（imageIndex=1..N 放大单张；超长图传 sliceIndex=2..M 分段读）。',
+  wechat_pat: '微信 4.x 发送拍一拍（可选 targetUserId、throughSeq 收尾）。',
+  wechat_send_file: '向微信 4.x 发送受控目录本地文件/图片（支持 caption、throughSeq）。',
+  qq_get_message_video: '【仅明确指向时调】提取消息视频落盘(≤14MB)供 read_file 观看（可选 saveNote 存看片笔记）。',
+  qq_get_message_audio: '提取消息语音转写及音频 filePath（供 read_file 收听）。',
+  qq_get_forward_msg: '读取合并转发记录与媒体（imageOffset/videoOffset 翻页，imageIndex 放大，sliceIndex 读长图）。',
   qq_list_stickers: '搜索或按分组查看可用表情包列表（返回 id 与备注）。',
+  qq_list_faces: '按情绪或名称搜索官方 QQ 原生黄豆小表情白名单（返回 [表情:名称] 标签）。',
   qq_get_sticker_image: '查看指定收藏表情的原图画面。',
   qq_send_sticker: '单独发送一张表情包（stickerId 来自可用表情列表）。',
   qq_collect_sticker: '将群友消息图片(messageId)或网图(imageUrl)收藏入表情库。',
-  qq_speak: '将自然口语短句合成为 QQ 语音条发出（支持 BreezeBlue / Fish Audio Drama 3 的 instructions 语气与 throughSeq 一步收尾）。',
+  qq_speak: '将自然口语短句合成为 QQ 语音条发出（支持阿里云百炼 DashScope / BreezeBlue / Fish Audio Drama 3 的 instructions 语气与 throughSeq 一步收尾）。',
   qq_send_self_image: '发送猫猫自己的形象照（仅在对方明确要看自拍/长相时调用）。',
-  qq_send_generated_image: '将刚刚生成的本地图片绝对路径发到当前会话。',
+  qq_send_generated_image: '发送本会话刚生成的图片。previewOnly=true 仅预览，不发送。',
   qq_send_web_image: '将公网 http(s) 图片链接发到当前会话（支持 fallbackUrl 与 caption）。',
-  qq_codex_generate_image: '工作室生图并发送。传请求的 requestMessageId。Flow 默认 nb2.1，按用户指定或自主选模型，2K 只用 nb3。审核拦截或结果不明禁止重试。',
+  qq_extract_and_send_video: '提取外链视频。QQ 群里点名才看，私聊可直接看。默认供 read_file 观看，明确要求回传 MP4 才传 sendToChat=true。微信默认发。',
+  qq_codex_generate_image: '工作室生图并发送。传请求的 requestMessageId。Flow 默认 nb2.1，按用户指定或自主选模型，2K 只用 nb3。明确指定模型或分辨率时默认不降级。审核拦截或结果不明禁止重试。',
   qq_send_poke: '发送 QQ 拍一拍（群聊传 targetUserId 填群友 QQ 号或群昵称，刚被拍也可省略回拍；传 throughSeq 可一步标已读收尾）。',
   qq_react_emoji: '对指定消息贴表情回应（如 76 赞、66 爱心、128077 👍）。',
   qq_recall_message: '撤回机器人自己刚发出的消息。',
@@ -521,17 +553,24 @@ const CLIENT_LS_SLIM_TOOL_DESCRIPTIONS = Object.freeze({
   qq_reminder_remove: '按 id 删除一条定时闹钟。',
   qq_schedule_view: '查看猫猫今日/明日/昨日的完整生活日程与穿搭安排。',
   qq_schedule_adjust: '临时调整猫猫今日/明日日程或穿搭。',
-  qq_owner_proactive_control: '主人私聊专用：管理主动搭话、休眠与三档催促闹钟。',
-  bili_read_video: '解析 B 站视频（BV/av/bilibili.com/b23.tv/bili2233.cn）标题、UP主、字幕、热评与 3×3 九宫格画面或封面。',
-  bili_search_videos: '按关键词搜索 B 站视频列表。',
-  music_listen: '解析网易云/QQ音乐歌曲信息、歌词、热评及试听音频 filePath（供 read_file 原生收听）。',
-  music_search: '在网易云与 QQ 音乐搜索歌曲。',
+  qq_owner_proactive_control: '主人私聊专用：管理主动关怀与休眠。',
+  ncm_room_join: '创建或加入网易云一起听房间（参数 input 传邀请链接或 roomId，留空为自建房）。',
+  bili_get_user_dynamics: '只读查询 B 站用户近期动态（必传 token，无需传 key）。',
+  bili_read_dynamic_comments: '只读查询 B 站动态评论及楼中楼（必传 token，无需传 key）。',
+  bili_read_video: '【仅明确指向时调】解析 B 站视频/小程序落盘 720P mp4(≤14MB)供 read_file 观看（必传 token，无需传 key；可选 saveNote）。',
+  bili_search_videos: '按关键词搜索 B 站视频列表（必传 token，无需传 key）。',
+  qq_send_bili_digest_forward: '合并转发 B 站链接与省流总结。QQ 默认不附视频，明确要求回传 MP4 才传 includeVideo=true。微信遵循控制台。',
+  music_listen: '解析歌曲，必要时用 read_file 读取返回的音频（必传 token，无需传 key）。',
+  music_search: '搜索歌曲（必传 token，无需传 key）。',
   qq_share_music: '搜歌并向当前会话发送可播放音乐分享卡片（支持 comment 与 throughSeq）。',
+  qq_compose_music: '向 AI 编曲工坊提交结构化乐谱 JSON 后台编译 MIDI 并渲染音频发回当前会话（免角色卡、防聊天刷屏截断）。',
   desktop_hakimi_memory_list: '【仅限IDE编程窗口·聊天会话禁调】无会话key时读共享记忆（聊天请调qq_shared_memory_list）。',
   desktop_hakimi_memory_add: '【仅限IDE编程窗口·聊天会话禁调】无会话key时写共享记忆（聊天请调qq_shared_memory_add）。',
   desktop_hakimi_memory_delete: '【仅限IDE编程窗口·聊天会话禁调】按id删除跨端共享记忆。',
-  qq_remote_task: '【/agy 远程任务专用】凭 taskToken 向管理员手机发起秒级拍板(ask_owner)、跨会话查消息或通知。',
+  qq_remote_task: '【独立远程任务专用】凭 taskToken 向管理员请示、跨会话查消息或通知、查询当前任务状态。',
   qq_group_admin: '执行受限群管动作（mute=禁言/unmute=解禁/kick=踢人/set_card=改群名片，受三维权限矩阵与主人保护硬门控）。',
+  qq_roll_dice: '调用跑团真随机掷骰引擎（1d100/3d6+2/b1/p1），支持 CoC7 成功等级判定、暗骰(hidden)与公屏广播(announce)。',
+  qq_trpg_sheet: '管理当前群聊跑团人物卡、战斗先攻顺位推进(init_next)与海豹牌堆抽取(draw_deck)。',
 });
 
 const CLIENT_LS_SLIM_HIDDEN_OPTIONAL_FIELDS = Object.freeze({
@@ -582,6 +621,8 @@ function compactFieldSchemaForClientLsSlim(toolName, fieldName, zodField) {
 }
 
 const CLIENT_LS_SLIM_BILI_AUTH_TOOLS = new Set([
+  'bili_get_user_dynamics',
+  'bili_read_dynamic_comments',
   'bili_status',
   'bili_get_inbox',
   'bili_get_dm_messages',
@@ -612,13 +653,13 @@ function detectDefaultBiliAuthActive(c = cfg) {
   }
 }
 
-function detectDefaultNcmActive(c = cfg) {
-  if (c?.ncm?.enabled !== true) return false;
+export function detectDefaultNcmActive(c = cfg, root = ROOT) {
+  if (c?.ncm?.enabled === false) return false;
   if (c?.ncm?.exposeInClientLs === true) return true;
-  if (c?.ncm?.cookie && String(c.ncm.cookie).trim()) return true;
   try {
-    return fs.existsSync(path.join(ROOT, 'state', 'ncm-cookie.json'))
-      || fs.existsSync(path.join(ROOT, 'state', 'ncm-state.json'));
+    // 日志、听感缓存或历史房间落盘不代表当前已登录。
+    const saved = JSON.parse(fs.readFileSync(path.join(root, 'state', 'ncm-together.json'), 'utf8'));
+    return Boolean(String(saved?.cookie || '').trim() && saved?.account && typeof saved.account === 'object');
   } catch {
     return false;
   }
@@ -653,6 +694,22 @@ function detectDefaultGroupAdminActive() {
   }
 }
 
+function detectDefaultComposerActive() {
+  try {
+    const extDir = path.join(ROOT, 'extensions', 'fluidsynth-composer');
+    if (!fs.existsSync(extDir)) return false;
+    const statePath = path.join(ROOT, 'state', 'extensions-state.json');
+    if (fs.existsSync(statePath)) {
+      const parsed = JSON.parse(fs.readFileSync(statePath, 'utf8').replace(/^\uFEFF/, ''));
+      const disabled = Array.isArray(parsed?.disabled) ? parsed.disabled : [];
+      if (disabled.includes('fluidsynth-composer')) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function detectDefaultQzoneActive(c = cfg) {
   return c?.qzone?.enabled === true;
 }
@@ -663,6 +720,8 @@ const BOOT_NCM_ACTIVE = detectDefaultNcmActive(cfg);
 const BOOT_REMOTE_TASK_ACTIVE = detectDefaultRemoteTaskActive(cfg);
 const BOOT_GROUP_ADMIN_ACTIVE = detectDefaultGroupAdminActive();
 const BOOT_QZONE_ACTIVE = detectDefaultQzoneActive(cfg);
+const BOOT_COMPOSER_ACTIVE = detectDefaultComposerActive();
+const BOOT_WHALE_WECHAT_ACTIVE = Boolean(cfg?.wechat?.whaleWebhook?.enabled === true);
 
 export function resolveMcpToolRegistrationPolicy(name, {
   selfKey = SELF_KEY,
@@ -676,10 +735,16 @@ export function resolveMcpToolRegistrationPolicy(name, {
   douyinActive = BOOT_DOUYIN_ACTIVE,
   biliEnabled = cfg.bilibili?.enabled !== false,
   biliAuthActive = BOOT_BILI_AUTH_ACTIVE,
+  ncmEnabled = cfg.ncm?.enabled !== false,
   ncmActive = BOOT_NCM_ACTIVE,
   remoteTaskActive = BOOT_REMOTE_TASK_ACTIVE,
   groupAdminActive = BOOT_GROUP_ADMIN_ACTIVE,
   qzoneActive = BOOT_QZONE_ACTIVE,
+  qqFaceEnabled = cfg.socialV2?.qqFace?.enabled === true,
+  qqFaceExposeInClientLs = cfg.socialV2?.qqFace?.exposeInClientLs === true,
+  allowNativeFace = cfg.qq?.allowNativeFace !== false,
+  composerActive = BOOT_COMPOSER_ACTIVE,
+  whaleWechatActive = BOOT_WHALE_WECHAT_ACTIVE,
 } = {}) {
   const normSelf = canonicalKey(selfKey) || String(selfKey || '').trim().toLowerCase();
   const normProfile = String(mcpProfile || '').trim().toLowerCase();
@@ -702,14 +767,44 @@ export function resolveMcpToolRegistrationPolicy(name, {
     effectiveProfile = 'client_ls_slim';
   }
 
+  if (String(name || '').startsWith('ncm_') && !ncmEnabled) {
+    return { allowed: false, reason: 'ncmPhysicalOff', profile: effectiveProfile };
+  }
   if (name === 'qq_remote_task' && !remoteTaskActive) {
     return { allowed: false, reason: 'remoteTaskPhysicalOff', profile: effectiveProfile };
+  }
+  // 远程任务使用独立的 taskToken。聊天进程即使选了 full，或只绑定了
+  // agent token / 非 QQ 会话 key，也不能看到该工具。
+  if (name === 'qq_remote_task' && (normSelf || RAW_SELF_KEY_ENV || BOUND_AGENT_TOKEN_ENV)) {
+    return { allowed: false, reason: 'remoteTaskChatBound', profile: effectiveProfile };
   }
   if (name === 'qq_group_admin' && !groupAdminActive) {
     return { allowed: false, reason: 'groupAdminPhysicalOff', profile: effectiveProfile };
   }
   if (name === 'qq_qzone' && !qzoneActive) {
     return { allowed: false, reason: 'qzonePhysicalOff', profile: effectiveProfile };
+  }
+  if (name === 'qq_compose_music' && !composerActive) {
+    return { allowed: false, reason: 'composerPhysicalOff', profile: effectiveProfile };
+  }
+  if (name === 'qq_list_faces') {
+    if (qqFaceEnabled !== true || allowNativeFace === false) {
+      return { allowed: false, reason: 'qqFaceOff', profile: effectiveProfile };
+    }
+    if (normSelf && normSelf.startsWith('wechat:')) {
+      return { allowed: false, reason: 'qqOnlySession', profile: effectiveProfile };
+    }
+    if (effectiveProfile === 'client_ls_slim' && qqFaceExposeInClientLs !== true) {
+      return { allowed: false, reason: 'clientLsSlimFaceHinted', profile: effectiveProfile };
+    }
+  }
+  if (String(name || '').startsWith('wechat_')) {
+    if (normSelf && !normSelf.startsWith('wechat:')) {
+      return { allowed: false, reason: 'wechatOnlySession', profile: effectiveProfile };
+    }
+    if (effectiveProfile === 'client_ls_slim' && !normSelf && !whaleWechatActive) {
+      return { allowed: false, reason: 'clientLsSlimWechatIdle', profile: effectiveProfile };
+    }
   }
 
   if ((isGroupSelf || forceGroupProfile) && effectiveProfile !== 'full') {
@@ -731,7 +826,7 @@ export function resolveMcpToolRegistrationPolicy(name, {
     if (String(name || '').startsWith('douyin_') && !douyinActive) {
       return { allowed: false, reason: 'clientLsSlimDouyinIdle', profile: effectiveProfile };
     }
-    if (String(name || '').startsWith('bili_') && !biliEnabled) {
+    if (CLIENT_LS_SLIM_BILI_AUTH_TOOLS.has(name) && !biliEnabled) {
       return { allowed: false, reason: 'clientLsSlimBiliOff', profile: effectiveProfile };
     }
     if (CLIENT_LS_SLIM_BILI_AUTH_TOOLS.has(name) && !biliAuthActive) {
@@ -752,7 +847,8 @@ export function resolveMcpToolRegistrationPolicy(name, {
         ? new Set()
         : new Set(rawCats.split(',').map((item) => item.trim()).filter(Boolean));
       const toolCat = GROUP_ACTION_TOOL_CATEGORY.get(name);
-      if (!allowedSet.has(toolCat)) {
+      const isCatAllowed = allowedSet.has(toolCat) || (toolCat === 'imageSend' && allowedSet.has('imageGen'));
+      if (!isCatAllowed) {
         return { allowed: false, reason: `scopedCategory:${toolCat}`, profile: effectiveProfile };
       }
     }
@@ -791,7 +887,7 @@ export const registeredTools = new Map();
     const declared = rest.length >= 2 ? rest[rest.length - 2] : undefined;
     // MCP SDK 先校验入参，再进入 guarded。只为有确定会话目标的工具按进程绑定调整
     // 输入契约，不能用 .default(令牌)，否则 tools/list 会暴露它。无 key 的群管工具不适用。
-    const sessionTokenRequired = name.startsWith('qq_') && declared?.token && !declared.token.isOptional()
+    const sessionTokenRequired = (name.startsWith('qq_') || name.startsWith('wechat_')) && declared?.token && !declared.token.isOptional()
       && ((declared.key && !declared.key.isOptional())
         || (name === 'qq_send_burst' && declared.groupId && !declared.groupId.isOptional()));
     const boundTargetKey = SHARED_MEMORY_KEY_TOOLS.has(name)
@@ -799,9 +895,15 @@ export const registeredTools = new Map();
       : SELF_KEY;
     const canUseBinding = Boolean(sessionTokenRequired && boundTargetKey && BOUND_AGENT_TOKEN_ENV
       && (name !== 'qq_send_burst' || SELF_KEY.startsWith('group:')));
+    // These optional media tools already inherit the bound identity in agentApi.
+    // Advertise that existing behavior without changing validation or authorization.
+    const boundMediaDescription = Boolean(boundTargetKey && BOUND_AGENT_TOKEN_ENV
+      && ['qq_get_message_images', 'qq_get_message_video', 'qq_get_message_audio'].includes(name));
     const schema = canUseBinding
       ? { ...declared, token: declared.token.optional().describe('可省略，使用当前会话绑定的令牌') }
-      : declared;
+      : boundMediaDescription
+        ? { ...declared, token: declared.token.describe('可省略，使用当前会话绑定的令牌') }
+        : declared;
     const handler = rest[rest.length - 1];
     const isClientLsSlim = scopePolicy.profile === 'client_ls_slim';
     const aliases = TOOL_ARGUMENT_ALIASES[name] || {};
@@ -825,12 +927,23 @@ export const registeredTools = new Map();
         shape[canonical] = schema[canonical].optional();
         for (const alias of alternatives) shape[alias] = schema[canonical].optional().describe(`${canonical} 的别名；请只使用一种写法`);
       }
+      if (schema && !Object.prototype.hasOwnProperty.call(schema, 'key') && Object.prototype.hasOwnProperty.call(schema, 'token')) {
+        shape.key = z.string().optional().describe('无需传入（兼容忽略模型顺手传入的会话 key）');
+      }
     }
-    const strictCanonicalValidator = isClientLsSlim ? z.object(schema || {}).strict() : null;
+    const strictCanonicalValidator = isClientLsSlim || name === 'qq_remote_task' ? z.object(schema || {}).strict() : null;
+    const toleratesExtraSessionKey = Boolean(
+      schema
+      && !Object.prototype.hasOwnProperty.call(schema, 'key')
+      && Object.prototype.hasOwnProperty.call(schema, 'token'),
+    );
     const guarded = async (args, ...tail) => {
       let canonicalArgs;
       try {
         canonicalArgs = foldArgumentAliases(args, aliases, required);
+        if (toleratesExtraSessionKey && canonicalArgs && Object.prototype.hasOwnProperty.call(canonicalArgs, 'key')) {
+          delete canonicalArgs.key;
+        }
         if (strictCanonicalValidator) {
           const parsedStrict = strictCanonicalValidator.safeParse(canonicalArgs);
           if (!parsedStrict.success) {
@@ -841,6 +954,12 @@ export const registeredTools = new Map();
         }
       }
       catch (error) { return { content: [{ type: 'text', text: `参数错误：${error.message}` }], isError: true }; }
+      // NCM keys are optional on an authenticated bound CLI process. Fill
+      // only an omitted key from the process binding, never a mismatched key.
+      if (name.startsWith('ncm_') && SELF_KEY_PRESERVED && BOUND_AGENT_TOKEN_ENV
+        && (canonicalArgs.key === undefined || canonicalArgs.key === '')) {
+        canonicalArgs.key = SELF_KEY_PRESERVED;
+      }
       if (SHARED_MEMORY_KEY_TOOLS.has(name)) {
         const denial = sharedMemoryKeyGuard(canonicalArgs?.key);
         if (denial) return { content: [{ type: 'text', text: denial }], isError: true };
@@ -871,14 +990,19 @@ export const registeredTools = new Map();
         if (!token) return { content: [{ type: 'text', text: '缺少当前会话令牌' }], isError: true };
         canonicalArgs.token = token;
         if (canUseBinding && declared.key && SELF_KEY_PRESERVED) canonicalArgs.key = SELF_KEY_PRESERVED;
+      } else if (boundMediaDescription && declared.key && SELF_KEY_PRESERVED) {
+        canonicalArgs.key = SELF_KEY_PRESERVED;
       }
       return handler(canonicalArgs, ...tail);
     };
     // 旧 tool(rawShape) 的默认策略是 strip；改用公开注册接口保留 strict，未知键明确失败。
     registeredTools.set(name, guarded);
-    const effectiveDesc = (isClientLsSlim && CLIENT_LS_SLIM_TOOL_DESCRIPTIONS[name])
+    const baseDesc = (isClientLsSlim && CLIENT_LS_SLIM_TOOL_DESCRIPTIONS[name])
       ? CLIENT_LS_SLIM_TOOL_DESCRIPTIONS[name]
       : rest[0];
+    const effectiveDesc = boundMediaDescription
+      ? String(baseDesc).replace('二代模式下必须携带会话令牌。', '') + ' 当前会话身份已由 CLI 绑定，无需填写 token。'
+      : baseDesc;
     const effectiveInputSchema = isClientLsSlim
       ? z.object(shape).passthrough()
       : z.object(shape).strict();
@@ -1219,15 +1343,19 @@ if (cfg.socialV2?.tools?.recallMessage !== false) {
 if (cfg.socialV2?.tools?.getImages !== false) {
   server.tool(
     'qq_get_message_images',
-    '获取指定 QQ 消息中的图片/表情，并直接以图像内容返回给模型（视觉模型可“看懂”）。当消息文本里出现 [图片]、[表情] 或 hasMedia=true 时调用。支持一条消息里的多张图片/表情；二代模式下必须携带会话令牌。**动图（GIF/动态表情）会被桥接抽帧拼成多格图再给你**：说明里会写「动图 N 帧/…s，已抽 X 帧拼成 A×B 网格，行优先 左上→右下」——按格子顺序理解动作即可，不要把它当成一张九宫格照片；没有这类说明就是静态图。体积过大的图会被自动缩放/重编码，说明里会给出原始尺寸与体积；如果真的压不到可用体积，返回里会直接写明原因（例如「超过上限」），此时如实告诉对方你看不到，不要编造画面。',
+    '获取指定消息中的图片/表情，并直接以图像内容返回给模型（视觉模型可“看懂”）。当消息文本里出现 [图片]、[表情] 或 hasMedia=true 时调用。支持一条消息里的多张图片/表情（多图会自动按总体积预算紧凑压缩防落盘；若多图中某张小字细节需放大细看，可传 imageIndex=1..N 单独高清查看第 N 张）。**超长图（聊天记录/网页长截图，长宽比 > 3）会自动按 80~120px 防截字重叠切为多段**：首次调用自动高清返回第 1 段并标注总段数 `sliceCount`，继续往下阅读请传 `sliceIndex=2..sliceCount` 分页获取后续高清切片，切勿把第 1 段当成整张图或强行脑补。**动图（GIF/动态表情）会被桥接抽帧拼成多格图**（行优先 左上→右下）。',
     {
       key: z.string().describe('会话 key，格式 qq:group:群号、qq:private:QQ号 或 wechat:group:ID（原样透传唤醒消息里的会话 key）'),
       messageId: z.union([z.number(), z.string()]).describe('要查看的消息 id（QQ 消息 id 可为负数；二代也可用本地 seq）'),
+      imageIndex: z.number().int().min(0).max(20).optional().describe('可选：当一条消息含多张图且某张细节字太小时，传 1..N 单独放大查看第 N 张高清图；不传默认一次返回全部图片'),
+      sliceIndex: z.number().int().min(1).max(40).optional().describe('可选：当图片为超长截图（isLongImage=true）时，传 1..sliceCount 按段高清分页阅读（首次调用默认返回第 1 段，继续往下看传 2、3…）'),
       token: z.string().optional().describe('二代会话令牌（reserved2 下必填，见唤醒提示中的【会话令牌】）')
     },
-    async ({ key, messageId, token }) => {
+    async ({ key, messageId, imageIndex, sliceIndex, token }) => {
       try {
         const q = new URLSearchParams({ key, messageId: String(messageId) });
+        if (imageIndex !== undefined && imageIndex !== null) q.set('imageIndex', String(imageIndex));
+        if (sliceIndex !== undefined && sliceIndex !== null) q.set('sliceIndex', String(sliceIndex));
         const data = await agentApi(`/api/images/message?${q.toString()}`, {
           headers: token ? { 'x-agent-token': token } : {},
           timeoutMs: 180000
@@ -1254,15 +1382,40 @@ if (cfg.socialV2?.tools?.getImages !== false) {
           });
         }
         if (textParts.length) {
-          let headerText = `消息 ${messageId} 的媒体内容（${images.length} 项）：\n${textParts.join('\n')}`;
+          const validImageCount = images.filter((img) => img?.data && img?.mimeType).length;
+          const zoomNote = (Number(data?.totalImages) > 1 && !data?.selectedIndex)
+            ? `\n（注：本条共 ${data.totalImages} 张图，已按内联防落盘预算紧凑压缩；若某张图中文字细节看不清，可单独调 qq_get_message_images 传 imageIndex=1..${data.totalImages} 放大重看该张）`
+            : '';
+          const longHints = images
+            .filter((img) => img?.isLongImage === true)
+            .map((img) => {
+              const sz = img.originalSize ? `${img.originalSize.width}×${img.originalSize.height}` : '超长比例';
+              if (img.hasMoreSlices && img.nextSliceIndex) {
+                const idxArg = Number(data?.totalImages) > 1 ? `, imageIndex=${img.index || 1}` : '';
+                return `【超长图分段高清阅读（图片${img.index || 1}：当前第 ${img.sliceIndex}/${img.sliceCount} 段，原图 ${sz}）】为避免超长截图等比压成模糊条形码，已按 ${img.sliceOverlapPx || 100}px 防截字重叠高清裁出第 ${img.sliceIndex} 段（${img.sliceRange?.startPx ?? 0}~${img.sliceRange?.endPx ?? '?'}px）；**后续还有第 ${img.nextSliceIndex}~${img.sliceCount} 段内容尚未查看**，切勿把当前单段当成整张图或脑补未读内容，继续往下看请调用 qq_get_message_images(key=${JSON.stringify(key)}, messageId=${JSON.stringify(String(messageId))}${idxArg}, sliceIndex=${img.nextSliceIndex})！`;
+              }
+              return `【超长图分段高清阅读（图片${img.index || 1}：已达末段 第 ${img.sliceIndex || img.sliceCount}/${img.sliceCount} 段，原图 ${sz}）】已读至长图底部（${img.sliceRange?.startPx ?? '?'}~${img.sliceRange?.endPx ?? '?'}px）。`;
+            });
+          const longHintBlock = longHints.length ? `\n\n${longHints.join('\n')}` : '';
+          let headerText = `消息 ${messageId} 的媒体内容（${images.length}${Number(data?.totalImages) > images.length ? '/' + data.totalImages : ''} 项）：\n${textParts.join('\n')}${zoomNote}${longHintBlock}`;
           if (data?.selfReferenceImage?.data) {
-            headerText += '\n\n【本人设定对照】最后一张是你本人的形象设定图（本会话仅附带一次，零重复消耗），若群友发的图与你高度相似请直接自然认出。';
+            const idxHint = validImageCount > 0
+              ? `（若宿主落盘为 media_*，前 ${validImageCount} 张 media_0${validImageCount > 1 ? `..media_${validImageCount - 1}` : ''} 为消息图，最后一张 media_${validImageCount} 是你本人对照图）`
+              : '';
+            headerText += `\n\n【本人设定对照】最后一张是你本人的形象设定图（本会话仅附带一次，零重复消耗）${idxHint}，若群友发的图与你高度相似请直接自然认出。`;
+          }
+          if (validImageCount > 0) {
+            headerText += '\n\n【读图必检】若本工具返回末尾出现 `[Resource offloaded to .../media_*]`，说明客户端已将图片暂存至当前会话 brain 目录、你此刻尚未看到任何画面像素——该会话内 `media_*` 路径已由安全守卫免弹窗预授权（不属于越权读取本机文件），请立即对消息图片的 `media_*` 路径调用 `read_file` 看图（多图也可改调 `qq_get_message_images` 传 `imageIndex=1..N` 逐张单图内联查看）；严禁因顾虑文件规则而放弃看图或凭历史记忆盲猜画面！';
           }
           if (Array.isArray(data?.latestUnread) && data.latestUnread.length > 0) {
             const unreadLines = data.latestUnread
               .map((u) => `[seq=${u.seq ?? '?'}] ${u.sender || '群友'}: ${u.text || ''}`)
               .join('\n');
-            headerText += `\n\n【顺带最新未读 (${data.unreadCount ?? data.latestUnread.length} 条, readThroughSeq=${data.readThroughSeq ?? '?'})】\n${unreadLines}\n看完图后可直接调 qq_send_message(key, token, messages, throughSeq=${data.readThroughSeq ?? '?'}) 一步回复收尾，无需再调 qq_get_unread_messages。`;
+            const seqVal = data.readThroughSeq ?? '?';
+            const replyHint = /(?:^|:)group:/i.test(String(key || ''))
+              ? `看完图后请按本轮发消息规矩回复（零写省流模式直接输出 <cat-reply seq="${seqVal}">回复内容</cat-reply>，严禁调用 qq_send_message；非零写模式可带 throughSeq=${seqVal} 回复），无需再调 qq_get_unread_messages。`
+              : `看完图后可直接输出 <cat-reply seq="${seqVal}">回复内容</cat-reply> 或按本轮发消息规矩带 throughSeq=${seqVal} 回复收尾，无需再调 qq_get_unread_messages。`;
+            headerText += `\n\n【顺带最新未读 (${data.unreadCount ?? data.latestUnread.length} 条, readThroughSeq=${seqVal})】\n${unreadLines}\n${replyHint}`;
           }
           content.unshift({ type: 'text', text: headerText });
         }
@@ -1275,19 +1428,47 @@ if (cfg.socialV2?.tools?.getImages !== false) {
 
   server.tool(
     'qq_get_message_video',
-    '获取指定 QQ 消息中的短视频。默认 mode="native" 将视频压缩到受控大小后落盘到安全缓存目录并返回 filePath，拿到 filePath 后请立即调用内置 read_file(Path=filePath) 原生观看连续画面并听音轨；若处于不支持原生视频的环境或需省流总览，可传 mode="grid" 直接返回 3×3 九宫格画面。',
+    '获取指定 QQ/微信消息中的本地视频（只读）。注意：群聊中仅当收到群友明确指向性意图（@你、点名或明确请你帮忙看/总结/评价）或主人点播时才调用观看，群友随手互发视频时切勿主动调用。默认 mode="native" 按分级时长落盘本地视频供 read_file 原生观看（群友点播 10 分钟内完整直看、超长自动拼接头尾各 5 分钟；主人点播 30 分钟内完整直看、超长自动拼接头尾各 15 分钟；原片 ≤14MB 零转码直存，超限保留完整时长平滑压缩至 ≤14MB，失败自动降级九宫格）。本地视频缓存 1 天自动清理，看片笔记与已看去重记录缓存 3 天：首次看完后请传 saveNote="..." 保存 3 天看片笔记，3 天内再次聊到（即使转发到别处）会直接返回 watchNote 笔记，不再重复观看消耗 token（仅当明确要求重看画面细节时传 forceRewatch=true）。',
     {
       key: z.string().describe('会话 key，格式 qq:group:群号、qq:private:QQ号 或 wechat:group:ID（原样透传唤醒消息里的会话 key）'),
       messageId: z.union([z.number(), z.string()]).describe('要查看的视频消息 id（或二代本地 seq）'),
       token: z.string().optional().describe('二代会话令牌（reserved2 下必填）'),
-      mode: z.enum(['native', 'grid']).optional().describe('native=返回受控 mp4 路径供 read_file 原生读取（默认）；grid=返回 3×3 抽帧拼图'),
+      mode: z.enum(['native', 'grid']).optional().describe('native=返回受控 mp4 路径供 read_file 原生读取（默认，本地视频缓存1天、看片笔记缓存3天）；grid=返回 3×3 抽帧拼图'),
+      forceRewatch: z.boolean().optional().describe('可选：默认 false（3天内已看过直接复用看片笔记，不重复观看）；仅当对方明确要求重看画面细节时传 true（1天内免拉流复用本地缓存）'),
+      saveNote: z.string().max(2400).optional().describe('可选：首次原生看完视频后传入此参数保存 3 天看片笔记（记录画面细节、关键台词、梗点与观感；传入时仅写入笔记缓存，不会重新拉取或观看视频）'),
+      videoKey: z.string().optional().describe('可选：保存看片笔记时可传入首次观看返回的 videoKey（通常省略即可自动按 key + messageId 匹配）'),
     },
-    async ({ key, messageId, token, mode }) => {
+    async ({ key, messageId, token, mode, forceRewatch = false, saveNote = '', videoKey = '' }) => {
       try {
-        const q = new URLSearchParams({ key, messageId: String(messageId), mode: mode || 'native' });
+        const noteText = String(saveNote || '').trim();
+        if (noteText) {
+          const saved = await agentApi('/api/images/video-note', {
+            method: 'POST',
+            body: JSON.stringify({
+              key,
+              messageId: String(messageId),
+              ...(videoKey ? { videoKey: String(videoKey).trim() } : {}),
+              note: noteText,
+            }),
+            headers: token ? { 'x-agent-token': token } : {},
+            timeoutMs: 20000,
+          });
+          return {
+            content: [{
+              type: 'text',
+              text: `[3天看片笔记已保存] ${saved?.videoKey || messageId}（笔记缓存至 ${saved?.noteExpiresAt || '3天后'}；本地视频文件会在 1 天后自动清理省空间，3 天内再次聊到该视频将直接复用此看片笔记，不再重复观看消耗 token）`,
+            }],
+          };
+        }
+        const q = new URLSearchParams({
+          key,
+          messageId: String(messageId),
+          mode: mode || 'native',
+          ...(forceRewatch ? { forceRewatch: '1' } : {}),
+        });
         const data = await agentApi(`/api/images/video?${q.toString()}`, {
           headers: token ? { 'x-agent-token': token } : {},
-          timeoutMs: 180000,
+          timeoutMs: 240000,
         });
         const videos = Array.isArray(data?.videos) ? data.videos : [];
         if (!videos.length) {
@@ -1297,10 +1478,28 @@ if (cfg.socialV2?.tools?.getImages !== false) {
         const notes = [];
         for (const v of videos) {
           if (v?.ok && v.mode === 'grid' && v.data && v.mimeType) {
-            notes.push(`[视频${v.index} 九宫格画面 (${Math.round((v.bytes || 0) / 1024)}KB)]`);
+            const fb = v.fallbackReason ? `（原生降级：${v.fallbackReason}）` : '';
+            notes.push(`[视频${v.index} 九宫格画面 (${Math.round((v.bytes || 0) / 1024)}KB)${fb}]`);
             content.push({ type: 'image', mimeType: v.mimeType, data: v.data });
           } else if (v?.ok && v.filePath) {
-            notes.push(`[视频${v.index} 已就绪 (${v.mimeType}, ${Math.round((v.bytes || 0) / 1024)}KB)] 请立即调用 read_file(Path=${JSON.stringify(v.filePath)}) 原生观看视频画面与声音。`);
+            const kb = Math.round((Number(v.bytes) || 0) / 1024);
+            const clipHint = v.clipMode === 'head-tail-15m'
+              ? '，已自动拼接头尾各15分钟'
+              : v.clipMode === 'head-tail-5m'
+                ? '，已自动拼接头尾各5分钟'
+                : '';
+            const cacheHint = v.cached ? '，命中1天本地视频缓存免拉流' : '，本地视频缓存1天';
+            const keyArg = v.videoKey ? `, videoKey=${JSON.stringify(v.videoKey)}` : '';
+            notes.push(
+              `[本地视频${v.index} 已就绪 (${v.mimeType || 'video/mp4'}, ${kb}KB${clipHint}${cacheHint})] 请立即调用 read_file(Path=${JSON.stringify(v.filePath)}) 原生观看画面与声音；看完后请顺手调用 qq_get_message_video(key=${JSON.stringify(key)}, messageId=${JSON.stringify(String(messageId))}${keyArg}, saveNote="简明看片笔记：关键画面/台词/梗点/观感", token=...) 将看片笔记缓存 3 天（3天内再次聊到可直接复用笔记，不再重复观看消耗 token）。`,
+            );
+          } else if (v?.ok && v.alreadyWatched && !v.filePath) {
+            const noteLine = v.watchNote
+              ? `\n【3天看片笔记】${v.watchNote}`
+              : '';
+            notes.push(
+              `[本地视频${v.index} 命中3天看片缓存（已看过 ${v.watchCount || 1} 次，免重看省 token；仅当对方明确要求重看细节时传 forceRewatch=true）]${noteLine}`,
+            );
           } else {
             notes.push(`[视频${v.index} 获取失败：${v?.error || '未知原因'}]`);
           }
@@ -1459,10 +1658,11 @@ if (cfg.socialV2?.sticker?.enabled !== false && cfg.socialV2?.tools?.collectStic
       fallbackUrl: z.string().optional().describe('可选，网图防盗链备用链接（如 thumbUrl）'),
       remark: z.string().optional().describe('简短备注，最多 20 字，例如“好图偷了，兄弟”'),
       tags: z.array(z.string()).max(12).optional().describe('可选标签数组，如 ["搞笑","无语","猫猫"]，方便以后 qq_list_stickers 检索'),
+      usage: z.string().max(200).optional().describe('可选，描述表情适用场景；没看到图且不清楚用途时请留空'),
       compress: z.boolean().optional().describe('可选，是否强制压缩缩小尺寸与体积（即使未超限也主动压小）'),
       maxEdge: z.number().int().min(128).max(1280).optional().describe('可选，压缩时最大边长（像素），默认静态 512 / 动图 360'),
     },
-    async ({ key, token, messageId, imageIndex, imageUrl, fallbackUrl, remark, tags, compress, maxEdge }) => {
+    async ({ key, token, messageId, imageIndex, imageUrl, fallbackUrl, remark, tags, usage, compress, maxEdge }) => {
       try {
         const cleanMsg = messageId !== undefined && messageId !== null ? String(messageId).trim() : '';
         const cleanUrl = imageUrl !== undefined && imageUrl !== null ? String(imageUrl).trim() : '';
@@ -1475,6 +1675,7 @@ if (cfg.socialV2?.sticker?.enabled !== false && cfg.socialV2?.tools?.collectStic
         if (cleanUrl) payload.imageUrl = cleanUrl;
         if (fallbackUrl) payload.fallbackUrl = String(fallbackUrl).trim();
         if (Array.isArray(tags) && tags.length) payload.tags = tags;
+        if (usage) payload.usage = usage;
         if (compress === true) payload.compress = true;
         if (maxEdge) payload.maxEdge = maxEdge;
         const data = await agentApi('/api/socialV2/collect-sticker', {
@@ -1494,12 +1695,12 @@ if (cfg.socialV2?.sticker?.enabled !== false && cfg.socialV2?.tools?.collectStic
 if (cfg.socialV2?.tools?.sendVoice !== false) {
   server.tool(
     'qq_speak',
-    '把一句自然口语合成为 QQ 语音条直接发到当前会话（默认使用内置免费 Edge-TTS；传入 throughSeq 可一步完成发语音并标已读收尾；可选传入 instructions 自然语言语气/情绪表演指令，供 BreezeBlue / Fish Audio Drama 3 等表现力引擎按语境演绎）。适合撒娇、晚安、玩梗、安慰或对方要求发语音时偶尔使用；请写 10~45 字口语短句，不要写圆括号舞台动作或表情符号（Fish Audio Drama 3 模式下支持 [笑] 等方括号动作与 <whisper>...</whisper> 标签），也不要每轮刷屏。',
+    '把一句自然口语合成为 QQ 语音条直接发到当前会话（默认使用内置免费 Edge-TTS；传入 throughSeq 可一步完成发语音并标已读收尾；可选传入 instructions 自然语言语气/情绪表演指令，供阿里云百炼 DashScope / BreezeBlue / Fish Audio Drama 3 等表现力引擎按语境演绎）。适合撒娇、晚安、玩梗、安慰或对方要求发语音时偶尔使用；请写 10~45 字口语短句，不要写圆括号舞台动作或表情符号（Fish Audio Drama 3 模式下支持 [笑] 等方括号动作与 <whisper>...</whisper> 标签），也不要每轮刷屏。',
     {
       key: z.string().describe('会话 key，格式 qq:group:群号、qq:private:QQ号 或 wechat:group:ID（原样透传唤醒消息里的会话 key）'),
       token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
       text: z.string().min(1).max(300).describe('要念成语音的口语短句（10~45 字自然口语；Fish Audio Drama 3 模式支持内联 [笑] 或 <whisper>...</whisper>）'),
-      instructions: z.string().max(300).optional().describe('可选：自然语言语气/情绪表演指令（如“傲娇又懒洋洋地吐槽”、“小声委屈地撒娇”），供 BreezeBlue / Fish Audio Drama 3 等支持表演指令的引擎使用；不传则沿用控制台默认设置'),
+      instructions: z.string().max(300).optional().describe('可选：自然语言语气/情绪表演指令（如“傲娇又懒洋洋地吐槽”、“小声委屈地撒娇”），供阿里云百炼 DashScope / BreezeBlue / Fish Audio Drama 3 等支持表演指令的引擎使用；不传则沿用控制台默认设置'),
       throughSeq: z.number().int().positive().optional().describe('可选：顺手把该 seq 及之前的未读标为已读（一步收尾）'),
     },
     async ({ key, token, text, instructions, throughSeq }) => {
@@ -1548,22 +1749,26 @@ if (cfg.socialV2?.tools?.trpgDice !== false && cfg.socialV2?.trpg?.allowAiTools 
 
   server.tool(
     'qq_trpg_sheet',
-    '读取或更新当前群聊玩家的跑团人物卡与战斗先攻表（在当 KP/DM 扣除玩家 HP/SAN/MP、查看技能数值或查看先攻顺位时调用）。',
+    '读取或更新当前群聊玩家的跑团人物卡、推进战斗先攻顺位或从海豹牌堆抽牌（在当 KP/DM 扣除玩家 HP/SAN/MP、查看技能数值、推进先攻回合或抽取线索/遭遇牌时调用）。',
     {
       key: z.string().describe('会话 key，格式 qq:group:群号、qq:private:QQ号 或 wechat:group:ID（原样透传唤醒消息里的会话 key）'),
       token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
-      action: z.enum(['get', 'list', 'set', 'adjust', 'init_list', 'init_clear']).describe('操作类型：get 查单人卡 / list 列全群卡 / set 设属性 / adjust 增减属性(如 hp 减 -1d6) / init_list 查先攻 / init_clear 清先攻'),
+      action: z.enum(['get', 'list', 'set', 'adjust', 'init_list', 'init_next', 'init_clear', 'draw_deck']).describe('操作类型：get 查单人卡 / list 列全群卡 / set 设属性 / adjust 增减属性(如 hp 减 -1d6) / init_list 查先攻 / init_next 推进下一位先攻回合 / init_clear 清先攻 / draw_deck 抽海豹牌堆'),
       userId: z.string().optional().describe('玩家 QQ/数字 ID（get/set/adjust 必填）'),
-      playerName: z.string().optional().describe('可选：玩家昵称'),
+      playerName: z.string().optional().describe('可选：玩家或抽牌人名称'),
       attr: z.string().optional().describe('adjust 模式下的属性名（如 hp, san, mp, 侦查）'),
       delta: z.string().optional().describe('adjust 模式下的增减表达式（如 -2、+3、-1d6）'),
       attrs: z.record(z.string(), z.number()).optional().describe('set 模式下的属性键值对象（如 { hp: 12, san: 60 }）'),
+      deckName: z.string().optional().describe('draw_deck 模式下的海豹牌堆名（如 调查线索 / 塔罗牌，留空则返回可用公开牌组列表）'),
+      count: z.number().int().min(1).max(10).optional().describe('draw_deck 抽取次数（1~10，默认 1）'),
+      announce: z.boolean().optional().describe('可选：为 true 时将抽牌、先攻推进或属性变更播报至群公屏并记入跑团日志'),
+      hidden: z.boolean().optional().describe('可选：draw_deck 是否为 KP 暗抽（true 时仅返回给模型，不发公屏）'),
     },
-    async ({ key, token, action, userId, playerName, attr, delta, attrs }) => {
+    async ({ key, token, action, userId, playerName, attr, delta, attrs, deckName, count, announce, hidden }) => {
       try {
         const data = await agentApi('/api/socialV2/trpg/sheet', {
           method: 'POST',
-          body: JSON.stringify({ key, token, action, userId, playerName, attr, delta, attrs }),
+          body: JSON.stringify({ key, token, action, userId, playerName, attr, delta, attrs, deckName, count, announce, hidden }),
           headers: { 'x-agent-token': token },
         });
         return { content: [{ type: 'text', text: serializeModelData(data) }] };
@@ -1687,14 +1892,16 @@ if (cfg.socialV2?.tools?.sendGeneratedImage !== false) {
     '把刚用谷歌内置生图工具（invoke_subagent TypeName="image-generator"）画好的本地图片发到当前 QQ 会话。只能发送本次生成的图片路径；同一轮别连续画多张刷屏。',
     {
       key: z.string().describe('会话 key，格式 qq:group:群号、qq:private:QQ号 或 wechat:group:ID（原样透传唤醒消息里的会话 key）'),
+      previewOnly: z.boolean().optional().describe('设为 true 仅回看本会话十分钟内生成的图片，不发消息；确认后再用原路径发送'),
       imagePath: z.string().describe('生图工具返回的本地图片绝对路径（位于 ~/.gemini/{antigravity,antigravity-cli}/brain/ 下）'),
       token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
       replyToMessageId: z.union([z.string(), z.number()]).optional().describe('可选，引用/回复某条消息的 messageId'),
       atUserId: z.union([z.string(), z.number()]).optional().describe('可选，顺便 @ 某位群友的 QQ 号')
     },
-    async ({ key, imagePath, token, replyToMessageId, atUserId }) => {
+    async ({ key, imagePath, token, replyToMessageId, atUserId, previewOnly }) => {
       try {
-        const body = { key, imagePath };
+        // Older bridges must reject previews rather than interpreting them as sends.
+        const body = previewOnly ? { key, previewPath: imagePath, previewOnly: true } : { key, imagePath };
         if (replyToMessageId !== undefined && replyToMessageId !== null && String(replyToMessageId).trim() !== '') {
           body.replyToMessageId = String(replyToMessageId).trim();
         }
@@ -1707,6 +1914,9 @@ if (cfg.socialV2?.tools?.sendGeneratedImage !== false) {
           headers: { 'x-agent-token': token },
           timeoutMs: 120000
         });
+        if (previewOnly && data?.previewOnly && data.data) {
+          return { content: [{ type: 'image', data: data.data, mimeType: data.mimeType }] };
+        }
         return { content: [{ type: 'text', text: serializeModelData(data) }] };
       } catch (error) {
         return { content: [{ type: 'text', text: `发送生成图片失败：${error?.message ?? error}` }], isError: true };
@@ -1717,7 +1927,7 @@ if (cfg.socialV2?.tools?.sendGeneratedImage !== false) {
 
 registerExtendedMediaTools({ server, cfg, agentApi, agentApiLongPoll, errorText, serializeModelData });
 
-registerBiliAndDouyinMcpTools({ server, agentApi, agentApiLongPoll, serializeModelData, errorText, unquoteJsonString });
+registerBiliAndDouyinMcpTools({ server, agentApi, agentApiLongPoll, desktopOwnerHeaders, serializeModelData, errorText, unquoteJsonString });
 // ── 跨端共享记忆工具集（桌面客户端专属全权限工具 + 猫猫会话受限工具） ──────────
 // 纵深防御：若当前 MCP 进程由聊天沙箱注入了 QQ_BRIDGE_SELF_KEY 或 QQ_BRIDGE_AGENT_TOKEN，物理跳过注册 desktop_* 工具！
 if (!RAW_SELF_KEY_ENV && !BOUND_AGENT_TOKEN_ENV) {
@@ -1726,7 +1936,7 @@ if (!RAW_SELF_KEY_ENV && !BOUND_AGENT_TOKEN_ENV) {
     '【仅限 Antigravity 桌面 IDE 编程窗口调用 · 严禁在任何 QQ/微信/B站 聊天会话（含主人私聊）调用】在无会话 key 的桌面 IDE 窗口中读取与哈基米猫猫、桌面桌宠实时共用的「跨端共享记忆账本」（含主人私密记忆 owner、公开日常记忆 public 及群聊见闻 group_fun）。若当前上下文带有【目标会话】key（如 qq:private:* / qq:group:* / wechat:* / bili-dm:*），绝对禁止调用本工具，必须改调 qq_shared_memory_list！',
     {
       visibility: z.enum(['all', 'owner', 'public']).optional().describe('筛选可见层：all（默认）、owner（主人私密）、public（公开日常）'),
-      category: z.enum(['all', 'preference', 'event', 'note', 'group_fun']).optional().describe('筛选分类：group_fun 为猫猫在群聊记录的趣事'),
+      category: z.enum(['all', ...SHARED_MEMORY_CATEGORIES]).optional().describe('筛选分类：group_fun 为群聊见闻，qzone 为空间见闻'),
       keyword: z.string().optional().describe('可选搜索关键词'),
       limit: z.number().int().min(1).max(100).optional().describe('返回条数，默认 50'),
     },
@@ -1734,7 +1944,8 @@ if (!RAW_SELF_KEY_ENV && !BOUND_AGENT_TOKEN_ENV) {
       if (RAW_SELF_KEY_ENV || BOUND_AGENT_TOKEN_ENV) return { content: [{ type: 'text', text: SELF_KEY_DENIAL }], isError: true };
       try {
         const q = new URLSearchParams({ visibility, category, keyword, limit: String(limit) });
-        const data = await agentApi(`/api/shared-memory/desktop/list?${q.toString()}`, {
+        const route = category === 'qzone' ? 'qzone/list' : 'list';
+        const data = await agentApi(`/api/shared-memory/desktop/${route}?${q.toString()}`, {
           headers: desktopOwnerHeaders(),
           timeoutMs: 15000,
         });
@@ -1751,13 +1962,14 @@ if (!RAW_SELF_KEY_ENV && !BOUND_AGENT_TOKEN_ENV) {
     {
       content: z.string().min(1).max(360).describe('要同步给哈基米记住的内容（简明扼要的一句话）'),
       visibility: z.enum(['owner', 'public']).optional().describe('可见范围：owner（默认，仅主人私聊与桌面互通）或 public（公开群聊也可提及的脱敏日常）'),
-      category: z.enum(['preference', 'event', 'note', 'group_fun']).optional().describe('分类：preference（喜好约定）、event（近期动态）、note（备忘）'),
+      category: z.enum(SHARED_MEMORY_CATEGORIES).optional().describe('分类：preference（喜好约定）、event（近期动态）、note（备忘）、group_fun（群聊见闻）、qzone（空间见闻）'),
       pinned: z.boolean().optional().describe('是否置顶常驻（不随容量淘汰），默认 false'),
     },
     async ({ content, visibility = 'owner', category = 'note', pinned = false }) => {
       if (RAW_SELF_KEY_ENV || BOUND_AGENT_TOKEN_ENV) return { content: [{ type: 'text', text: SELF_KEY_DENIAL }], isError: true };
       try {
-        const data = await agentApi('/api/shared-memory/desktop/add', {
+        const route = category === 'qzone' ? 'qzone/add' : 'add';
+        const data = await agentApi(`/api/shared-memory/desktop/${route}`, {
           method: 'POST',
           headers: desktopOwnerHeaders(),
           body: JSON.stringify({ content, visibility, category, pinned }),
@@ -1824,7 +2036,7 @@ server.tool(
     token: z.string().describe('当前会话令牌'),
     content: z.string().min(1).max(360).describe('简明记录内容（勿包含任何隐私或凭据）'),
     visibility: z.enum(['owner', 'public']).optional().describe('可见层（群聊会话会被服务端强制锁定为 public）'),
-    category: z.enum(['preference', 'event', 'note', 'group_fun']).optional().describe('分类'),
+    category: z.enum(SHARED_MEMORY_CATEGORIES.filter(c => c !== 'qzone')).optional().describe('聊天记忆分类'),
   },
   async ({ key, token, content, visibility, category }) => {
     const denied = sharedMemoryKeyGuard(key);
@@ -1846,7 +2058,7 @@ if (cfg.socialV2?.tools?.music !== false) {
 
   server.tool(
     'music_listen',
-    '收听并解析网易云音乐或 QQ 音乐歌曲（只读）。支持传入网易云/QQ音乐长链、短链、消息里的 [音乐分享 | ...] 卡片文本、163:歌曲ID、qq:songmid 或歌名关键词。返回歌名、歌手、专辑、双语时间轴歌词、热门评论、专辑封面图，以及经 FFmpeg 转码压缩的受控完整或指定时长 MP3 路径 audio.filePath；当 audio.available 为 true 时，务必紧接着调用内置 read_file(Path=audio.filePath) 原生收听旋律、乐器编曲、节奏与歌手唱腔情绪！',
+    '收听并解析网易云音乐或 QQ 音乐歌曲（只读；必传 token，无需传 key）。支持传入网易云/QQ音乐长链、短链、消息里的 [音乐分享 | ...] 卡片文本、163:歌曲ID、qq:songmid 或歌名关键词。返回歌名、歌手、专辑、双语时间轴歌词、热门评论、专辑封面图，以及经 FFmpeg 转码压缩的受控完整或指定时长 MP3 路径 audio.filePath；当 audio.available 为 true 时，务必紧接着调用内置 read_file(Path=audio.filePath) 原生收听旋律、乐器编曲、节奏与歌手唱腔情绪！',
     {
       target: z.string().min(1).max(600).describe('网易云音乐或 QQ 音乐链接、短链、音乐分享卡片文本、163:歌曲ID、qq:songmid，或“歌名 歌手”关键词'),
       audioUrl: z.string().max(500).optional().describe('可选：若消息卡片中带有「音源直链: ...」，原样传入可直接拉取签名音频流'),
@@ -1889,7 +2101,7 @@ if (cfg.socialV2?.tools?.music !== false) {
 
   server.tool(
     'music_search',
-    '在网易云音乐与 QQ 音乐中搜索歌曲（只读），返回候选曲目列表（含平台、歌曲 ID、歌手、专辑、时长、是否 VIP 与分享链接）。',
+    '在网易云音乐与 QQ 音乐中搜索歌曲（只读；必传 token，无需传 key），返回候选曲目列表（含平台、歌曲 ID、歌手、专辑、时长、是否 VIP 与分享链接）。',
     {
       query: z.string().min(1).max(120).describe('搜歌关键词，如“晴天 周杰伦”或歌词片段'),
       platform: z.enum(['auto', 'netease', 'qq']).optional().describe('搜索平台：auto（默认双平台聚合，免费可播曲优先）、netease（网易云）、qq（QQ音乐）'),
@@ -1951,9 +2163,9 @@ if (cfg.socialV2?.tools?.music !== false) {
 
 server.tool(
   'qq_remote_task',
-  '【仅限 /agy 与 #agy 远程任务对话调用】凭任务首包签发的单次专属 taskToken（rtk_*），向管理员手机发起秒级拍板确认（ask_owner）、列出可用群/好友（list_contacts）、读取或搜索聊天记录（read_recent / search_history），或向其他会话发通知（send_cross_chat，处于跨群污染态时服务端会自动挂起要求管理员手机端 #答 确认）。普通聊天会话无 taskToken 严禁调用。',
+  '【独立远程任务专用】凭当前任务的 taskToken 向管理员请示、列出联系人、读取或搜索聊天记录、向其他会话发通知或查询当前任务状态。',
   {
-    taskToken: z.string().describe('任务首包提供的 rtk_* 单次任务专属令牌'),
+    taskToken: z.string().describe('当前远程任务首包提供的 rtk_* 单次任务专属令牌'),
     action: z.enum(['ask_owner', 'list_contacts', 'read_recent', 'search_history', 'send_cross_chat', 'status']).describe('动作类型'),
     question: z.string().optional().describe('ask_owner 时必填：向管理员请示的问题'),
     options: z.array(z.string()).max(9).optional().describe('ask_owner 时可选：编号选项列表'),
@@ -1968,12 +2180,6 @@ server.tool(
     message: z.string().optional().describe('send_cross_chat 待发送消息正文'),
   },
   async (args = {}) => {
-    if (RAW_SELF_KEY_ENV) {
-      return {
-        content: [{ type: 'text', text: '会话越权拒绝：普通 QQ/B站 聊天会话禁止调用远程派活专属工具 qq_remote_task' }],
-        isError: true,
-      };
-    }
     if (getConfig()?.remoteTask?.enabled !== true) {
       return {
         content: [{ type: 'text', text: '物理关闭拦截：远程派活总开关当前处于关闭状态，请在控制台「访问与安全」开启后再使用' }],
@@ -1981,6 +2187,12 @@ server.tool(
       };
     }
     const cleanToken = String(args.taskToken ?? '').trim();
+    if (RAW_SELF_KEY_ENV || BOUND_AGENT_TOKEN_ENV) {
+      return {
+        content: [{ type: 'text', text: '会话越权拒绝：普通聊天会话禁止调用远程任务专属工具 qq_remote_task' }],
+        isError: true,
+      };
+    }
     if (!cleanToken.startsWith('rtk_')) {
       return {
         content: [{ type: 'text', text: '未授权：缺少有效的 rtk_* 远程任务令牌 (taskToken)' }],
@@ -2009,6 +2221,7 @@ registerScheduleNcmAndAdminTools({
   cfg,
   getConfig,
   agentApi,
+  desktopOwnerHeaders,
   serializeModelData,
   RAW_SELF_KEY_ENV,
   SELF_KEY,

@@ -4,6 +4,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { CODE_ROOT } from '../runtime-paths.js';
 import { applySystemProxyToEnv } from '../system-proxy.js';
 import { readJsonSafe } from './prompt-budget-and-preview.js';
 
@@ -309,10 +310,8 @@ export function syncBotAgyHomeCredentials({
   const syncedFiles = [...syncedSet];
   const syncedAt = Date.now();
   try {
-    atomicWriteJson(path.join(dstHome, BOT_HOME_SYNC_META_REL), {
-      syncedAt,
-      syncedFiles,
-    });
+    const metaPayload = JSON.stringify({ syncedAt, syncedFiles }, null, 2) + '\n';
+    atomicCopyBufferRestricted(path.join(dstHome, BOT_HOME_SYNC_META_REL), Buffer.from(metaPayload, 'utf8'));
   } catch {}
 
   const desktopInspection = inspectBotAgyHomeCredentials(srcHome, { platform });
@@ -376,13 +375,29 @@ export function buildAgyCliEnv({
   mcpProfile = '',
   mcpAllowedCategories = '',
   baseEnv = process.env,
+  platform = process.platform,
   injectSystemProxy = true,
 } = {}) {
   const safeBase = baseEnv && typeof baseEnv === 'object' ? { ...baseEnv } : { ...process.env };
   // Only the dedicated Gemini child receives this secret.
   delete safeBase.GEMINI_API_KEY;
+  if (platform === 'win32') {
+    // windowsHide only controls our direct child. Don't let a background CLI
+    // start its own updater; ordinary terminals can still run agy update.
+    const key = 'AGY_CLI_DISABLE_AUTO_UPDATE';
+    for (const name of Object.keys(safeBase)) {
+      // Windows passes the first case-insensitive variant to the child.
+      const upper = name.toUpperCase();
+      if (upper === 'GEMINI_API_KEY' || (upper === key && name !== key)
+          || (upper === 'GOOGLE_GEMINI_BASE_URL' && name !== upper)) delete safeBase[name];
+    }
+    safeBase[key] = 'true';
+  }
   if (dataDir && !safeBase.QQ_CAT_DATA_DIR) {
     safeBase.QQ_CAT_DATA_DIR = path.resolve(String(dataDir));
+  }
+  if (CODE_ROOT && !safeBase.QQ_CAT_CODE_DIR) {
+    safeBase.QQ_CAT_CODE_DIR = CODE_ROOT;
   }
   const normalizedBotHome = (botAgyHome && typeof botAgyHome === 'object')
     ? (botAgyHome.enabled ? String(botAgyHome.effectiveHome || '') : '')
@@ -390,6 +405,12 @@ export function buildAgyCliEnv({
   const effectiveHome = String(normalizedBotHome || safeBase.BOT_AGY_HOME || '').trim();
   if (effectiveHome) {
     const absHome = path.resolve(effectiveHome);
+    if (!safeBase.QQ_CAT_REAL_HOME) {
+      const priorHome = String(safeBase.HOME || safeBase.USERPROFILE || os.homedir() || '').trim();
+      if (priorHome && path.resolve(priorHome) !== absHome) {
+        safeBase.QQ_CAT_REAL_HOME = path.resolve(priorHome);
+      }
+    }
     try { fs.mkdirSync(absHome, { recursive: true }); } catch {}
     safeBase.HOME = absHome;
     safeBase.USERPROFILE = absHome;

@@ -2,7 +2,143 @@
 import { z } from 'zod';
 import { FLOW_MODELS, FLOW_RESOLUTIONS, FLOW_ASPECTS, normalizeShape, shapeFor } from '../flow-options.js';
 
+// MCP 会话 key 已由网关规范化。裸 key 和未知平台一律使用更保守的只看默认值。
+const isWechatVideoKey = key => /^wechat:(?:private|group):[1-9]\d*$/i.test(String(key ?? '').trim());
+
+// 媒体接口的缓存路径和原始下载错误不能作为普通工具结果回传。
+function videoReceipt(data, token, fields) {
+  const receipt = {};
+  for (const field of fields.split(' ')) {
+    const value = data?.[field];
+    if (typeof value === 'boolean' || Number.isFinite(value)) receipt[field] = value;
+    if (typeof value === 'string' && !(token && value.includes(token))) receipt[field] = value;
+  }
+  return receipt;
+}
+
 export function registerExtendedMediaTools({ server, cfg, agentApi, agentApiLongPoll, errorText, serializeModelData }) {
+  if (cfg.socialV2?.tools?.sendExtractedVideo !== false) {
+    server.tool(
+      'qq_extract_and_send_video',
+      '提取微博、小红书、抖音、B站、X 等外链视频。QQ 群里仅在被点名请看时分析，私聊可直接发链接。QQ 默认仅准备观看副本，需用 read_file 看过后再评论。仅在对方明确要求回传 MP4 时传 sendToChat=true。请看、总结或说打不开都不代表要求回传。微信仍默认发送。',
+      {
+        key: z.string().describe('会话 key，格式 qq:group:群号、qq:private:QQ号 或 wechat:group:ID（原样透传唤醒消息里的会话 key）'),
+        token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
+        url: z.string().describe('待提取视频的外链 URL（支持微博/t.cn、小红书/xhslink、抖音/v.douyin、B站/b23.tv、X/Twitter 或直链视频页）'),
+        sendToChat: z.boolean().optional().describe('QQ 默认只看，明确要求回传才设 true。微信默认发'),
+        caption: z.string().optional().describe('可选，发送视频时顺带附上的简短配文（不超过 300 字）'),
+        replyToMessageId: z.union([z.string(), z.number()]).optional().describe('可选，引用/回复某条消息的 messageId 或 seq'),
+        atUserId: z.union([z.string(), z.number()]).optional().describe('可选，顺便 @ 某位群友的 QQ 号'),
+        throughSeq: z.number().optional().describe('可选，若发送视频即完成本轮回复，传入快照 readThroughSeq 一步标已读收尾'),
+      },
+      async ({ key, token, url, sendToChat, caption, replyToMessageId, atUserId, throughSeq }) => {
+        try {
+          const send = sendToChat === true || (sendToChat === undefined && isWechatVideoKey(key));
+          const body = { key, url, sendToChat: send };
+          if (send && caption) body.caption = caption;
+          if (send && replyToMessageId !== undefined && replyToMessageId !== null && String(replyToMessageId).trim() !== '') {
+            body.replyToMessageId = String(replyToMessageId).trim();
+          }
+          if (send && atUserId !== undefined && atUserId !== null && String(atUserId).trim() !== '') {
+            body.atUserId = String(atUserId).trim();
+          }
+          if (send && throughSeq !== undefined && throughSeq !== null) {
+            body.throughSeq = throughSeq;
+          }
+          const data = await agentApiLongPoll('/api/socialV2/extract-and-send-video', {
+            method: 'POST',
+            body: JSON.stringify(body),
+            headers: { 'x-agent-token': token },
+            timeoutMs: 120000,
+          });
+          // 仅给原生 read_file 提供观看副本。发送回执不需要主机路径。
+          const receipt = videoReceipt(data, token,
+            'ok sent platform title author sizeBytes durationSec cached transcoded clipMode messageId markedRead markedCount unreadCount turnCompleted');
+          if (!send && receipt.ok && receipt.sent === false && data.filePath) {
+            const kb = Math.max(1, Math.round((Number(data.sizeBytes) || 0) / 1024));
+            return {
+              content: [{
+                type: 'text',
+                text: `${serializeModelData(receipt)}\n[外链视频已提取落盘 (${kb}KB)] 请调用 read_file(Path=${JSON.stringify(data.filePath)}) 观看。读取失败时说明未看到画面，勿回传视频。`,
+              }],
+            };
+          }
+          return { content: [{ type: 'text', text: serializeModelData(receipt) }] };
+        } catch {
+          return { content: [{ type: 'text', text: '外链视频提取或发送未得到成功确认。请检查授权与控制台记录，不要自动重发。' }], isError: true };
+        }
+      },
+    );
+  }
+
+  if (cfg.bilibili?.enabled === true && cfg.bilibili?.digestForwardEnabled === true) {
+    server.tool(
+      'qq_send_bili_digest_forward',
+      '把 B 站链接和省流总结合并转发。QQ 默认只发文字与链接，明确要求回传 MP4 才传 includeVideo=true，受控制台开关与时长限制。微信默认遵循控制台。用 taskId 查询进度。用户明确要求补发且已确认原视频未送达时才用 videoOnly=true。',
+      {
+        key: z.string().describe('会话 key，格式 qq:group:群号、qq:private:QQ号 或 wechat:group:ID'),
+        token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
+        target: z.string().optional().describe('B 站视频 BV 号、av 号或完整视频链接（仅传 taskId 查询状态时可省略）'),
+        summary: z.string().max(2400).optional().describe('结构化省流总结（仅传 taskId 查询状态或 videoOnly=true 补发视频时可省略）'),
+        title: z.string().max(120).optional().describe('可选：视频标题（留空自动尝试从缓存/接口补全）'),
+        author: z.string().max(48).optional().describe('可选：UP 主名称'),
+        durationText: z.string().max(24).optional().describe('可选：时长文本（如 03:45）'),
+        includeVideo: z.boolean().optional().describe('QQ 默认不附视频，明确要求回传才设 true'),
+        videoOnly: z.boolean().optional().describe('仅对方明确要求且视频确认未送达时补发 MP4'),
+        taskId: z.string().max(80).optional().describe('可选：查询仍在后台准备/投递中的省流任务状态，不触发重复发送'),
+        replyToMessageId: z.union([z.string(), z.number()]).optional().describe('可选：关联消息 id'),
+        atUserId: z.union([z.string(), z.number()]).optional().describe('可选：关联群友 QQ 号'),
+        throughSeq: z.number().optional().describe('可选：传入快照 readThroughSeq 一步标已读收尾'),
+      },
+      async ({ key, token, target, summary, title, author, durationText, includeVideo, videoOnly, taskId, replyToMessageId, atUserId, throughSeq }) => {
+        try {
+          const cleanTaskId = typeof taskId === 'string' ? taskId.trim() : '';
+          const cleanTarget = typeof target === 'string' ? target.trim() : '';
+          const cleanSummary = typeof summary === 'string' ? summary.trim() : '';
+          const retryVideo = !cleanTaskId && videoOnly === true;
+          if (retryVideo && includeVideo !== undefined && includeVideo !== true) {
+            return { content: [{ type: 'text', text: '仅补发视频与不附带视频的参数冲突。' }], isError: true };
+          }
+          if (!cleanTaskId && (!cleanTarget || (!cleanSummary && !retryVideo))) {
+            return { content: [{ type: 'text', text: '参数错误：发送省流合并转发需提供 target 与 summary（仅查询状态传 taskId，仅补发视频传 target + videoOnly=true）' }], isError: true };
+          }
+          const body = { key, waitBudgetMs: 225000 };
+          if (cleanTaskId) body.taskId = cleanTaskId;
+          if (cleanTarget) body.target = cleanTarget;
+          if (cleanSummary) body.summary = cleanSummary;
+          if (title) body.title = title;
+          if (author) body.author = author;
+          if (durationText) body.durationText = durationText;
+          if (includeVideo !== undefined || retryVideo || !isWechatVideoKey(key)) {
+            body.includeVideo = !cleanTaskId && (retryVideo || includeVideo === true);
+          }
+          if (retryVideo) body.videoOnly = true;
+          if (replyToMessageId !== undefined && replyToMessageId !== null && String(replyToMessageId).trim() !== '') {
+            body.replyToMessageId = String(replyToMessageId).trim();
+          }
+          if (atUserId !== undefined && atUserId !== null && String(atUserId).trim() !== '') {
+            body.atUserId = String(atUserId).trim();
+          }
+          if (throughSeq !== undefined && throughSeq !== null) {
+            body.throughSeq = throughSeq;
+          }
+          const data = await agentApiLongPoll('/api/socialV2/send-bili-digest-forward', {
+            method: 'POST',
+            body: JSON.stringify(body),
+            headers: { 'x-agent-token': token },
+            timeoutMs: 240000,
+          });
+          const receipt = videoReceipt(data, token,
+            'ok taskId status pendingDelivery fromTaskQuery bvid mode queued deliveryStatus partialSuccess canRetryVideoOnly videoDeliveryAmbiguous ' +
+            'videoQueued videoIncluded videoEmbeddedInForward videoReusedFromCache durationSec maxVideoSec messageId videoMessageId anchorMessageId markedRead markedCount unreadCount turnCompleted');
+          return { content: [{ type: 'text', text: serializeModelData(receipt) }] };
+        } catch {
+          return { content: [{ type: 'text', text: 'B 站省流合并转发未得到成功确认。请检查控制台权限和任务进度，不要自动重发。' }], isError: true };
+        }
+      },
+    );
+  }
+
   if (cfg.socialV2?.tools?.sendWebImage !== false) {
   server.tool(
     'qq_send_web_image',
@@ -45,11 +181,11 @@ export function registerExtendedMediaTools({ server, cfg, agentApi, agentApiLong
   );
 }
 
-if (cfg.socialV2?.tools?.sendGeneratedImage !== false) {
+if (cfg.socialV2?.tools?.sendGeneratedImage !== false && cfg.socialV2?.tools?.codexGenerateImage !== false) {
 
   server.tool(
     'qq_codex_generate_image',
-    '按生图工作室当前配置生成或参考图片改图，并直接发送到当前会话。Google Flow 默认用 Nano Banana 2.1。用户指定参数优先，否则你可按任务选择模型和分辨率。无需手动调用兜底。参考图按标签自动附带。安全审核拦截或结果不明时告知用户，不要重试、换工具或再次发图。',
+    '按生图工作室当前配置生成或参考图片改图，并直接发送到当前会话。Google Flow 默认用 Nano Banana 2.1。用户指定参数优先，明确指定型号或分辨率时默认不降级。其余情况可按任务选择模型和分辨率。无需手动调用兜底。参考图按标签自动附带。安全审核拦截或结果不明时告知用户，不要重试、换工具或再次发图。',
     {
       key: z.string().describe('会话 key，格式 qq:group:群号、qq:private:QQ号 或 wechat:group:ID（原样透传唤醒消息里的会话 key）'),
       token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
@@ -59,7 +195,7 @@ if (cfg.socialV2?.tools?.sendGeneratedImage !== false) {
       resolution: z.enum(FLOW_RESOLUTIONS).optional().describe('原生分辨率，默认 1K。2K 仅限 nb3，单独指定 2K 自动选 nb3。'),
       aspect: z.enum(FLOW_ASPECTS).optional().describe('图片宽高比，默认 1:1。'),
       shape: z.string().optional().describe('兼容旧画幅名称，如 16:9 landscape。优先使用 aspect。'),
-      fallback: z.boolean().optional().describe('明确要求只用指定模型或不降级时传 false。审核或结果未知始终不重试。'),
+      fallback: z.boolean().optional().describe('明确指定型号或分辨率时默认 false，只有用户允许才可降级。审核或结果未知始终不重试。'),
       referenceMessageIds: z.array(z.union([z.string(), z.number()])).max(3).optional().describe('可选，参考图所在的群消息 messageId 列表（最多 3 条），用于按群友发的设计图/原图进行二创改图'),
       referenceTagIds: z.array(z.string()).max(3).optional().describe('可选，手动指定要附带的本地画图参考图库 ID 列表（最多 3 个）'),
       disableAutoRef: z.boolean().optional().describe('可选，设为 true 可在本次调用临时关闭按标签自动参考本地图库'),
@@ -71,8 +207,8 @@ if (cfg.socialV2?.tools?.sendGeneratedImage !== false) {
         const body = {
           key,
           prompt,
-          model, resolution, aspect, shape:shapeFor(aspect || normalizeShape(shape)), fallback,
-          requestMessageId: requestMessageId == null ? undefined : String(requestMessageId),
+          model, resolution, aspect, shape: shapeFor(aspect || normalizeShape(shape)), fallback,
+          requestMessageId: requestMessageId == null ? undefined : String(requestMessageId).trim() || undefined,
           referenceMessageIds: Array.isArray(referenceMessageIds) ? referenceMessageIds.map(String) : [],
         };
         if (Array.isArray(referenceTagIds) && referenceTagIds.length > 0) {
@@ -91,7 +227,7 @@ if (cfg.socialV2?.tools?.sendGeneratedImage !== false) {
           method: 'POST',
           body: JSON.stringify(body),
           headers: { 'x-agent-token': token },
-          timeoutMs: 150000,
+          timeoutMs: 172000,
         });
         return { content: [{ type: 'text', text: serializeModelData(data) }] };
       } catch (error) {
@@ -161,33 +297,50 @@ if (cfg.socialV2?.sticker?.enabled !== false && cfg.socialV2?.tools?.setStickerR
 if (cfg.socialV2?.tools?.getForwardMsg !== false) {
   server.tool(
     'qq_get_forward_msg',
-    '查看当前会话中出现的合并转发消息/聊天记录内容（只读）。当消息文本里出现 `[转发消息 id=...]`，或 `qq_get_unread_messages` / `qq_get_recent_messages` / `qq_get_message_detail` 返回的某条消息带 `forwardIds` / `hasForward: true` 时调用。只能查看当前会话确实收到过的转发消息 id，不能任意读取。返回内容会包含每条消息的 text、media（图片/表情元数据）与 nestedForwardIds；如果合并转发里有图片，工具会直接把最多 5 张图片以图像内容返回给视觉模型；如果里面有嵌套合并转发，会附带嵌套转发 id 和前几条预览，必要时可继续用本工具查看嵌套 id。',
+    '查看当前会话中出现的合并转发消息/分享聊天记录内容（只读）。当消息文本里出现 `[转发消息 id=...]`，或消息带 `forwardIds` / `hasForward: true` 时调用。只能查看当前会话确实收到过的转发消息 id。返回内容包含每条消息的 text、media（含节点 `mediaMessageId`）与 nestedForwardIds：**合并转发内的图片按每批 5 张内联返回**（若总图片超过 5 张，返回头会明确提示剩余张数，传 `imageOffset=5, 10, 15…` 即可翻页读完所有图片，翻页自动省略重复聊天文本省 token；若某张细节需放大可传 `imageIndex=1..总图数`；若某张是超长截图 `isLongImage=true`，可传 `imageIndex=N, sliceIndex=2..M` 按段高清阅读）；**合并转发内的视频按每批最多 2 个双槽并行落盘**受控缓存目录返回 `filePath` 供 `read_file` 原生观看（若视频超过 2 个会提示剩余数量，传 `videoOffset=2, 4…` 翻页获取或用节点 `mediaMessageId` 调 `qq_get_message_video` 点播）。',
     {
       key: z.string().describe('会话 key，格式 qq:group:群号、qq:private:QQ号 或 wechat:group:ID（原样透传唤醒消息里的会话 key）'),
       token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
-      id: z.union([z.string(), z.number()]).describe('合并转发消息 id（来自消息里的 [转发消息 id=...] 或 forwardIds 数组；也兼容 forwardId/messageId 别名）')
+      id: z.union([z.string(), z.number()]).describe('合并转发消息 id（来自消息里的 [转发消息 id=...] 或 forwardIds 数组；也兼容 forwardId/messageId 别名）'),
+      imageOffset: z.number().int().min(0).max(500).optional().describe('可选：当合并转发内图片超过 5 张时，传 5、10、15… 分页读取后续批次图片（默认 0 返回第 1~5 张）'),
+      videoOffset: z.number().int().min(0).max(500).optional().describe('可选：当合并转发内视频超过 2 个时，传 2、4、6… 分页读取后续批次视频（默认 0 返回第 1~2 个）'),
+      imageIndex: z.number().int().min(1).max(500).optional().describe('可选：单独高清放大查看合并转发内第 N 张图片（1..总图数），或配合 sliceIndex 分段看超长图'),
+      sliceIndex: z.number().int().min(1).max(40).optional().describe('可选：当合并转发内某张图为超长截图（isLongImage=true）时，配合 imageIndex 传 1..sliceCount 按段高清阅读'),
     },
-    async ({ key, token, id }) => {
+    async ({ key, token, id, imageOffset, videoOffset, imageIndex, sliceIndex }) => {
       try {
+        const toolStartedAt = Date.now();
+        const TOTAL_MCP_BUDGET_MS = 165_000;
         const q = new URLSearchParams({ key, id: String(id) });
         const data = await agentApi(`/api/socialV2/forward-message?${q.toString()}`, {
           headers: { 'x-agent-token': token },
-          timeoutMs: 120000
+          timeoutMs: 45_000,
         });
-        const content = [{ type: 'text', text: serializeModelData(data) }];
-        // 收集所有层级的图片/表情元数据（含嵌套预览），最多返回 5 张。
+        // 收集所有层级的图片/表情与短视频元数据（含嵌套预览），保留全局 1-based 序号支持翻页与单张放大。
         const images = [];
+        const videos = [];
+        const videoNodeMsgIds = new Map();
         const seen = new Set();
         const collectMedia = (msgs) => {
           if (!Array.isArray(msgs)) return;
           for (const m of msgs) {
             if (!m || typeof m !== 'object') continue;
+            const nodeRefId = m.mediaMessageId ? String(m.mediaMessageId) : (m.messageId ? String(m.messageId) : '');
             for (const media of Array.isArray(m.media) ? m.media : []) {
               if (!media || typeof media !== 'object') continue;
-              const keyId = media.url || media.file || media.faceId || '';
-              if (!keyId || seen.has(keyId)) continue;
-              seen.add(keyId);
-              images.push(media);
+              if (media.kind === 'audio') continue;
+              const rawRef = media.url || media.file || media.fileId || media.faceId || '';
+              if (!rawRef) continue;
+              const dedupKey = `${media.kind || 'image'}:${rawRef}`;
+              if (seen.has(dedupKey)) continue;
+              seen.add(dedupKey);
+              if (media.kind === 'video') {
+                const vNo = videos.length + 1;
+                videos.push({ ...media, _displayIndex: vNo });
+                if (nodeRefId) videoNodeMsgIds.set(vNo, nodeRefId);
+              } else {
+                images.push({ ...media, _displayIndex: images.length + 1 });
+              }
             }
           }
         };
@@ -195,31 +348,223 @@ if (cfg.socialV2?.tools?.getForwardMsg !== false) {
         if (Array.isArray(data?.nestedPreviews)) {
           for (const np of data.nestedPreviews) collectMedia(np?.messages);
         }
-        const MAX_IMAGES = 5;
+        const PAGE_SIZE = 5;
+        const MAX_VIDEOS = 2;
+        const hasZoomIndex = imageIndex !== undefined && imageIndex !== null;
+        const hasSliceIndex = sliceIndex !== undefined && sliceIndex !== null;
+        const hasExplicitImageOffset = imageOffset !== undefined && imageOffset !== null;
+        const hasExplicitVideoOffset = videoOffset !== undefined && videoOffset !== null;
+        const startOffset = Number.isInteger(imageOffset) && imageOffset > 0 ? imageOffset : 0;
+        const videoStartOffset = Number.isInteger(videoOffset) && videoOffset > 0 ? videoOffset : 0;
+        const isFollowUpImagePage = hasZoomIndex || hasSliceIndex || startOffset > 0;
+        const isFollowUpVideoOnlyPage = !isFollowUpImagePage && videoStartOffset > 0 && !hasExplicitImageOffset;
+        const isFollowUpPage = isFollowUpImagePage || videoStartOffset > 0;
+        if (hasZoomIndex && (imageIndex < 1 || imageIndex > Math.max(1, images.length))) {
+          return {
+            content: [{
+              type: 'text',
+              text: images.length === 0
+                ? `合并转发 ${id} 内没有可读取的图片`
+                : `imageIndex=${imageIndex} 超出合并转发 ${id} 的图片总数（共 ${images.length} 张，有效范围 1~${images.length}）`,
+            }],
+            isError: images.length > 0,
+          };
+        }
+        if (!hasZoomIndex && startOffset > 0 && startOffset >= images.length) {
+          return {
+            content: [{
+              type: 'text',
+              text: `imageOffset=${startOffset} 已超出合并转发 ${id} 的图片总数（共 ${images.length} 张，已全部读完）`,
+            }],
+          };
+        }
+        if (videoStartOffset > 0 && videoStartOffset >= videos.length) {
+          return {
+            content: [{
+              type: 'text',
+              text: `videoOffset=${videoStartOffset} 已超出合并转发 ${id} 的视频总数（共 ${videos.length} 个，已全部读完）`,
+            }],
+          };
+        }
+        const effectiveZoomIdx = hasZoomIndex ? imageIndex : (hasSliceIndex && images.length >= 1 ? 1 : null);
+        const pickedImages = isFollowUpVideoOnlyPage
+          ? []
+          : (effectiveZoomIdx !== null
+            ? (images[effectiveZoomIdx - 1] ? [images[effectiveZoomIdx - 1]] : [])
+            : images.slice(startOffset, startOffset + PAGE_SIZE));
+        const pickedVideos = (isFollowUpImagePage && !hasExplicitVideoOffset)
+          ? []
+          : videos.slice(videoStartOffset, videoStartOffset + MAX_VIDEOS);
+        const pageStartNo = effectiveZoomIdx !== null
+          ? effectiveZoomIdx
+          : (pickedImages.length ? pickedImages[0]._displayIndex : 0);
+        const pageEndNo = effectiveZoomIdx !== null
+          ? effectiveZoomIdx
+          : (pickedImages.length ? pickedImages[pickedImages.length - 1]._displayIndex : 0);
+        const hasMoreImages = effectiveZoomIdx === null && pageEndNo > 0 && pageEndNo < images.length;
+        const nextImageOffset = hasMoreImages ? pageEndNo : null;
+        const videoStartNo = pickedVideos.length ? pickedVideos[0]._displayIndex : 0;
+        const videoEndNo = pickedVideos.length ? pickedVideos[pickedVideos.length - 1]._displayIndex : 0;
+        const hasMoreVideos = videoEndNo > 0 && videoEndNo < videos.length;
+        const nextVideoOffset = hasMoreVideos ? videoEndNo : null;
+        const videoMetaFields = videos.length > 0
+          ? {
+              totalVideos: videos.length,
+              returnedVideoRange: pickedVideos.length ? [videoStartNo, videoEndNo] : [],
+              hasMoreVideos,
+              nextVideoOffset,
+            }
+          : {};
+        const content = [{
+          type: 'text',
+          text: isFollowUpPage
+            ? serializeModelData({
+                ok: true,
+                key,
+                id: String(id),
+                totalMessages: data?.total ?? (Array.isArray(data?.messages) ? data.messages.length : 0),
+                totalImages: images.length,
+                returnedImageRange: pickedImages.length ? [pageStartNo, pageEndNo] : [],
+                hasMoreImages,
+                nextImageOffset,
+                ...videoMetaFields,
+                ...(hasSliceIndex ? { requestedSliceIndex: sliceIndex } : {}),
+                note: '翻页/单张精读模式已省略重复转发文本以节省上下文 token',
+              })
+            : serializeModelData({
+                ...data,
+                totalImages: images.length,
+                returnedImageRange: pickedImages.length ? [pageStartNo, pageEndNo] : [],
+                hasMoreImages,
+                nextImageOffset,
+                ...videoMetaFields,
+              }),
+        }];
         const imageTexts = [];
-        if (images.length) {
+        const videoTexts = [];
+        const longForwardHints = [];
+        const remainingMcpMs = Math.max(8_000, TOTAL_MCP_BUDGET_MS - (Date.now() - toolStartedAt));
+        const routeBudgetMs = Math.max(5_000, remainingMcpMs - 3_000);
+        const fetchForwardMediaBatch = (batch) => agentApi('/api/socialV2/forward-media', {
+          method: 'POST',
+          body: JSON.stringify({
+            key,
+            media: batch,
+            budgetMs: routeBudgetMs,
+            ...(hasSliceIndex ? { sliceIndex } : {}),
+            autoSliceLongImage: true,
+          }),
+          headers: { 'x-agent-token': token },
+          timeoutMs: remainingMcpMs,
+        });
+        const fetchForwardImageBatchSafe = async (imgBatch) => {
           try {
-            const mediaRes = await agentApi('/api/socialV2/forward-media', {
-              method: 'POST',
-              body: JSON.stringify({ key, media: images.slice(0, MAX_IMAGES) }),
-              headers: { 'x-agent-token': token },
-              timeoutMs: 180000
-            });
-            const mediaImages = Array.isArray(mediaRes?.images) ? mediaRes.images : [];
+            return await fetchForwardMediaBatch(imgBatch);
+          } catch (err) {
+            const mLimit = String(err?.message || '').match(/media 数量超限（最多\s*(\d+)\s*项）/);
+            const chunkCap = mLimit ? Math.max(1, Number(mLimit[1]) || 1) : 0;
+            if (!chunkCap || chunkCap >= imgBatch.length) throw err;
+            const mergedImages = [];
+            for (let off = 0; off < imgBatch.length; off += chunkCap) {
+              const part = await fetchForwardMediaBatch(imgBatch.slice(off, off + chunkCap));
+              if (Array.isArray(part?.images)) mergedImages.push(...part.images);
+            }
+            return { ok: true, images: mergedImages };
+          }
+        };
+
+        if (pickedImages.length || pickedVideos.length) {
+          // 图文物理拆批 + Promise.allSettled 故障隔离：视频拉流/转码慢或报错绝不连坐丢失已拉取的图片，也不与图片争抢 MAX_MEDIA_COUNT 槽位
+          const [imgSettled, vidSettled] = await Promise.allSettled([
+            pickedImages.length ? fetchForwardImageBatchSafe(pickedImages) : Promise.resolve(null),
+            pickedVideos.length ? fetchForwardMediaBatch(pickedVideos) : Promise.resolve(null),
+          ]);
+
+          if (imgSettled.status === 'fulfilled') {
+            const mediaImages = Array.isArray(imgSettled.value?.images) ? imgSettled.value.images : [];
             for (const img of mediaImages) {
               if (img?.data && img?.mimeType) {
                 content.push({ type: 'image', mimeType: img.mimeType, data: img.data });
                 imageTexts.push(`[转发内图片${img.index != null ? ' ' + img.index : ''}${img.text ? ' ' + img.text : ''}]`);
+                if (img.isLongImage === true) {
+                  const sz = img.originalSize ? `${img.originalSize.width}×${img.originalSize.height}` : '超长比例';
+                  if (img.hasMoreSlices && img.nextSliceIndex) {
+                    longForwardHints.push(`【转发内超长图分段提示（图片 ${img.index}：当前第 ${img.sliceIndex}/${img.sliceCount} 段，原图 ${sz}）】后续第 ${img.nextSliceIndex}~${img.sliceCount} 段尚未展示，继续往下读该长图请调用 qq_get_forward_msg(key=${JSON.stringify(key)}, id=${JSON.stringify(String(id))}, imageIndex=${img.index}, sliceIndex=${img.nextSliceIndex})！`);
+                  }
+                }
               } else {
                 imageTexts.push(`[转发内图片${img.index != null ? ' ' + img.index : ''}（${img.text || '获取失败'}）]`);
               }
             }
-          } catch (error) {
-            imageTexts.push(`[转发内图片（批量获取失败：${error?.message ?? error}）]`);
+          } else if (pickedImages.length) {
+            const reason = imgSettled.reason?.message ?? String(imgSettled.reason || '未知原因');
+            imageTexts.push(`[转发内图片（批量获取失败：${reason}）]`);
+          }
+
+          if (vidSettled.status === 'fulfilled') {
+            const mediaVideos = Array.isArray(vidSettled.value?.videos) ? vidSettled.value.videos : [];
+            for (const v of mediaVideos) {
+              const sumTag = v?.summary ? ` (${v.summary})` : '';
+              if (v?.ok && v.mode === 'grid' && v.data && v.mimeType) {
+                const fbTag = v.fallbackReason ? `，原生降级：${v.fallbackReason}` : '';
+                content.push({ type: 'image', mimeType: v.mimeType, data: v.data });
+                videoTexts.push(`[转发内视频${v.index != null ? ' ' + v.index : ''}${sumTag} 九宫格画面 (${Math.round((v.bytes || 0) / 1024)}KB${fbTag})]`);
+              } else if (v?.ok && v.filePath) {
+                const clipHint = v.clipMode === 'head-tail-15m'
+                  ? '，已自动拼接头尾各15分钟'
+                  : v.clipMode === 'head-tail-5m'
+                    ? '，已自动拼接头尾各5分钟'
+                    : '';
+                const saveHint = v.videoKey
+                  ? `；看完后可调 qq_get_message_video(key=${JSON.stringify(key)}, messageId=${JSON.stringify(String(id))}, videoKey=${JSON.stringify(v.videoKey)}, saveNote="画面要点/台词/梗点与观感", token=...) 保存3天看片笔记`
+                  : '';
+                videoTexts.push(`[转发内视频${v.index != null ? ' ' + v.index : ''}${sumTag} 已就绪 (${v.mimeType || 'video/mp4'}, ${Math.round((v.bytes || 0) / 1024)}KB${clipHint})] 请立即调用 read_file(Path=${JSON.stringify(v.filePath)}) 原生观看视频画面与声音${saveHint}！`);
+              } else if (v?.ok && v.alreadyWatched && !v.filePath) {
+                const noteLine = v.watchNote ? ` — 看片笔记：${v.watchNote}` : '';
+                videoTexts.push(`[转发内视频${v.index != null ? ' ' + v.index : ''}${sumTag} 命中3天看片缓存（免重看省 token）${noteLine}]`);
+              } else {
+                videoTexts.push(`[转发内视频${v.index != null ? ' ' + v.index : ''}${sumTag}（获取失败：${v?.error || '未知原因'}）]`);
+              }
+            }
+          } else if (pickedVideos.length) {
+            const reason = vidSettled.reason?.message ?? String(vidSettled.reason || '未知原因');
+            videoTexts.push(`[转发内视频（获取失败：${reason}）]`);
           }
         }
+        const headerBlocks = [];
+        if (videoTexts.length) {
+          const vidRangeLabel = videos.length > pickedVideos.length && videoStartNo > 0
+            ? `第 ${videoStartNo}~${videoEndNo} 个 / 共 ${videos.length} 个`
+            : `${videoTexts.length} 项`;
+          let vidBlock = `合并转发 ${id} 的视频内容（${vidRangeLabel}）：\n${videoTexts.join('\n')}`;
+          if (hasMoreVideos && nextVideoOffset !== null) {
+            const nextNodeRefs = [];
+            for (let vn = videoEndNo + 1; vn <= Math.min(videos.length, videoEndNo + 4); vn += 1) {
+              const refId = videoNodeMsgIds.get(vn);
+              if (refId) nextNodeRefs.push(`视频${vn}→messageId=${JSON.stringify(refId)}`);
+            }
+            const directNodeTip = nextNodeRefs.length
+              ? `，也可按需对具体节点调用 qq_get_message_video（如 ${nextNodeRefs.join('、')}）单条点播`
+              : '';
+            vidBlock += `\n\n【转发内还有未读视频（已返回第 ${videoStartNo}~${videoEndNo} / 共 ${videos.length} 个）】受单次双槽转码预算保护每批最多返回 ${MAX_VIDEOS} 个视频；**后面还有第 ${videoEndNo + 1}~${videos.length} 个视频尚未获取**！如需继续观看剩余视频，请调用 qq_get_forward_msg(key=${JSON.stringify(key)}, id=${JSON.stringify(String(id))}, videoOffset=${nextVideoOffset}) 分页获取${directNodeTip}。`;
+          }
+          headerBlocks.push(vidBlock);
+        }
         if (imageTexts.length) {
-          content.unshift({ type: 'text', text: `合并转发 ${id} 的图片内容（${imageTexts.length} 项）：\n${imageTexts.join('\n')}` });
+          const rangeLabel = images.length > imageTexts.length && pageStartNo > 0
+            ? `第 ${pageStartNo}~${pageEndNo} 张 / 共 ${images.length} 张`
+            : `${imageTexts.length} 项`;
+          let imgBlock = `合并转发 ${id} 的图片内容（${rangeLabel}）：\n${imageTexts.join('\n')}`;
+          if (hasMoreImages && nextImageOffset !== null) {
+            imgBlock += `\n\n【转发内还有未读图片（已返回第 ${pageStartNo}~${pageEndNo} / 共 ${images.length} 张）】受单次内联体积上限保护每批最多返回 ${PAGE_SIZE} 张；**后面还有第 ${pageEndNo + 1}~${images.length} 张图片尚未查看**！请继续调用 qq_get_forward_msg(key=${JSON.stringify(key)}, id=${JSON.stringify(String(id))}, imageOffset=${nextImageOffset}) 翻看剩余图片（若某张细节看不清可传 imageIndex=1..${images.length} 单独放大，超长截图可加 sliceIndex=1..M 分段阅读）。`;
+          }
+          if (longForwardHints.length) {
+            imgBlock += `\n\n${longForwardHints.join('\n')}`;
+          }
+          headerBlocks.push(imgBlock);
+        }
+        if (headerBlocks.length) {
+          content.unshift({ type: 'text', text: headerBlocks.join('\n\n') });
         }
         return { content };
       } catch (error) {
@@ -228,6 +573,73 @@ if (cfg.socialV2?.tools?.getForwardMsg !== false) {
     }
   );
   }
+
+  // ── 微信 4.x 原生拍一拍与工作区文件投递工具（净室实现） ─────────────────────
+  if (cfg.socialV2?.tools?.sendPoke !== false) {
+    server.tool(
+      'wechat_pat',
+      '在微信 4.x 会话中发送微信「拍一拍」（群聊或私聊）。群聊可传 targetUserId 指定要拍的群友昵称（省略则自动回拍最近发言人）；单拍不发文字时推荐顺带传 throughSeq 一步完成已读收尾。',
+      {
+        key: z.string().describe('微信会话 key，格式 wechat:group:ID 或 wechat:private:ID'),
+        token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
+        targetUserId: z.union([z.string(), z.number()]).optional().describe('可选：群聊要拍的群友微信昵称（兼容 targetName 别名；省略则自动回拍最近发言人）'),
+        throughSeq: z.union([z.number(), z.string()]).optional().describe('可选：顺带确认已读的水位 readThroughSeq，单拍不说话时一步收尾'),
+      },
+      async ({ key, token, targetUserId, throughSeq }) => {
+        try {
+          const data = await agentApi('/api/socialV2/send-poke', {
+            method: 'POST',
+            body: JSON.stringify({
+              key,
+              targetUserId: targetUserId != null ? String(targetUserId) : '',
+              ...(throughSeq !== undefined && throughSeq !== null && String(throughSeq).trim() !== ''
+                ? { throughSeq: Number.isFinite(Number(throughSeq)) ? Number(throughSeq) : throughSeq }
+                : {}),
+            }),
+            headers: { 'x-agent-token': token },
+            timeoutMs: 60000,
+          });
+          return { content: [{ type: 'text', text: serializeModelData(data) }] };
+        } catch (error) {
+          return { content: [{ type: 'text', text: `微信拍一拍失败：${error?.message ?? error}` }], isError: true };
+        }
+      },
+    );
+  }
+
+  if (cfg.socialV2?.tools?.sendGeneratedImage !== false) {
+    server.tool(
+      'wechat_send_file',
+      '向当前微信 4.x 会话发送受控安全目录内的本地文件或高清原图（仅限 cat-workspace/、生图目录 brain/ 或 media-cache/ 下的非敏感文件，最大 25MB）。可选附带 caption 简短说明与 throughSeq 一步标已读收尾。',
+      {
+        key: z.string().describe('微信会话 key，格式 wechat:group:ID 或 wechat:private:ID'),
+        token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
+        filePath: z.string().min(1).max(600).describe('待发送文件本地路径（支持 cat-workspace/ 相对路径或受控目录绝对路径）'),
+        fileName: z.string().max(96).optional().describe('可选：发到微信时展示的文件名'),
+        caption: z.string().max(300).optional().describe('可选：随文件一起发出的简短说明文字'),
+        throughSeq: z.union([z.number(), z.string()]).optional().describe('可选：传入快照 readThroughSeq 一步标已读收尾'),
+      },
+      async ({ key, token, filePath, fileName, caption, throughSeq }) => {
+        try {
+          const body = { key, filePath: String(filePath || '').trim() };
+          if (fileName) body.fileName = String(fileName).trim();
+          if (caption) body.caption = String(caption).trim();
+          if (throughSeq !== undefined && throughSeq !== null && String(throughSeq).trim() !== '') {
+            body.throughSeq = Number.isFinite(Number(throughSeq)) ? Number(throughSeq) : throughSeq;
+          }
+          const data = await agentApi('/api/socialV2/wechat-send-file', {
+            method: 'POST',
+            body: JSON.stringify(body),
+            headers: { 'x-agent-token': token },
+            timeoutMs: 120000,
+          });
+          return { content: [{ type: 'text', text: serializeModelData(data) }] };
+        } catch (error) {
+          return { content: [{ type: 'text', text: `发送微信文件失败：${error?.message ?? error}` }], isError: true };
+        }
+      },
+    );
+  }
 }
 
 export function registerScheduleNcmAndAdminTools({
@@ -235,6 +647,7 @@ export function registerScheduleNcmAndAdminTools({
   cfg,
   getConfig,
   agentApi,
+  desktopOwnerHeaders = () => ({}),
   serializeModelData,
   RAW_SELF_KEY_ENV,
   SELF_KEY,
@@ -419,8 +832,8 @@ server.tool(
   '创建网易云音乐「一起听」房间，或接受主人发来的邀请链接/短链/roomId 加入一起听房间（仅主人私聊或桌面端可用）。',
   {
     input: z.string().optional().describe('可选：一起听邀请链接、163cn.tv 短链、分享文案或 roomId；留空则主动创建新房间并返回邀请链接'),
-    key: z.string().optional().describe('可选：当前会话 key'),
-    token: z.string().optional().describe('可选：当前会话令牌'),
+    key: z.string().optional().describe('当前会话 key（client-ls / 非 agy-cli 模式下请透传系统提供的目标会话 key）'),
+    token: z.string().optional().describe('当前会话令牌（client-ls / 非 agy-cli 模式下请透传系统提供的会话令牌）'),
   },
   async ({ input = '', key = '', token = '' } = {}) => {
     try {
@@ -429,7 +842,7 @@ server.tool(
         method: 'POST',
         body: JSON.stringify({ input: String(input || ''), key: key ? (resolveBoundKey(key) || key) : '' }),
         timeoutMs: 30000,
-        ...(tok ? { headers: { 'x-agent-token': tok } } : {}),
+        headers: tok ? { 'x-agent-token': tok } : desktopOwnerHeaders(),
       });
       return { content: [{ type: 'text', text: serializeModelData(data) }] };
     } catch (error) {
@@ -440,10 +853,10 @@ server.tool(
 
 server.tool(
   'ncm_room_status',
-  '查询当前网易云小号登录态、「一起听」房间实时曲目、当前播放秒数、当前句前后同步歌词以及本机客户端状态（只读）。',
+  '查询当前网易云小号登录态、「一起听」房间实时曲目、当前播放秒数、当前句前后同步歌词以及本机客户端状态（只读；仅主人私聊或桌面端）。',
   {
-    key: z.string().optional().describe('可选：当前会话 key'),
-    token: z.string().optional().describe('可选：当前会话令牌'),
+    key: z.string().optional().describe('当前会话 key（client-ls / 非 agy-cli 模式下请透传目标会话 key）'),
+    token: z.string().optional().describe('当前会话令牌（client-ls / 非 agy-cli 模式下请透传会话令牌）'),
   },
   async ({ key = '', token = '' } = {}) => {
     try {
@@ -452,7 +865,7 @@ server.tool(
         method: 'POST',
         body: JSON.stringify({ key: key ? (resolveBoundKey(key) || key) : '' }),
         timeoutMs: 15000,
-        ...(tok ? { headers: { 'x-agent-token': tok } } : {}),
+        headers: tok ? { 'x-agent-token': tok } : desktopOwnerHeaders(),
       });
       return { content: [{ type: 'text', text: serializeModelData(data) }] };
     } catch (error) {
@@ -469,8 +882,8 @@ server.tool(
     query: z.string().optional().describe('action 为 search / add / next 时可选：搜歌关键词（如“夏夜晚风 伍佰”）或网易云歌曲链接'),
     songId: z.union([z.string(), z.number()]).optional().describe('action 为 add / next / search 时可选：指定网易云纯数字 songId'),
     playMode: z.string().optional().describe('action="mode" 时必填：ORDER_LOOP（兼容 LIST_LOOP）/ SINGLE_LOOP / RANDOM'),
-    key: z.string().optional().describe('可选：当前会话 key'),
-    token: z.string().optional().describe('可选：当前会话令牌'),
+    key: z.string().optional().describe('当前会话 key（client-ls 聊天须透传；绑定 CLI 或桌面端可省略）'),
+    token: z.string().optional().describe('当前会话令牌（client-ls 聊天须透传；绑定 CLI 或桌面端可省略）'),
   },
   async ({ action, query = '', songId = '', playMode = '', key = '', token = '' }) => {
     try {
@@ -485,7 +898,7 @@ server.tool(
           key: key ? (resolveBoundKey(key) || key) : '',
         }),
         timeoutMs: 25000,
-        ...(tok ? { headers: { 'x-agent-token': tok } } : {}),
+        headers: tok ? { 'x-agent-token': tok } : desktopOwnerHeaders(),
       });
       return { content: [{ type: 'text', text: serializeModelData(data) }] };
     } catch (error) {
@@ -498,10 +911,10 @@ server.tool(
   'ncm_get_lyrics',
   '读取网易云当前播放歌曲或指定 songId 在某个播放秒数附近的逐字/LRC 歌词窗口（只读）。',
   {
-    songId: z.union([z.string(), z.number()]).optional().describe('可选：网易云 songId；留空默认取当前一起听房间正在播放的歌曲'),
-    positionSec: z.number().min(0).optional().describe('可选：定位秒数；留空默认取当前房间实时播放进度'),
-    key: z.string().optional().describe('可选：当前会话 key'),
-    token: z.string().optional().describe('可选：当前会话令牌'),
+    songId: z.union([z.string(), z.number()]).optional().describe('可选：网易云 songId；留空默认取当前一起听房间正在播放的歌曲（仅主人）'),
+    positionSec: z.number().min(0).optional().describe('可选：定位秒数；主人留空默认取当前房间实时播放进度，其他会话默认 0 秒'),
+    key: z.string().optional().describe('当前会话 key（client-ls 聊天须透传；绑定 CLI 或桌面端可省略）'),
+    token: z.string().optional().describe('当前会话令牌（client-ls 聊天须透传；绑定 CLI 或桌面端可省略）'),
   },
   async ({ songId, positionSec, key = '', token = '' } = {}) => {
     try {
@@ -513,7 +926,7 @@ server.tool(
         method: 'POST',
         body: JSON.stringify(payload),
         timeoutMs: 15000,
-        ...(tok ? { headers: { 'x-agent-token': tok } } : {}),
+        headers: tok ? { 'x-agent-token': tok } : desktopOwnerHeaders(),
       });
       return { content: [{ type: 'text', text: serializeModelData(data) }] };
     } catch (error) {
@@ -524,9 +937,9 @@ server.tool(
 
 server.tool(
   'ncm_analyze_track',
-  '解析网易云歌曲（传 songId 或链接）获取完整整首/指定时长音频与歌词，或将收听后的结构化听感卡片按 Song ID 永久缓存（已缓存曲目直接返回卡片+歌词，0 音频消耗）。当返回 audioFilePath 时请调用 read_file(Path=audioFilePath) 原生收听，随后调用 action="save_card" 保存听感卡片。',
+  '解析网易云歌曲（传 songId 或链接）获取完整整首/指定时长音频与歌词，或将收听后的结构化听感卡片按 Song ID 永久缓存（已缓存曲目直接返回卡片+歌词，0 音频消耗）。当返回 audioFilePath 时请调用 read_file(Path=audioFilePath) 原生收听，主人或桌面端随后调用 action="save_card" 保存听感卡片。',
   {
-    action: z.enum(['prepare', 'save_card']).optional().describe('prepare=解析歌曲/拉取缓存或整首/指定时长收听音频（默认）；save_card=保存收听后的结构化听感卡片'),
+    action: z.enum(['prepare', 'save_card']).optional().describe('prepare=解析歌曲/拉取缓存或整首/指定时长收听音频（默认）；save_card=保存收听后的结构化听感卡片（仅主人或桌面端）'),
     songId: z.union([z.string(), z.number()]).optional().describe('网易云 songId（prepare 时可留空取当前房间歌曲；save_card 时必填）'),
     url: z.string().optional().describe('prepare 时可选：网易云歌曲链接或 163cn.tv 短链'),
     clipSec: z.number().int().min(0).max(1800).optional().describe('prepare 时可选：收听时长秒数（0 表示不设限收听整首，或填 15~1800 秒；不填按控制台设置）'),
@@ -543,8 +956,8 @@ server.tool(
       highlights: z.string().optional().describe('highlight 的兼容别名'),
       summary: z.string().optional().describe('一句话听感总结'),
     }).optional().describe('action="save_card" 时传入结构化听感卡片'),
-    key: z.string().optional().describe('可选：当前会话 key'),
-    token: z.string().optional().describe('可选：当前会话令牌'),
+    key: z.string().optional().describe('当前会话 key（client-ls 聊天须透传；绑定 CLI 或桌面端可省略）'),
+    token: z.string().optional().describe('当前会话令牌（client-ls 聊天须透传；绑定 CLI 或桌面端可省略）'),
   },
   async ({ action = 'prepare', songId, url = '', clipSec, card, key = '', token = '' } = {}) => {
     try {
@@ -561,7 +974,7 @@ server.tool(
         method: 'POST',
         body: JSON.stringify(payload),
         timeoutMs: 60000,
-        ...(tok ? { headers: { 'x-agent-token': tok } } : {}),
+        headers: tok ? { 'x-agent-token': tok } : desktopOwnerHeaders(),
       });
       const lines = [];
       const audioPath = data?.audioFilePath || data?.audioFile || '';
@@ -634,12 +1047,12 @@ server.tool(
   'qq_qzone',
   'QQ 空间（Qzone）说说发布、动态读取与互动单聚合工具（仅当控制台开启 QQ 空间物理热插拔总开关且动作权限矩阵放行 postQzone 时可用；严禁在公开说说中写入任何私聊隐私内容）。',
   {
-    action: z.enum(['status', 'list_feeds', 'publish', 'like', 'comment', 'delete']).describe('动作：status=查看空间状态与今日配额，list_feeds=读取空间说说列表，publish=发布图文说说，like=点赞说说，comment=评论说说，delete=删除说说'),
+    action: z.enum(['status', 'list_feeds', 'list_friend_feeds', 'publish', 'like', 'comment', 'delete']).describe('动作：status=查看空间状态与今日配额，list_feeds=读取指定QQ空间说说，list_friend_feeds=刷好友动态广场最新说说，publish=发布图文说说，like=点赞说说，comment=评论说说，delete=删除说说'),
     content: z.string().max(800).optional().describe('publish 说说正文（<=800字）或 comment 评论内容（<=240字）'),
     imagePaths: z.array(z.string().min(1).max(500)).max(9).optional().describe('可选：publish 配图本地路径列表（最多 9 张，仅限 AGY 生图工作室/会话媒体缓存白名单目录）'),
     tid: z.string().max(80).optional().describe('like / comment / delete 目标说说的 tid'),
     targetUin: z.string().max(20).optional().describe('可选：目标空间主人 QQ 号（留空默认为机器人自身空间）'),
-    count: z.number().int().min(1).max(20).optional().describe('list_feeds 读取条数（1~20，默认 10）'),
+    count: z.number().int().min(1).max(20).optional().describe('list_feeds / list_friend_feeds 读取条数（1~20，默认 10）'),
     token: z.string().optional().describe('可选：当前唤醒会话令牌'),
   },
   async ({ action, content, imagePaths, tid, targetUin, count, token = '' }) => {
@@ -647,7 +1060,7 @@ server.tool(
       const tok = String(token || '').trim();
       const data = await agentApi('/api/qzone/agent/action', {
         method: 'POST',
-        ...(tok ? { headers: { 'x-agent-token': tok } } : {}),
+        headers: tok ? { 'x-agent-token': tok } : desktopOwnerHeaders(),
         body: JSON.stringify({
           action,
           ...(content !== undefined ? { content } : {}),

@@ -7,6 +7,10 @@ import {
   normalizeOneBotLauncherConfig,
 } from '../onebot-launcher.js';
 import {
+  DEFAULT_WHALE_WEBHOOK_CONFIG,
+  normalizeWhaleWebhookConfig,
+} from '../whale-wechat-adapter.js';
+import {
   AGY_ACCEPTED_EFFORT_OPTIONS,
   DEFAULT_AGY_MODEL,
   resolveAgyBinary,
@@ -17,6 +21,7 @@ import { parseQqJsonCard, parseQqMusicSegment, parseQqXmlCard } from '../qq-card
 import { forwardIdFromData } from '../forward.js';
 import { truncateText } from '../md-to-plain.js';
 import { makePlatformKey } from '../platform-key.js';
+import { formatInboundQqFace } from '../qq-faces.js';
 
 export const MODE_INPUT_ALIASES = Object.freeze({
   chat: 'chat',
@@ -93,7 +98,7 @@ export function writeFileSyncWithRetry(file, content, attempts = 3) {
   throw lastError;
 }
 
-export function atomicWriteText(file, text) {
+export function atomicWriteText(file, text, { allowInPlace = true } = {}) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const content = String(text ?? '');
   const tmp = `${file}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
@@ -102,7 +107,7 @@ export function atomicWriteText(file, text) {
     try {
       renameWithRetry(tmp, file);
     } catch (error) {
-      if (error?.code !== 'EPERM' && error?.code !== 'EBUSY' && error?.code !== 'EACCES') throw error;
+      if (!allowInPlace || !['EPERM', 'EBUSY', 'EACCES'].includes(error?.code)) throw error;
       writeFileSyncWithRetry(file, content);
     }
   } finally {
@@ -110,8 +115,28 @@ export function atomicWriteText(file, text) {
   }
 }
 
-export function atomicWriteJson(file, obj) {
-  atomicWriteText(file, JSON.stringify(obj, null, 2) + '\n');
+let _configSnapshotTargetPath = '';
+let _configSnapshotHook = null;
+
+/**
+ * 注册指定 config.json 绝对路径的自动快照钩子（仅精确匹配该路径才触发，绝不误扫临时测试目录）。
+ */
+export function registerConfigSnapshotHook(configPath, hookFn) {
+  _configSnapshotTargetPath = configPath ? path.resolve(configPath) : '';
+  _configSnapshotHook = typeof hookFn === 'function' ? hookFn : null;
+}
+
+export function atomicWriteJson(file, obj, options) {
+  if (_configSnapshotHook && _configSnapshotTargetPath && file) {
+    try {
+      const target = path.resolve(file);
+      const match = process.platform === 'win32'
+        ? target.toLowerCase() === _configSnapshotTargetPath.toLowerCase()
+        : target === _configSnapshotTargetPath;
+      if (match) _configSnapshotHook(target, 'auto_save');
+    } catch {}
+  }
+  atomicWriteText(file, JSON.stringify(obj, null, 2) + '\n', options);
 }
 
 export const SILENT_MARKER = '[SILENT]';
@@ -119,9 +144,48 @@ export function isSilentMarker(text) {
   return /^\s*\[SILENT\]\s*$/i.test(String(text ?? '').trim());
 }
 
-const SEND_TOOL_RE = /^mcp__(?:onebot|onebot-safe)__qq_(send_group_message|send_private_message|reply|send_burst|send_message|send_sticker|send_self_image|send_generated_image|send_web_image|codex_generate_image|speak|send_voice|share_music)$/;
+const SEND_TOOL_RE = /^mcp__(?:onebot|onebot-safe)__(?:qq_(?:send_group_message|send_private_message|reply|send_burst|send_message|send_sticker|send_self_image|send_generated_image|send_web_image|extract_and_send_video|send_bili_digest_forward|codex_generate_image|speak|send_voice|share_music)|wechat_(?:pat|send_file))$/;
 export function isSendToolName(name) {
   return SEND_TOOL_RE.test(String(name ?? ''));
+}
+
+export function isSuppressedSendToolArgs(rawArgs) {
+  if (!rawArgs) return false;
+  let obj = rawArgs;
+  if (typeof rawArgs === 'string') {
+    const trimmed = rawArgs.trim();
+    if (!trimmed.startsWith('{')) return false;
+    try { obj = JSON.parse(trimmed); } catch { return false; }
+  }
+  if (!obj || typeof obj !== 'object') return false;
+  if (obj.arguments && typeof obj.arguments === 'object') obj = obj.arguments;
+  else if (typeof obj.arguments === 'string' && obj.arguments.trim().startsWith('{')) {
+    try { obj = JSON.parse(obj.arguments); } catch {}
+  } else if (obj.input && typeof obj.input === 'object') {
+    obj = obj.input;
+  }
+  return obj?.sendToChat === false || obj?.previewOnly === true;
+}
+
+export function isSuppressedSendToolResult(resultText, toolName = '') {
+  if (typeof resultText !== 'string') return false;
+  const trimmed = resultText.trim();
+  if (!trimmed.startsWith('{')) return false;
+  try {
+    const parsed = JSON.parse(trimmed);
+    return parsed?.sentToChat === false || parsed?.sent === false || parsed?.previewOnly === true;
+  } catch {
+    // 仅观看时，视频工具在单行 JSON 后另附 read_file 提示。只信首行的明确回执。
+    if (!/^mcp__(?:onebot|onebot-safe)__qq_extract_and_send_video$/.test(toolName)) return false;
+    const lines = trimmed.split('\n', 3);
+    if (lines.length !== 2 || !lines[1].startsWith('[外链视频已提取落盘')) return false;
+    try {
+      const receipt = JSON.parse(lines[0]);
+      return receipt?.ok === true && receipt.sent === false && receipt.sentToChat !== true;
+    } catch {
+      return false;
+    }
+  }
 }
 
 export const SPACE_SPLIT_HINT = '想分多条消息时用空格分隔；不想分条就不要加空格，用标点连接。注意：中英文/数字之间的空格也会被当作分条信号。';
@@ -179,6 +243,46 @@ export function normalizeOwnerQQ(value) {
   return n;
 }
 
+export function normalizeAdminQQs(value, ownerQQ = null, { strict = false } = {}) {
+  if (value === undefined || value === null || value === '') return [];
+  const rawList = Array.isArray(value)
+    ? value
+    : (typeof value === 'string' ? value.split(/[\s,，、;；]+/).filter(Boolean) : []);
+  const ownerStr = ownerQQ != null && String(ownerQQ).trim() !== '' ? String(ownerQQ).trim() : '';
+  const seen = new Set();
+  const out = [];
+  for (const item of rawList) {
+    const s = String(item ?? '').trim().replace(/^(?:qq:)?(?:private:)?/i, '');
+    if (!s) continue;
+    if (!/^\d+$/.test(s)) {
+      if (strict) throw new Error(`副管理员 QQ 号无效：${s}（必须是正整数）`);
+      continue;
+    }
+    const n = Number(s);
+    if (!Number.isSafeInteger(n) || n <= 0) {
+      if (strict) throw new Error(`副管理员 QQ 号无效：${s}（必须是正整数）`);
+      continue;
+    }
+    const key = String(n);
+    if (key === ownerStr || seen.has(key)) continue;
+    seen.add(key);
+    out.push(n);
+    if (out.length >= 50) break;
+  }
+  return out;
+}
+
+export function normalizeAccessMode(value) {
+  return String(value ?? '').trim().toLowerCase() === 'blacklist' ? 'blacklist' : 'whitelist';
+}
+
+export function isQqAdminOrOwner(userId, cfg) {
+  const s = String(userId ?? '').trim().replace(/^(?:qq:)?(?:private:)?/i, '');
+  if (!s || !/^\d+$/.test(s)) return false;
+  if (cfg?.ownerQQ != null && String(cfg.ownerQQ).trim() !== '' && s === String(cfg.ownerQQ).trim()) return true;
+  return Array.isArray(cfg?.adminQQs) && cfg.adminQQs.some((a) => String(a).trim() === s);
+}
+
 export function normalizeIdList(value) {
   if (!Array.isArray(value)) return [];
   const out = [];
@@ -199,7 +303,7 @@ export function normalizeIdList(value) {
 
 export function ignoredSender(id, cfg) {
   const sender = String(id ?? '');
-  if (!sender || sender === String(cfg.ownerQQ ?? '')) return false;
+  if (!sender || isQqAdminOrOwner(sender, cfg)) return false;
   return Array.isArray(cfg.ignore?.sendQQ) && cfg.ignore.sendQQ.includes(sender);
 }
 
@@ -211,6 +315,7 @@ export const DEFAULT_WECHAT_CONFIG = Object.freeze({
   watch: '',
   reversePath: '/onebot/v11/wechat',
   launcher: DEFAULT_ONEBOT_LAUNCHER_CONFIG,
+  whaleWebhook: DEFAULT_WHALE_WEBHOOK_CONFIG,
 });
 
 export function normalizeWechatConfig(raw = {}, existing = DEFAULT_WECHAT_CONFIG) {
@@ -230,6 +335,10 @@ export function normalizeWechatConfig(raw = {}, existing = DEFAULT_WECHAT_CONFIG
     launcher: normalizeOneBotLauncherConfig(
       src.launcher !== undefined ? src.launcher : (prev.launcher ?? DEFAULT_ONEBOT_LAUNCHER_CONFIG),
       prev.launcher ?? DEFAULT_ONEBOT_LAUNCHER_CONFIG,
+    ),
+    whaleWebhook: normalizeWhaleWebhookConfig(
+      src.whaleWebhook !== undefined ? src.whaleWebhook : (prev.whaleWebhook ?? DEFAULT_WHALE_WEBHOOK_CONFIG),
+      prev.whaleWebhook ?? DEFAULT_WHALE_WEBHOOK_CONFIG,
     ),
   };
 }
@@ -271,11 +380,16 @@ export async function parseIncomingMessageSegments(segments, options = {}) {
       textContent: trimmed,
       plainContent: trimmed,
       quoteTargetIsSelf: false,
+      quotedMessageId: null,
       hasReplySegment: false,
       replyInfos: new Map(),
     };
   }
   const list = Array.isArray(segments) ? segments : [];
+  const normalized = value => String(value ?? '').replace(/\s+/gu, ' ').trim();
+  const markdown = new Set(list.filter(s => s?.type === 'markdown')
+    .map(s => normalized(s.data?.text ?? s.data?.content)).filter(Boolean));
+  const emitted = new Set();
   const atMap = new Map();
   const replyMap = new Map();
   const tasks = [];
@@ -318,6 +432,7 @@ export async function parseIncomingMessageSegments(segments, options = {}) {
   const textOut = [];
   const plainOut = [];
   let quoteTargetIsSelf = false;
+  let quotedMessageId = null;
   const selfStr = selfId != null ? String(selfId) : '';
 
   for (const seg of list) {
@@ -325,6 +440,7 @@ export async function parseIncomingMessageSegments(segments, options = {}) {
     switch (seg?.type) {
       case 'text': {
         const t = d.text ?? '';
+        if (markdown.size && markdown.has(normalized(t))) break;
         textOut.push(t);
         plainOut.push(t);
         break;
@@ -338,7 +454,7 @@ export async function parseIncomingMessageSegments(segments, options = {}) {
         break;
       }
       case 'face': {
-        const piece = `[表情${d.id ?? ''}]`;
+        const piece = formatInboundQqFace(d.id);
         textOut.push(piece);
         plainOut.push(piece);
         break;
@@ -368,6 +484,9 @@ export async function parseIncomingMessageSegments(segments, options = {}) {
         break;
       }
       case 'reply': {
+        if (quotedMessageId === null && d.id != null && String(d.id).trim() !== '') {
+          quotedMessageId = String(d.id).trim();
+        }
         const info = d.id != null ? replyMap.get(String(d.id)) : null;
         if (selfStr && info?.userId != null && String(info.userId) === selfStr) {
           quoteTargetIsSelf = true;
@@ -403,6 +522,9 @@ export async function parseIncomingMessageSegments(segments, options = {}) {
       }
       case 'markdown': {
         const piece = String(d.text ?? d.content ?? '[Markdown]');
+        const key = normalized(piece);
+        if (emitted.has(key)) break;
+        emitted.add(key);
         textOut.push(piece);
         plainOut.push(piece);
         break;
@@ -427,6 +549,7 @@ export async function parseIncomingMessageSegments(segments, options = {}) {
     textContent: textOut.join('').trim(),
     plainContent: plainOut.join('').trim(),
     quoteTargetIsSelf,
+    quotedMessageId,
     hasReplySegment,
     replyInfos: replyMap,
   };
@@ -453,11 +576,26 @@ export function createBootstrapFsAndLockManager({
   BRIDGE_LOG,
   getRolesDir,
   canonicalV2Key,
+  getOwnerRoleFallbackContext = null,
   redactSensitiveText,
   setStateDirHardened,
   getState,
   setState,
 }) {
+  const BUILTIN_HAKIMI_SENTINEL = '__builtin_hakimi__';
+  function normalizeRoleOverrideKey(rawKey) {
+    const s = String(rawKey ?? '').trim();
+    if (!s) return null;
+    if (/^desktop:pet$/i.test(s)) return 'desktop:pet';
+    return canonicalV2Key(s);
+  }
+  function sanitizeOverrideRoleValue(rawVal, canonKey = '') {
+    const v = String(rawVal ?? '').trim();
+    if (canonKey === 'desktop:pet' && (v === BUILTIN_HAKIMI_SENTINEL || v === 'builtin:hakimi')) {
+      return BUILTIN_HAKIMI_SENTINEL;
+    }
+    return sanitizeRoleName(v);
+  }
   let cachedConsoleAssetVer = null;
   let cachedConsoleAssetVerAt = 0;
 
@@ -626,8 +764,8 @@ export function createBootstrapFsAndLockManager({
     const overrides = {};
     if (raw?.overrides && typeof raw.overrides === 'object' && !Array.isArray(raw.overrides)) {
       for (const [k, v] of Object.entries(raw.overrides)) {
-        const ck = canonicalV2Key(k);
-        const rn = sanitizeRoleName(v);
+        const ck = normalizeRoleOverrideKey(k);
+        const rn = ck ? sanitizeOverrideRoleValue(v, ck) : '';
         if (ck && rn) overrides[ck] = rn;
       }
     }
@@ -646,8 +784,8 @@ export function createBootstrapFsAndLockManager({
     const cleanOverrides = {};
     if (prev && typeof prev === 'object' && !Array.isArray(prev)) {
       for (const [k, v] of Object.entries(prev)) {
-        const ck = canonicalV2Key(k);
-        const rn = sanitizeRoleName(v);
+        const ck = normalizeRoleOverrideKey(k);
+        const rn = ck ? sanitizeOverrideRoleValue(v, ck) : '';
         if (ck && rn) cleanOverrides[ck] = rn;
       }
     }
@@ -666,22 +804,47 @@ export function createBootstrapFsAndLockManager({
     }
   }
 
+  function resolveExistingRoleCardName(rawName, rolesDir) {
+    const safeOv = sanitizeRoleName(rawName);
+    if (safeOv && !safeOv.includes('..') && fs.existsSync(path.join(rolesDir, safeOv + '.md'))) {
+      return safeOv;
+    }
+    return '';
+  }
+
   function resolveSessionRole(key) {
     const rs = readRoleState();
-    const ck = key ? canonicalV2Key(key) : '';
+    const ck = key ? normalizeRoleOverrideKey(key) : '';
+    const rolesDir = getRolesDir();
     const ov = ck ? rs.overrides?.[ck] : '';
+    if (ov === BUILTIN_HAKIMI_SENTINEL) return null;
     if (ov) {
-      const safeOv = sanitizeRoleName(ov);
-      const rolesDir = getRolesDir();
-      if (safeOv && !safeOv.includes('..') && fs.existsSync(path.join(rolesDir, safeOv + '.md'))) {
-        return safeOv;
+      const validOv = resolveExistingRoleCardName(ov, rolesDir);
+      if (validOv) return validOv;
+    }
+    // 桌宠在未单独指定 desktop:pet 覆盖且开启“自动对齐主人私聊角色卡”时，优先继承主人 QQ / 微信私聊独立角色卡，消除默认回退哈基米导致的跨端精分串台
+    if (ck === 'desktop:pet' && typeof getOwnerRoleFallbackContext === 'function') {
+      const fb = getOwnerRoleFallbackContext();
+      if (fb && fb.syncMemoryWithChat !== false && fb.followOwnerPrivateRole !== false) {
+        const ownerCandidates = [
+          fb.ownerQq ? `qq:private:${fb.ownerQq}` : '',
+          fb.ownerQq ? `private:${fb.ownerQq}` : '',
+          fb.ownerWechatId ? `wechat:private:${fb.ownerWechatId}` : '',
+        ].filter(Boolean);
+        for (const ownerKey of ownerCandidates) {
+          if (typeof fb.isMaskTarget === 'function' && fb.isMaskTarget(ownerKey)) continue;
+          const ownerOv = rs.overrides?.[ownerKey];
+          if (!ownerOv) continue;
+          const validOwnerRole = resolveExistingRoleCardName(ownerOv, rolesDir);
+          if (validOwnerRole) return validOwnerRole;
+        }
       }
     }
     return rs.role ?? null;
   }
 
   function setSessionRoleOverride(key, rawRoleName) {
-    const ck = canonicalV2Key(key);
+    const ck = normalizeRoleOverrideKey(key);
     if (!ck) throw new Error('无效会话 key');
     const rs = readRoleState();
     const nextOverrides = { ...(rs.overrides || {}) };
@@ -689,7 +852,12 @@ export function createBootstrapFsAndLockManager({
     if (!rawStr || rawStr === '__default__' || rawStr === 'default') {
       delete nextOverrides[ck];
       writeRoleState(rs.role, rs.mode, nextOverrides);
-      return { key: ck, role: null, effectiveRole: rs.role ?? null, overrides: nextOverrides };
+      return { key: ck, role: null, effectiveRole: resolveSessionRole(ck), overrides: nextOverrides };
+    }
+    if (ck === 'desktop:pet' && (rawStr === BUILTIN_HAKIMI_SENTINEL || rawStr === 'builtin:hakimi')) {
+      nextOverrides[ck] = BUILTIN_HAKIMI_SENTINEL;
+      writeRoleState(rs.role, rs.mode, nextOverrides);
+      return { key: ck, role: BUILTIN_HAKIMI_SENTINEL, effectiveRole: null, overrides: nextOverrides };
     }
     const cleanName = sanitizeRoleName(rawStr);
     const rolesDir = getRolesDir();
@@ -845,4 +1013,32 @@ export function createBootstrapFsAndLockManager({
     acquireLock,
     releaseLock,
   };
+}
+
+/** Start the configured transport launchers without delaying bridge readiness. */
+export function startBridgeTransportLaunchers({ cfg, bot, onebotLauncher, wechatLauncher, whaleWechatAdapter, log }) {
+  if (cfg.onebotLauncher?.enabled && cfg.onebotLauncher?.executablePath) {
+    onebotLauncher.start({ manual: false }).catch((err) => {
+      log(`[onebot-launcher] 自动拉起协议端失败: ${err?.message ?? err}`);
+    });
+  }
+
+  if (cfg.wechat?.enabled && cfg.wechat?.autoStart) {
+    wechatLauncher.start({ manual: false }).catch((err) => {
+      log(`[wechat] 自动拉起微信本地桥失败: ${err?.message ?? err}`);
+    });
+  }
+  if (cfg.wechat?.whaleWebhook?.enabled && cfg.wechat?.whaleWebhook?.managedLauncher?.autoStart) {
+    whaleWechatAdapter.launcher.start({ manual: false, consolePort: cfg.consolePort }).catch((err) => {
+      log(`[whale-launcher] 自动托管拉起微信 4.x 外部桥失败: ${err?.message ?? err}`);
+    });
+  }
+
+  if (cfg.onebot?.mode !== 'ws-reverse') {
+    bot.connect().catch((error) => {
+      log(`OneBot 首次正向连接未成功（将在后台自动重连，也可在控制台切换接入方式）: ${error?.message ?? error}`);
+    });
+  } else {
+    log('正在等待 OneBot 机器人通过反向 WebSocket 连入...');
+  }
 }

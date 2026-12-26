@@ -41,6 +41,7 @@ export function createContactsAndSessionRunner({
   getBot,
   getWechatBot,
   getWechatLauncher,
+  getWhaleWechatAdapter = () => null,
   getConsoleServerRef,
   getCurrentMode,
   getDshPresetIds,
@@ -118,6 +119,9 @@ export function createContactsAndSessionRunner({
     }
     if (res.platform === 'wechat') {
       const wechatBot = getWechatBot();
+      if (wechatBot?.isConnected) return wechatBot;
+      const whaleAdapter = typeof getWhaleWechatAdapter === 'function' ? getWhaleWechatAdapter() : null;
+      if (whaleAdapter?.isTransportReady?.()) return whaleAdapter.asOneBotTransport();
       if (!wechatBot) {
         const err = new Error('微信通道未就绪，已拒绝回落到 QQ 通道');
         err.statusCode = 503;
@@ -167,13 +171,17 @@ export function createContactsAndSessionRunner({
     const cfg = getCfg();
     const wechatBot = getWechatBot();
     const wechatLauncher = getWechatLauncher();
+    const whaleAdapter = typeof getWhaleWechatAdapter === 'function' ? getWhaleWechatAdapter() : null;
+    const whaleOnline = Boolean(whaleAdapter?.isOnline?.());
     const consoleServerRef = getConsoleServerRef();
     const portNow = consoleServerRef?.address()?.port ?? cfg.consolePort ?? 3120;
     const wc = normalizeWechatConfig(cfg.wechat ?? {});
     return {
-      enabled: Boolean(wc.enabled),
+      enabled: Boolean(wc.enabled || wc.whaleWebhook?.enabled),
       autoStart: Boolean(wc.autoStart),
-      connected: Boolean(wechatBot?.isConnected ?? wechatHealth.connected),
+      connected: Boolean(wechatBot?.isConnected || whaleOnline || wechatHealth.connected),
+      whaleOnline,
+      whaleEnabled: Boolean(wc.whaleWebhook?.enabled),
       accountOnline: wechatHealth.accountOnline,
       selfId: wechatBot?.selfInfo?.user_id != null ? String(wechatBot.selfInfo.user_id) : (wechatHealth.selfId || ''),
       nickname: wechatBot?.selfInfo?.nickname ? String(wechatBot.selfInfo.nickname) : (wechatHealth.nickname || ''),
@@ -198,7 +206,23 @@ export function createContactsAndSessionRunner({
     onebotHealth.goodCheckedAt = Date.now();
   }
 
+  const wechatIdMapNames = {
+    groups: new Map(),
+    friends: new Map(),
+  };
+  let lastWechatIdMapMtimeMs = -1;
+
   function seedWechatEntityIdsFromIdMap() {
+    let mtimeMs = -2;
+    try {
+      const st = WECHAT_ID_MAP_FILE ? fs.statSync(WECHAT_ID_MAP_FILE) : null;
+      if (!st) return;
+      mtimeMs = Number(st.mtimeMs || 0);
+    } catch {
+      return;
+    }
+    if (mtimeMs === lastWechatIdMapMtimeMs) return;
+    lastWechatIdMapMtimeMs = mtimeMs;
     const idMapData = readJsonSafe(WECHAT_ID_MAP_FILE, null);
     const entries = idMapData?.entries;
     if (!entries || typeof entries !== 'object') return;
@@ -207,35 +231,73 @@ export function createContactsAndSessionRunner({
       const numId = String(item.id ?? '').trim();
       if (!/^\d+$/.test(numId)) continue;
       const isGroup = item.is_group === true || String(k).startsWith('g:');
-      if (isGroup) wechatEntityIds.groups.add(numId);
-      else wechatEntityIds.friends.add(numId);
+      const rawName = sanitizeDisplayName(item.remark || item.name || item.nickname || '', isGroup ? 50 : 40);
+      if (isGroup) {
+        wechatEntityIds.groups.add(numId);
+        if (rawName) wechatIdMapNames.groups.set(numId, rawName);
+      } else {
+        wechatEntityIds.friends.add(numId);
+        if (rawName && rawName !== '私聊') wechatIdMapNames.friends.set(numId, rawName);
+      }
     }
   }
 
+  const emptyContactPauses = () => ({
+    qq: { contacts: false, groups: false },
+    wechat: { contacts: false, groups: false },
+  });
+  let contactPauses = emptyContactPauses();
+  let contactsCacheEpoch = 0;
+
+  function getContactsCacheControls() {
+    seedContactsCacheFromDiskImpl();
+    return { paused: contactPauses, epoch: contactsCacheEpoch };
+  }
+
+  function contactRowsWhileEnabled(rows, scope, paused = contactPauses) {
+    return Array.isArray(rows) ? rows.filter(row => !paused[row?.platform === 'wechat' ? 'wechat' : 'qq'][scope]) : rows;
+  }
+
+  function writeContactsCacheSnapshot({
+    friends = memContactsCache.friends, groups = memContactsCache.groups, paused = contactPauses,
+    dismissedFriendUids = memContactsCache.dismissedFriendUids,
+  } = {}) {
+    atomicWriteJson(CONTACTS_CACHE_FILE, {
+      updatedAt: Date.now(),
+      friends,
+      groups,
+      contactPauses: paused,
+      dismissedFriendUids: [...dismissedFriendUids],
+      // These sets are routing/ambiguity evidence, not disposable list data.
+      qqGroups: [...qqEntityIds.groups],
+      qqFriends: [...qqEntityIds.friends],
+      wechatGroups: [...wechatEntityIds.groups],
+      wechatFriends: [...wechatEntityIds.friends],
+      quarantinedContacts: memContactsCache.quarantinedContacts,
+    });
+  }
+
   function persistContactsCacheSnapshot() {
-    try {
-      atomicWriteJson(CONTACTS_CACHE_FILE, {
-        updatedAt: Date.now(),
-        friends: memContactsCache.friends,
-        groups: [...memContactsCache.groupPlatformMap.entries()].map(([ck, group_name]) => {
-          const sep = ck.indexOf(':');
-          const platform = sep > 0 ? ck.slice(0, sep) : 'qq';
-          const group_id = sep > 0 ? ck.slice(sep + 1) : ck;
-          return {
-            group_id,
-            group_name,
-            platform,
-            sessionKey: `${platform}:group:${group_id}`,
-          };
-        }),
-        dismissedFriendUids: [...memContactsCache.dismissedFriendUids],
-        qqGroups: [...qqEntityIds.groups],
-        qqFriends: [...qqEntityIds.friends],
-        wechatGroups: [...wechatEntityIds.groups],
-        wechatFriends: [...wechatEntityIds.friends],
-        quarantinedContacts: memContactsCache.quarantinedContacts,
-      });
-    } catch {}
+    try { writeContactsCacheSnapshot(); } catch {}
+  }
+
+  function setContactsCachePaused(platform, scope, paused) {
+    if (!['qq', 'wechat'].includes(platform) || !['contacts', 'groups', 'all'].includes(scope)) {
+      throw new TypeError('Invalid contact cache scope');
+    }
+    seedContactsCacheFromDiskImpl();
+    const next = { ...contactPauses, [platform]: { ...contactPauses[platform] } };
+    for (const kind of scope === 'all' ? ['contacts', 'groups'] : [scope]) next[platform][kind] = paused === true;
+    const friends = contactRowsWhileEnabled(memContactsCache.friends, 'contacts', next);
+    const groups = contactRowsWhileEnabled(memContactsCache.groups, 'groups', next);
+    const cleared = (memContactsCache.friends.length - friends.length) + (memContactsCache.groups.length - groups.length);
+    // Commit first so a failed write cannot falsely report a durable clear.
+    writeContactsCacheSnapshot({ friends, groups, paused: next });
+    contactPauses = next;
+    contactsCacheEpoch += 1;
+    if (cleared > 0) applyContactsSnapshotImpl({ friends, groups, persist: false, allowEmptyGroups: true });
+    memContactsCache.at = 0;
+    return { cleared, paused: contactPauses };
   }
 
   function friendsListChanged(prevList, nextList) {
@@ -256,7 +318,9 @@ export function createContactsAndSessionRunner({
     return false;
   }
 
-  function applyContactsSnapshotImpl({ friends = null, groups = null, dismissedFriendUids = null, persist = true } = {}) {
+  function applyContactsSnapshotImpl({ friends = null, groups = null, dismissedFriendUids = null, persist = true, allowEmptyGroups = false } = {}) {
+    friends = contactRowsWhileEnabled(friends, 'contacts');
+    groups = contactRowsWhileEnabled(groups, 'groups');
     let changed = false;
     if (Array.isArray(friends)) {
       const nextFriends = [];
@@ -296,7 +360,7 @@ export function createContactsAndSessionRunner({
         changed = true;
       }
     }
-    if (Array.isArray(groups) && groups.length > 0) {
+    if (Array.isArray(groups) && (groups.length > 0 || allowEmptyGroups)) {
       const nextGroups = [];
       const nextGroupPlatMap = new Map();
       const gidCounts = new Map();
@@ -326,7 +390,7 @@ export function createContactsAndSessionRunner({
           nextGroupMap.set(g.group_id, g.group_name);
         }
       }
-      if (nextGroupPlatMap.size > 0) {
+      if (nextGroupPlatMap.size > 0 || allowEmptyGroups) {
         memContactsCache.groups = nextGroups;
         memContactsCache.groupPlatformMap = nextGroupPlatMap;
         memContactsCache.groupMap = nextGroupMap;
@@ -351,11 +415,16 @@ export function createContactsAndSessionRunner({
   }
 
   function seedContactsCacheFromDiskImpl() {
+    seedWechatEntityIdsFromIdMap();
     if (memContactsCache.hydrated) return;
     memContactsCache.hydrated = true;
-    seedWechatEntityIdsFromIdMap();
     const saved = readJsonSafe(CONTACTS_CACHE_FILE, null);
     if (saved && typeof saved === 'object') {
+      for (const platform of ['qq', 'wechat']) {
+        for (const scope of ['contacts', 'groups']) {
+          contactPauses[platform][scope] = saved.contactPauses?.[platform]?.[scope] === true;
+        }
+      }
       if (Array.isArray(saved.qqGroups)) {
         for (const gid of saved.qqGroups) {
           const clean = String(gid ?? '').trim();
@@ -436,7 +505,7 @@ export function createContactsAndSessionRunner({
     }
   }
 
-  function dismissFriendProfile(userId) {
+  function dismissFriendProfile(userId, { allowMissing = false } = {}) {
     seedContactsCacheFromDiskImpl();
     const raw = String(userId ?? '').trim();
     if (!raw) return false;
@@ -444,10 +513,11 @@ export function createContactsAndSessionRunner({
     const normKey = parsed?.kind === 'private' && parsed.explicit ? `${parsed.platform}:${parsed.id}` : raw;
     const inFriends = memContactsCache.friendPlatformMap.has(normKey) || memContactsCache.friendMap.has(normKey);
     const alreadyDismissed = memContactsCache.dismissedFriendUids.has(normKey);
-    if (!inFriends && !alreadyDismissed) return false;
+    if (!inFriends && !alreadyDismissed && !allowMissing) return false;
     if (!alreadyDismissed) {
-      memContactsCache.dismissedFriendUids.add(normKey);
-      persistContactsCacheSnapshot();
+      const next = new Set(memContactsCache.dismissedFriendUids).add(normKey);
+      writeContactsCacheSnapshot({ dismissedFriendUids: next });
+      memContactsCache.dismissedFriendUids = next;
     }
     return true;
   }
@@ -458,8 +528,15 @@ export function createContactsAndSessionRunner({
     if (!raw) return false;
     const parsed = parsePlatformKey(raw);
     const normKey = parsed?.kind === 'private' && parsed.explicit ? `${parsed.platform}:${parsed.id}` : raw;
-    if (!memContactsCache.dismissedFriendUids.delete(normKey) && !memContactsCache.dismissedFriendUids.delete(raw)) return false;
-    persistContactsCacheSnapshot();
+    const previous = memContactsCache.dismissedFriendUids;
+    // QQ 裸号和显式键代表同一张卡片。一次写入，避免两次写盘间留下半恢复状态。
+    const qqUid = /^(?:qq:)?(\d+)$/.exec(normKey)?.[1];
+    const keys = qqUid ? [raw, qqUid, `qq:${qqUid}`] : [raw, normKey];
+    if (!keys.some(key => previous.has(key))) return false;
+    const next = new Set(previous);
+    for (const key of keys) next.delete(key);
+    writeContactsCacheSnapshot({ dismissedFriendUids: next });
+    memContactsCache.dismissedFriendUids = next;
     return true;
   }
 
@@ -472,15 +549,20 @@ export function createContactsAndSessionRunner({
     const cfg = getCfg();
     const bot = getBot();
     const wechatBot = getWechatBot();
+    const whaleAdapter = typeof getWhaleWechatAdapter === 'function' ? getWhaleWechatAdapter() : null;
+    const { paused, epoch } = getContactsCacheControls();
     const qqOnline = Boolean(bot?.isConnected || cfg.onebot?.httpUrl);
     const wxOnline = Boolean(wechatBot?.isConnected);
-    if (qqOnline || wxOnline) {
+    const whaleHasContacts = Boolean(whaleAdapter && (!paused.wechat.contacts || !paused.wechat.groups)
+      && (whaleAdapter.isOnline?.() || whaleAdapter.hasMappedContacts?.()));
+    if (qqOnline || wxOnline || whaleHasContacts) {
       const [fRes, gRes, wxFRes, wxGRes] = await Promise.allSettled([
-        qqOnline ? bot.getFriendList({ timeoutMs: 2500 }) : Promise.resolve(null),
-        qqOnline ? bot.getGroupList({ timeoutMs: 2500 }) : Promise.resolve(null),
-        wxOnline ? wechatBot.getFriendList({ timeoutMs: 2500 }) : Promise.resolve(null),
-        wxOnline ? wechatBot.getGroupList({ timeoutMs: 2500 }) : Promise.resolve(null),
+        qqOnline && !paused.qq.contacts ? bot.getFriendList({ timeoutMs: 2500 }) : Promise.resolve(null),
+        qqOnline && !paused.qq.groups ? bot.getGroupList({ timeoutMs: 2500 }) : Promise.resolve(null),
+        wxOnline && !paused.wechat.contacts ? wechatBot.getFriendList({ timeoutMs: 2500 }) : Promise.resolve(null),
+        wxOnline && !paused.wechat.groups ? wechatBot.getGroupList({ timeoutMs: 2500 }) : Promise.resolve(null),
       ]);
+      if (epoch !== contactsCacheEpoch) return memContactsCache;
       const qqFriends = (fRes.status === 'fulfilled' && Array.isArray(fRes.value))
         ? fRes.value.map((f) => ({ ...f, platform: 'qq' })) : null;
       const qqGroups = (gRes.status === 'fulfilled' && Array.isArray(gRes.value))
@@ -489,8 +571,14 @@ export function createContactsAndSessionRunner({
         ? wxFRes.value.map((f) => ({ ...f, platform: 'wechat' })) : null;
       const wxGroups = (wxGRes.status === 'fulfilled' && Array.isArray(wxGRes.value))
         ? wxGRes.value.map((g) => ({ ...g, platform: 'wechat' })) : null;
-      const mergedFriends = (qqFriends || wxFriends) ? [...(qqFriends || []), ...(wxFriends || [])] : null;
-      const mergedGroups = (qqGroups || wxGroups) ? [...(qqGroups || []), ...(wxGroups || [])] : null;
+      const whaleFriends = whaleHasContacts && !paused.wechat.contacts ? (whaleAdapter.listFriends?.() || []) : null;
+      const whaleGroups = whaleHasContacts && !paused.wechat.groups ? (whaleAdapter.listGroups?.() || []) : null;
+      const mergedFriends = (qqFriends || wxFriends || whaleFriends)
+        ? [...(qqFriends || []), ...(wxFriends || []), ...(whaleFriends || [])]
+        : null;
+      const mergedGroups = (qqGroups || wxGroups || whaleGroups)
+        ? [...(qqGroups || []), ...(wxGroups || []), ...(whaleGroups || [])]
+        : null;
       if (Array.isArray(mergedFriends) || Array.isArray(mergedGroups)) {
         applyContactsSnapshotImpl({ friends: mergedFriends, groups: mergedGroups, persist: true });
         memContactsCache.at = now;
@@ -502,6 +590,8 @@ export function createContactsAndSessionRunner({
   const missingGroupProbeCooldown = new Map();
   async function ensureMissingGroupNames(groupIds = []) {
     seedContactsCacheFromDiskImpl();
+    if (contactPauses.qq.groups) return;
+    const epoch = contactsCacheEpoch;
     const cfg = getCfg();
     const bot = getBot();
     if (!bot?.isConnected && !cfg.onebot?.httpUrl) return;
@@ -516,21 +606,28 @@ export function createContactsAndSessionRunner({
       const lastFail = Number(missingGroupProbeCooldown.get(gid) || 0);
       if (lastFail > 0 && now - lastFail < 300_000) continue;
       targets.push(gid);
-      if (targets.length >= 4) break;
+      if (targets.length >= 20) break;
     }
     if (!targets.length) return;
     const resolvedGroups = [];
     await Promise.allSettled(targets.map(async (gid) => {
       try {
-        const info = await bot.request('get_group_info', { group_id: Number(gid) }, { timeoutMs: 1800 });
-        const gName = sanitizeDisplayName(info?.group_name || info?.name || '', 50);
-        if (gName) resolvedGroups.push({ group_id: gid, group_name: gName, platform: 'qq' });
-        else missingGroupProbeCooldown.set(gid, now);
+        const info = typeof bot.call === 'function'
+          ? await bot.call('get_group_info', { group_id: Number(gid) }, { timeoutMs: 1800 })
+          : await bot.request('get_group_info', { group_id: Number(gid) }, { timeoutMs: 1800 });
+        const payload = (info?.data && typeof info.data === 'object') ? info.data : info;
+        const gName = sanitizeDisplayName(payload?.group_name || payload?.groupName || payload?.name || '', 50);
+        if (gName) {
+          missingGroupProbeCooldown.delete(gid);
+          resolvedGroups.push({ group_id: gid, group_name: gName, platform: 'qq' });
+        } else {
+          missingGroupProbeCooldown.set(gid, now);
+        }
       } catch {
         missingGroupProbeCooldown.set(gid, now);
       }
     }));
-    if (resolvedGroups.length > 0) {
+    if (resolvedGroups.length > 0 && epoch === contactsCacheEpoch) {
       applyContactsSnapshotImpl({
         groups: [...memContactsCache.groups, ...resolvedGroups],
         persist: true,
@@ -542,11 +639,30 @@ export function createContactsAndSessionRunner({
     if (!key || typeof key !== 'string') return {};
     const parsed = parsePlatformKey(key);
     if (!parsed) return {};
+    seedWechatEntityIdsFromIdMap();
     if (parsed.kind === 'group') {
       const gid = parsed.id;
-      const gNameRaw = parsed.explicit
+      let gNameRaw = parsed.explicit
         ? contacts.groupPlatformMap?.get(contactCompositeKey(parsed.platform, gid))
         : contacts.groupMap?.get(gid);
+      if (!gNameRaw && parsed.explicit && !contactPauses[parsed.platform]?.groups) {
+        const oppositeHas = parsed.platform === 'qq'
+          ? wechatEntityIds.groups.has(gid)
+          : qqEntityIds.groups.has(gid);
+        if (!oppositeHas) gNameRaw = contacts.groupMap?.get(gid);
+      }
+      const isWechatGroup = parsed.platform === 'wechat'
+        || (!parsed.explicit && wechatEntityIds.groups.has(gid) && !qqEntityIds.groups.has(gid));
+      if (!gNameRaw && isWechatGroup && !contactPauses.wechat.groups) {
+        gNameRaw = wechatIdMapNames.groups.get(gid) || '';
+      }
+      if (!gNameRaw) {
+        try {
+          const convMap = getSocialV2()?.conversations;
+          const conv = convMap?.get(key) || ((!parsed.explicit || parsed.platform === 'qq') ? convMap?.get(`group:${gid}`) : null);
+          gNameRaw = conv?.groupName || conv?.title || '';
+        } catch {}
+      }
       const groupName = sanitizeDisplayName(gNameRaw || '', 50);
       return groupName ? { displayName: groupName, groupName } : {};
     }
@@ -558,6 +674,11 @@ export function createContactsAndSessionRunner({
       const remark = sanitizeDisplayName(fInfo?.remark || '', 40);
       let nickname = sanitizeDisplayName(fInfo?.nickname || '', 40);
       if (nickname === '私聊') nickname = '';
+      const isWechatFriend = parsed.platform === 'wechat'
+        || (!parsed.explicit && wechatEntityIds.friends.has(uid) && !qqEntityIds.friends.has(uid));
+      if (!remark && !nickname && isWechatFriend && !contactPauses.wechat.contacts) {
+        nickname = sanitizeDisplayName(wechatIdMapNames.friends.get(uid) || '', 40);
+      }
       if (!remark && !nickname) {
         try {
           const prof = sqliteMemory?.getMemberDetail({ groupId: 'private', userId: uid })?.profile;
@@ -823,7 +944,10 @@ export function createContactsAndSessionRunner({
     return 'failed';
   }
 
-  async function ensureSession(key) {
+  async function ensureSession(key, { slot = 'chat' } = {}) {
+    const cleanSlot = (slot === 'verify' || slot === 'work') ? slot : 'chat';
+    const isAuxSlot = cleanSlot !== 'chat';
+    const promiseKey = isAuxSlot ? `${key}@@${cleanSlot}` : key;
     const cfg = getCfg();
     const state = getState();
     const api = getApi();
@@ -832,27 +956,45 @@ export function createContactsAndSessionRunner({
     const epoch = getSessionEpoch();
     const policy = sessionPolicy(key);
     if (!isSessionAllowedInCurrentMode(key)) throw new Error(`当前模式不允许会话 ${key}`);
-    let existing = state.sessions[key];
+    const readSlotId = () => (isAuxSlot ? state.sessionSlots?.[key]?.[cleanSlot] : state.sessions[key]);
+    const dropAuxSlot = () => {
+      const oldAux = state.sessionSlots?.[key]?.[cleanSlot];
+      if (oldAux) {
+        delete state.sessionSlots[key][cleanSlot];
+        reverse.delete(oldAux);
+        saveState();
+      }
+    };
+    let existing = readSlotId();
     if (existing && !BOUND_SESSION_ID_RE.test(String(existing))) {
-      log(`会话 ${key} 的 id 不是执行期绑定形态（${existing}），退役并按新规则重建`);
-      retireSession(key);
-      existing = state.sessions[key];
+      log(`会话 ${key}(${cleanSlot}) 的 id 不是执行期绑定形态（${existing}），退役并按新规则重建`);
+      if (isAuxSlot) dropAuxSlot();
+      else retireSession(key);
+      existing = readSlotId();
     }
     if (existing) {
-      if (!isCurrentSession(key, existing)) {
-        retireSession(key);
+      const validNow = isAuxSlot
+        ? (state.sessionPolicies[key] === policy && isSessionAllowedInCurrentMode(key))
+        : isCurrentSession(key, existing);
+      if (!validNow) {
+        if (isAuxSlot) dropAuxSlot();
+        else retireSession(key);
       } else {
         const applied = await ensureChatModel(existing, key);
         if (applied === 'not-found') {
-          log(`会话 ${key} 在推理引擎侧已不存在，退役本地映射并在本次调用中重建`);
-          retireSession(key);
+          log(`会话 ${key}(${cleanSlot}) 在推理引擎侧已不存在，退役本地映射并在本次调用中重建`);
+          if (isAuxSlot) dropAuxSlot();
+          else retireSession(key);
         } else {
-          if (epoch !== getSessionEpoch() || !isCurrentSession(key, existing)) throw new Error('会话创建期间已重置或权限已变化');
+          const stillValid = isAuxSlot
+            ? (state.sessionSlots?.[key]?.[cleanSlot] === existing && isSessionAllowedInCurrentMode(key))
+            : isCurrentSession(key, existing);
+          if (epoch !== getSessionEpoch() || !stillValid) throw new Error('会话创建期间已重置或权限已变化');
           return existing;
         }
       }
     }
-    if (sessionPromises.has(key)) return sessionPromises.get(key);
+    if (sessionPromises.has(promiseKey)) return sessionPromises.get(promiseKey);
     const promise = (async () => {
       const dir = cfg.sessionCwd ? String(cfg.sessionCwd) : path.join(STATE_DIR, 'agents');
       fs.mkdirSync(dir, { recursive: true });
@@ -873,7 +1015,7 @@ export function createContactsAndSessionRunner({
           }
           const params = { workspaceId: wsValue.workspace.workspaceId };
           if (withPreset && preset) params.agentPreset = preset;
-          const boundSessionId = encodeSelfKey(key);
+          const boundSessionId = encodeSelfKey(isAuxSlot ? `${key}#slot-${cleanSlot}` : key);
           if (boundSessionId) params.sessionId = boundSessionId;
           const value = unwrap(await api.sessions.create(params), 'session.create');
           sessionId = value.sessionId;
@@ -896,23 +1038,33 @@ export function createContactsAndSessionRunner({
         try { await withTimeout(api.workspace.archiveSession({ sessionId }), DSH_CONTROL_TIMEOUT_MS, 'archiveSession'); } catch {}
         throw new Error('会话创建期间已重置，丢弃新会话');
       }
-      state.sessions[key] = sessionId;
+      if (isAuxSlot) {
+        if (!state.sessionSlots || typeof state.sessionSlots !== 'object') state.sessionSlots = {};
+        if (!state.sessionSlots[key] || typeof state.sessionSlots[key] !== 'object') state.sessionSlots[key] = {};
+        state.sessionSlots[key][cleanSlot] = sessionId;
+      } else {
+        state.sessions[key] = sessionId;
+      }
       state.sessionPolicies[key] = policy;
       reverse.set(sessionId, key);
       saveState();
       await ensureChatModel(sessionId, key);
-      if (epoch !== getSessionEpoch() || !isCurrentSession(key, sessionId)) {
-        if (state.sessions[key] === sessionId) retireSession(key);
+      const stillValidAfter = isAuxSlot
+        ? (state.sessionSlots?.[key]?.[cleanSlot] === sessionId && isSessionAllowedInCurrentMode(key))
+        : isCurrentSession(key, sessionId);
+      if (epoch !== getSessionEpoch() || !stillValidAfter) {
+        if (isAuxSlot) dropAuxSlot();
+        else if (state.sessions[key] === sessionId) retireSession(key);
         throw new Error('会话创建期间已重置或权限已变化');
       }
-      log(`新会话 ${key} -> ${sessionId}（模式 ${modeNow}，preset: ${modePreset(key, modeNow, cfg) ?? '默认'}）`);
+      log(`新会话 ${key}(${cleanSlot}) -> ${sessionId}（模式 ${modeNow}，preset: ${modePreset(key, modeNow, cfg) ?? '默认'}）`);
       return sessionId;
     })();
-    sessionPromises.set(key, promise);
+    sessionPromises.set(promiseKey, promise);
     try {
       return await promise;
     } finally {
-      if (sessionPromises.get(key) === promise) sessionPromises.delete(key);
+      if (sessionPromises.get(promiseKey) === promise) sessionPromises.delete(promiseKey);
     }
   }
 
@@ -998,6 +1150,8 @@ export function createContactsAndSessionRunner({
     noteReceiveHealth,
     seedWechatEntityIdsFromIdMap,
     persistContactsCacheSnapshot,
+    getContactsCacheControls,
+    setContactsCachePaused,
     friendsListChanged,
     applyContactsSnapshotImpl,
     seedContactsCacheFromDiskImpl,

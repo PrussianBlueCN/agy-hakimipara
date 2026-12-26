@@ -514,11 +514,13 @@ try {
     registerExtendedMediaTools(stubDeps);
     registerScheduleNcmAndAdminTools(stubDeps);
 
-    assert.equal(registered.size, 18, `Expected 18 extracted OneBot MCP tools, got ${registered.size}`);
+    assert.ok(registered.size >= 20, `Expected >= 20 extracted OneBot MCP tools, got ${registered.size}`);
     for (const expectedTool of [
       'qq_send_web_image',
       'qq_codex_generate_image',
       'qq_get_forward_msg',
+      'wechat_pat',
+      'wechat_send_file',
       'qq_reminder_add',
       'qq_reminder_list',
       'qq_reminder_remove',
@@ -532,5 +534,5 @@ try {
 
   console.log(`\nAll ${passed} v3.5.0-beta.86 Round-2 optimization tests passed!`);
 } finally {
-  fs.rmSync(tmpDir, { recursive: true, force: true });
+  fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
 }

@@ -1,9 +1,6 @@
 // Antigravity QQ 猫猫桥接主程序（纯装配层：通用 OneBot v11 ↔ Antigravity CLI & 客户端内嵌 Sidecar 服务）。
-//
-// 支持 NapCatQQ / Lagrange.OneBot / LLOneBot 等任意标准 OneBot v11 机器人框架，
-// 支持反向 WebSocket、正向 WebSocket 与 HTTP API 多模式热切换。
 import fs from 'node:fs';
-import { QuotaRouting } from './quota-routing.js';
+import { createRoutedChatClient } from './bridge/custom-chat.js';
 import http from 'node:http';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -13,10 +10,7 @@ import { createPromptAuditStore } from './prompt-audit.js';
 import { OneBotClient, text } from './onebot-client.js';
 import { createOneBotLauncher } from './onebot-launcher.js';
 import { unwrap } from './turn-collector.js';
-import {
-  AgyApiClient, DEFAULT_AGY_MODEL, executeAgyCliPrintTurn, inspectBotAgyHomeCredentials,
-  normalizeContextGuardConfig, resolveEffectiveContextGuard, resolveAgyBinary, syncBotAgyHomeCredentials,
-} from './agy-client.js';
+import { DEFAULT_AGY_MODEL, executeAgyCliPrintTurn, inspectBotAgyHomeCredentials, normalizeContextGuardConfig, resolveAgyBinary, syncBotAgyHomeCredentials } from './agy-client.js';
 import { executeExternalChatTurn, isExternalChatBackendMode } from './external-chat-backend.js';
 import { CODE_ROOT, ensureRuntimeInitialized } from './runtime-paths.js';
 import { BiliAuthError, createBiliClient, normalizeBiliConfig, parseRoamShareTargets } from './bili-client.js';
@@ -26,10 +20,7 @@ import { normalizeDouyinConfig } from './douyin-watch.js';
 import { createSharedMemoryStore, normalizeSharedMemoryConfig } from './shared-memory.js';
 import { normalizeGenericChannelConfig } from './generic-adapter.js';
 import { selectHybridMemories } from './bm25-search.js';
-import {
-  createGroupWelcomeTracker, createRepeatChainTracker, recordSmartChimeReply,
-  transcribeIncomingVoiceSegments,
-} from './group-enhancements.js';
+import { createGroupWelcomeTracker, createRepeatChainTracker, recordSmartChimeReply, transcribeIncomingVoiceSegments } from './group-enhancements.js';
 import { detectAudioFormat } from './native-media.js';
 import { createBotPermissionsManager } from './bot-permissions.js';
 import { createSilenceJudge } from './silence-judge.js';
@@ -37,21 +28,14 @@ import { isVirtualSystemFriend, isVirtualSystemUid } from './contacts-filter.js'
 import { loadMonitor } from './load-monitor.js';
 import { createRuntimeMetrics } from './runtime-metrics.js';
 import { createSqliteMemoryEngine, sanitizeDisplayName } from './memory-sqlite.js';
+import { resolveCachedGroupCard, resolveCachedFriendRemark } from './memory/linked-groups.js';
 import { createMusicClient } from './music-client.js';
 import { checkPluginUpdate, getInstalledPluginDir, getLocalVersionInfo, performOnlineUpdate } from './self-updater.js';
 import { applySystemProxyToEnv, proxyAwareFetch } from './system-proxy.js';
-import {
-  archiveClientConversationQuietly, callClientLsRpc, discoverClientLanguageServer,
-  executeClientLsTurn,
-} from './client-ls-runner.js';
+import { archiveClientConversationQuietly, callClientLsRpc, discoverClientLanguageServer, executeClientLsTurn } from './client-ls-runner.js';
 import { mdToPlain, truncateText } from './md-to-plain.js';
-import {
-  normalizeOwnerProactiveSchedule, normalizeOwnerProactiveState, stripHiddenProactiveTags,
-} from './owner-proactive.js';
-import {
-  parsePlatformKey, makePlatformKey, contactCompositeKey, isGroupSessionKey,
-  isPrivateSessionKey,
-} from './platform-key.js';
+import { normalizeOwnerProactiveSchedule, normalizeOwnerProactiveState, stripHiddenProactiveTags } from './owner-proactive.js';
+import { parsePlatformKey, makePlatformKey, contactCompositeKey, isGroupSessionKey, isPrivateSessionKey } from './platform-key.js';
 import { evaluateScopedMcpAccess, createElasticRolloverManager, isDefaultInternalSummaryOutput } from './v2-hybrid-speedup.js';
 import { createRuntimeDb } from './runtime-db.js';
 import { createSlowWorkerPool } from './slow-worker-pool.js';
@@ -61,27 +45,32 @@ import { SENSITIVE_RE } from './sensitive.js';
 import { compactModelMessage, describeAge, sanitizeUntrustedText } from './qq-model-view.js';
 import { safeFetchBuffer } from './safe-fetch.js';
 import { createMediaPipeline, getImageDimensions, mimeFromBuffer, mimeFromUrl } from './bridge/media-pipeline.js';
-import { probeFfmpegExecutable } from './voice-core.js';
+import { probeFfmpegExecutable, syncLiveFfmpegPathFromDisk } from './voice-core.js';
 import {
   DEFAULT_TTS_CONFIG, DOUBAO_TTS_VOICES, EDGE_TTS_VOICES, GOOGLECLOUD_TTS_VOICES, maskTtsConfig,
   normalizeTtsConfig, synthesizeSpeech,
 } from './tts-engine.js';
 import { createTrpgStore } from './trpg-dice.js';
 import { createFactCheckStore } from './fact-check.js';
+import { createIdiomHistoryStore, initCustomIdiomDict } from './idiom-analyzer.js';
 import { createReminderStore } from './reminders.js';
 import { createBridgeRouter } from './routes/index.js';
 import { createFlowOwnerAlert } from './flow-owner-alert.js';
 import { attachOneBotEventDispatch } from './events/onebot-dispatch.js';
 import { createExtensionManager } from './extensions-loader.js';
+import { startBridgeExtensionScheduler } from './extensions/scheduler.js';
 import { createExtensionMarket } from './extension-market.js';
 import { createSemanticAuxClient, maskSemanticAuxConfig, normalizeSemanticAuxConfig } from './semantic-backend.js';
+import { createStickerVectorIndex } from './sticker-vector-index.js';
 import {
   DESKTOP_PET_SESSION_KEY,
+  resolveOwnerChannelPersonaSignature,
   createDesktopPetChatRunner,
   createDesktopPetRuntime,
   normalizeDesktopPetConfig,
 } from './desktop-pet.js';
 import { createIdentityResolver } from './identity-links.js';
+import { createWhaleWeChatAdapter } from './whale-wechat-adapter.js';
 import { sanitizeForwardId } from './forward.js';
 import { loadSlang } from './slang-learner.js';
 import {
@@ -97,9 +86,10 @@ import {
   VALID_MODES, normalizeModeInput, settingFromDshNamespace, readJsonSafe, readConfigObject,
   atomicWriteText, atomicWriteJson, SILENT_MARKER, isSilentMarker, isSendToolName,
   SPACE_SPLIT_HINT, DIRECTION_HINT, agyEffortOptions, normalizeReasoningEffort, escapeCqText,
-  unquoteJsonString, sanitizeRoleName, normalizeOwnerQQ, ignoredSender, normalizeWechatConfig,
+  unquoteJsonString, sanitizeRoleName, normalizeOwnerQQ, normalizeAdminQQs, normalizeAccessMode, ignoredSender, normalizeWechatConfig,
   boundedTimerDelay, sleep, convKey, withTimeout, segmentsToText,
   createBootstrapFsAndLockManager,
+  startBridgeTransportLaunchers,
 } from './bridge/bootstrap-fs-and-lock.js';
 import {
   SEND_TIMEOUT_MS, DSH_CONTROL_TIMEOUT_MS, BOUND_SESSION_ID_RE, APPROVE_WORDS, REJECT_WORDS,
@@ -139,6 +129,13 @@ import {
 } from './bridge/aux-runtime-wiring.js';
 import { createRemoteTaskRunner } from './remote-task-runner.js';
 import { createJoinRequestManager } from './join-requests.js';
+import { createBridgeRuntimeOwnerState, startBridgeSidecarOwnerWatchdog } from './bridge-lifecycle.js';
+import {
+  createWhaleWeChatBridgeInstance,
+  launchBridgeConsoleServer, createGracefulShutdownController,
+} from './bridge/lifecycle-and-whale-wiring.js';
+import { SESSION_WAKE_PRESETS, createModelCatalogAndWakeGuards } from './bridge/lifecycle-and-whale-wiring.js';
+import { createOwnerContext, loadOwnerProvider } from './owner-context.js';
 
 for (const stream of [process.stdout, process.stderr]) {
   stream?.on?.('error', (err) => {
@@ -177,6 +174,7 @@ let state = { sessions: {} };
 let stateDirHardened = null;
 let roleInjectMaxChars = ROLE_INJECT_MAX_CHARS_DEFAULT;
 let modelSelectionEpoch = 0;
+let lateGetOwnerRoleFallbackContext = () => null;
 
 const {
   getConsoleAssetVer, createCappedLogger, log, appendActivity, readActivityTail,
@@ -188,6 +186,7 @@ const {
   BRIDGE_LOG,
   getRolesDir: () => ROLES_DIR,
   canonicalV2Key: (k) => canonicalV2Key(k),
+  getOwnerRoleFallbackContext: () => lateGetOwnerRoleFallbackContext(),
   redactSensitiveText: (t) => redactSensitiveText(t),
   setStateDirHardened: (v) => { stateDirHardened = v; },
   getState: () => state,
@@ -241,6 +240,7 @@ async function main() {
   let bot = null;
   let wechatBot = null;
   let wechatLauncher = null;
+  let whaleWechatAdapter = null;
   let onebotLauncher = null;
   let joinRequestManager = null;
   let consoleServerRef = null;
@@ -287,7 +287,7 @@ async function main() {
   }
   const BUILTIN_STICKERS_DIR = path.join(CODE_ROOT, 'assets', 'stickers');
   const USER_STICKERS_DIR = path.join(ROOT, 'assets', 'stickers');
-  const refImageStore = createRefImageStore({ rootDir: ROOT, atomicWriteJson, log });
+  const refImageStore = createRefImageStore({ rootDir: ROOT, getRootCfg: () => cfg, atomicWriteJson, log });
 
   const ACTIVE_WAIT_LEASE_MS = 15 * 60 * 1000;
   const TURN_BUSY_LEASE_MS = 15 * 60 * 1000;
@@ -430,75 +430,31 @@ async function main() {
     } catch {}
   }
 
-  const api = new AgyApiClient({
-    quotaRouting: new QuotaRouting({
-      dir: STATE_DIR, config: cfg.agy?.quotaRouting, log, protect: rememberProtectedCredential,
-      envKey: process.env.GEMINI_API_KEY || '',
-    }),
-    routeContext: key => {
-      if (!key || currentMode !== 'reserved2') return '';
-      const st = findSocialV2StateReadOnly(key);
-      if (!st) return '';
-      const guard = resolveEffectiveContextGuard(cfg.agy?.contextGuard, key);
-      const history = buildCarryoverDigestV2(st, guard.carryoverMessages ?? 14);
-      return ['', '【切换推理通道，以下仅供衔接上下文，请勿重复执行已完成操作】',
-        currentRoleHintV2(key), formatInitialPromptV2(key), history].join('\n');
-    },
-    backendMode: cfg.agy?.backendMode || 'auto',
-    performance: cfg.agy?.performance,
-    recordPerformance: (...args) => runtimeMetrics.recordPerformance(...args),
-    binaryPath: cfg.agy.binaryPath,
-    dataDir: ROOT,
-    botAgyHome: startupBotAgyHome,
-    workspaceDir: cfg.agy.workspaceDir,
-    stateFile: path.join(STATE_DIR, 'agy-sessions.json'),
-    defaultModel: cfg.agy.model,
-    defaultEffort: cfg.agy.effort,
-    turnTimeoutMs: cfg.agy.turnTimeoutMs,
-    maxThinkingMs: cfg.agy.maxThinkingMs,
-    maxThinkingChars: cfg.agy.maxThinkingChars,
-    warmIdleTtlMs: cfg.agy.warmIdleTtlMs,
-    maxConcurrentTurns: cfg.agy?.maxConcurrentTurns ?? 2,
-    contextGuard: cfg.agy.contextGuard,
-    externalApi: cfg.agy?.externalApi,
-    log,
-    resolveKey: (sid) => reverse.get(sid)
-      || (String(sid || '').startsWith('bili-') ? String(sid) : '')
-      || (learnerSessions.has(sid) || (slangLearnerSessionId && sid === slangLearnerSessionId) ? 'slang:learner' : ''),
-    resolveSessionToken: (sid) => {
-      const k = reverse.get(sid)
-        || (String(sid || '').startsWith('bili-') ? String(sid) : '')
-        || (learnerSessions.has(sid) || (slangLearnerSessionId && sid === slangLearnerSessionId) ? 'slang:learner' : '');
-      if (!k) return '';
-      const v2st = findSocialV2StateReadOnly(k);
-      if (v2st?.agentToken) return String(v2st.agentToken);
-      if (biliRuntime.sessionTokens.has(k)) return String(biliRuntime.sessionTokens.get(k) || '');
-      if (/^(?:bili-dm:\d{1,20}|bili-inbox:\d{1,20}|bili-roam(?:-comment)?)$/.test(k)) {
-        return getBiliSessionToken(k);
-      }
-      return '';
-    },
-    resolveMcpProfile: (sid) => {
-      const k = reverse.get(sid) || '';
-      if (!k) return '';
-      if (isGroupSessionKey(k)) {
-        return cfg.socialV2?.fastPath?.scopedReadOnlyMcp === true ? 'group_readonly' : 'group_scoped';
-      }
-      return 'full';
-    },
+  const runtimeMetrics = createRuntimeMetrics();
+  const api = createRoutedChatClient({
+    cfg, ROOT, STATE_DIR, startupBotAgyHome, log, rememberProtectedCredential,
+    getMode: () => currentMode, findSocialV2StateReadOnly: key => findSocialV2StateReadOnly(key), runtimeMetrics, reverse, learnerSessions,
+    buildCarryoverDigestV2: (...a) => buildCarryoverDigestV2(...a),
+    currentRoleHintV2: (...a) => currentRoleHintV2(...a), formatInitialPromptV2: (...a) => formatInitialPromptV2(...a),
+    getSlangLearnerSessionId: () => slangLearnerSessionId, getSocialV2State: (...a) => getSocialV2State(...a),
+    biliRuntime, getBiliSessionToken: (...a) => getBiliSessionToken(...a), isGroupSessionKey,
   });
+  globalThis.__agyApiInstance = api;
 
   void api.refreshChatCatalogs().catch(() => log('[quota] 模型清单预热失败，将在调用时重试'));
 
+  let extGroupReaders = { name: async () => '', list: async () => [], identityLinks: async () => [], publicContacts: async () => [] };
   const extensionManager = createExtensionManager({
-    extensionsDir: path.join(ROOT, 'extensions'),
-    stateDir: STATE_DIR,
-    sandboxHomeDir: path.join(STATE_DIR, 'plugin-sandbox-home'),
-    log,
+    extensionsDir: path.join(ROOT, 'extensions'), stateDir: STATE_DIR,
+    sandboxHomeDir: path.join(STATE_DIR, 'plugin-sandbox-home'), getCfg: () => cfg, log,
+    getGroupMemberName: (sKey, uid) => extGroupReaders.name(sKey, uid), getGroupMembers: (sKey) => extGroupReaders.list(sKey),
+    getIdentityLinks: () => extGroupReaders.identityLinks(), getPublicContacts: (plat) => extGroupReaders.publicContacts(plat),
   });
   await extensionManager.init();
+  const provider = await loadOwnerProvider(ROOT, STATE_DIR, rememberProtectedCredential, log);
   extensionManager.startWatch();
   globalThis.__qqCatStopExtensions = () => {
+    void provider?.close();
     try { extensionManager.close?.(); } catch {}
     try { extensionManager.stopWatch(); } catch {}
   };
@@ -526,39 +482,16 @@ async function main() {
   });
   void api.refreshClientLsStatus({ force: true }).catch(() => {});
 
-  async function fetchModelCatalog() {
-    try {
-      return await api.callUnary('session.modelCatalog', {});
-    } catch (error) {
-      const message = String(error?.message ?? error);
-      if (!/not.?found|unknown|unsupported|404|invalid server-response/i.test(message)) throw error;
-      return api.callUnary('session.models', {});
-    }
-  }
-
   const {
     MAX_MEDIA_COUNT, MAX_MEDIA_BYTES, MAX_MEDIA_PIXELS, MAX_MEDIA_STORE_PER_KEY,
     MEDIA_FETCH_ALLOW_PORTS, toModelMedia, fetchOneBotImage, fetchOneBotAvBuffer,
     fetchFaceMedia, resolveMediaList, fetchMediaData, mediaHintFor, findMessageMedia,
   } = createMediaPipeline({
+    rootDir: ROOT,
     getCfg: () => cfg,
     getCurrentMode: () => currentMode,
     getBot: () => bot,
-    getBotForMedia: (media, opts) => {
-      const fileRef = String(media?.file || '');
-      const hasSessionKey = Boolean(opts?.sessionKey && String(opts.sessionKey).trim());
-      let resolved = null;
-      if (hasSessionKey) {
-        resolved = resolveSessionPlatform(opts.sessionKey);
-        if (!resolved.ok) return null;
-      }
-      if (fileRef.startsWith('wximg_')) {
-        if (resolved && resolved.platform !== 'wechat') return null;
-        return wechatBot || null;
-      }
-      if (resolved) return resolved.platform === 'wechat' ? (wechatBot || null) : bot;
-      return bot;
-    },
+    getBotForMedia: (media, opts) => resolveBotForMedia(media, opts),
     getSocialV2: () => socialV2,
     getSocialV2State: (k) => getSocialV2State(k),
     getMessageMediaStore: () => messageMediaStore,
@@ -573,7 +506,7 @@ async function main() {
   });
 
   const {
-    resolveOwnerWechatUid, isOwnerQqSessionKey, isOwnerWechatSessionKey, isOwnerChatSessionKey,
+    resolveWechatUid, resolveOwnerWechatUid, isOwnerQqSessionKey, isOwnerWechatSessionKey, isOwnerChatSessionKey,
     isOwnerPrivateSessionKey, isOwnerUser, getOwnerInteropContext, getResolvedIdentityLinks,
     resolveLinkedPeer,
   } = createIdentityResolver({
@@ -595,6 +528,16 @@ async function main() {
     return Boolean(ownerMid && sessionKey === `bili-dm:${ownerMid}`);
   }
 
+  const ownerContext = createOwnerContext({
+    provider, isOwnerQqSessionKey, log,
+    getCfg: () => cfg, getSelfUserId: () => selfUserId,
+    getSocialV2State: (k) => getSocialV2State(k),
+    saveSocialV2State: (...a) => saveSocialV2State(...a),
+  });
+  if (ownerContext.isEnabled()) {
+    log('[owner-context] 检测到独立上下文扩展，已为主人 QQ 私聊启用 外部角色适配（群聊与非主人会话保持原样）');
+  }
+
   function v2ToolEnabled(flag) {
     return cfg.socialV2?.tools?.[flag] !== false;
   }
@@ -607,17 +550,20 @@ async function main() {
   };
 
   cfg.bilibili = normalizeBiliConfig(cfg.bilibili);
-  const biliClient = createBiliClient({ dataDir: ROOT });
+  const biliClient = createBiliClient({ dataDir: ROOT, getFfmpegPath: () => syncLiveFfmpegPathFromDisk(cfg, ROOT), getExtraRoots: () => [cfg.wechat?.whaleWebhook?.managedLauncher?.installDir || ''] });
   const musicClient = createMusicClient({ dataDir: ROOT, log });
   const repeatChain = createRepeatChainTracker();
   const groupWelcomeTracker = createGroupWelcomeTracker();
   const trpgStore = createTrpgStore(STATE_DIR);
   const factCheckStore = createFactCheckStore(STATE_DIR);
+  const idiomHistoryStore = createIdiomHistoryStore(path.join(STATE_DIR, 'idiom-analyzer.json'));
+  initCustomIdiomDict(path.join(STATE_DIR, 'idiom-custom-dict.json'));
   const reminderStore = createReminderStore({ filePath: path.join(STATE_DIR, 'reminders.json'), log });
 
   const factCheckAutoCooldown = new Map();
   const pendingFactCheckPrevCooldown = new Map();
   const pendingFactCheckByKey = new Map();
+  const pendingIdiomByKey = new Map();
   function rollbackFactCheckAutoCooldown(key, reason) {
     if (String(reason ?? '').split(':')[0] !== 'fact_check_auto') return;
     if (!pendingFactCheckPrevCooldown.has(key)) return;
@@ -644,7 +590,7 @@ async function main() {
       { store: pendingWakeLeaseTimers, isTimerMap: true },
       { store: activeWaits, isWaitMap: true },
       { store: sessionTransportMap, isTransport: true },
-      factCheckAutoCooldown, pendingFactCheckPrevCooldown, pendingFactCheckByKey,
+      factCheckAutoCooldown, pendingFactCheckPrevCooldown, pendingFactCheckByKey, pendingIdiomByKey,
       social.states, social.recentMessages, social.pendingSummaries, social.silentContext,
     ],
     byKeySets: [pendingWakeKeys, hostLookupUsedKeys, wakeConfigUpdatedKeys, markReadCalledKeys],
@@ -657,6 +603,7 @@ async function main() {
       { name: 'factCheckAutoCooldown', store: factCheckAutoCooldown, maxEntries: 2000 },
       { name: 'pendingFactCheckPrevCooldown', store: pendingFactCheckPrevCooldown, maxEntries: 1000 },
       { name: 'pendingFactCheckByKey', store: pendingFactCheckByKey, maxEntries: 1000 },
+      { name: 'pendingIdiomByKey', store: pendingIdiomByKey, maxEntries: 1000 },
       { name: 'slangExtractionCooldowns', store: slangExtractionCooldowns, maxEntries: 2000 },
       { name: 'slangSubmitTimes', store: slangSubmitTimes, maxEntries: 2000 },
       { name: 'wakeConfigMissCount', store: wakeConfigMissCount, maxEntries: 2000 },
@@ -676,15 +623,30 @@ async function main() {
   });
   process.once('exit', silenceJudge.flush);
   loadMonitor.enable(cfg.agy?.performance?.metrics !== false);
-  const runtimeMetrics = createRuntimeMetrics();
   const promptAudit = createPromptAuditStore({ maxEntries: 40 });
+  const lookupCachedFriendRemark = (plat, uid) => resolveCachedFriendRemark(plat, uid, memContactsCache?.friends, state?.contacts?.friends);
+  let getCachedGroupMemberNameRef = null;
+  const lookupCachedGroupCard = (uid, matched, rule) => resolveCachedGroupCard({
+    uid,
+    matched,
+    rule,
+    getCachedGroupMemberName: getCachedGroupMemberNameRef,
+    friendPools: [memContactsCache?.friends, state?.contacts?.friends],
+  });
   const sqliteMemory = createSqliteMemoryEngine({
     stateDir: STATE_DIR,
     affectionConfig: cfg.socialV2?.affection,
     getOwnerQq: () => cfg.ownerQQ,
     getOwnerWechatId: () => resolveOwnerWechatUid(),
+    getGrowthMood: () => {
+      const snap = companionState?.getSnapshot?.();
+      return snap?.config?.moodEnabled ? snap.mood : null;
+    },
     getIdentityLinks: () => getResolvedIdentityLinks({ includeUnresolved: false }),
-    getMoodState: () => (typeof companionState !== 'undefined' ? companionState?.getState?.() : null), getRoleText: (sc) => roleHintForMode(sc),
+    resolveWechatUid: (raw) => resolveWechatUid(raw),
+    lookupFriendRemark: lookupCachedFriendRemark,
+    lookupGroupCard: lookupCachedGroupCard,
+    getMoodState: () => (typeof companionState !== 'undefined' ? companionState?.getState?.() : null), getRoleText: (sc) => roleHintForMode(sc), getRoleName: (sc) => resolveSessionRole(sc),
     log,
   });
   globalThis.__sqliteMemoryClose = () => sqliteMemory.close();
@@ -706,6 +668,7 @@ async function main() {
     getIsAgyBackend: () => isAgyBackend,
     runtimeDb, slowWorkerPool, proxyAwareFetch,
     compressPrivateSessionSummaryV2: (...a) => compressPrivateSessionSummaryV2(...a),
+    resolveSessionRole, getSelfDisplayName: () => selfDisplayName,
     sanitizeUntrustedText, truncateText, log,
   });
 
@@ -713,8 +676,9 @@ async function main() {
     genericAdapter, ncmTogether, companionState, agyDailySchedule, groupStyleManager,
     currentEmbeddingModelLabel, embedSingleFactQuietly, runSleepWithSemantic,
     drainSlowRuntimeQueue, autoHealWatchdog, douyinCdp, douyinWatch,
-    qzoneClient, runAutonomousQzonePost, syncQzoneAutoScheduler, stopQzoneAutoScheduler,
+    qzoneClient, runAutonomousQzonePost, resolveDynamicQzoneImages, syncQzoneAutoScheduler, stopQzoneAutoScheduler,
   } = createCompanionAndSlowRuntime({
+    extensionManager,
     ROOT, CODE_ROOT, STATE_DIR,
     getCfg: () => cfg,
     getApi: () => api,
@@ -843,6 +807,7 @@ async function main() {
     onForgetConversation: (key) => {
       genericWakeCounter.delete(key);
       genericChannelLocks.delete(key);
+      ownerContext.resetSession(key);
     },
     stopSessionWorkFn: async (sessionId) => {
       await api.stopSessionWork?.(sessionId);
@@ -858,6 +823,7 @@ async function main() {
     getSelfNickCandidates, prewarmWakeInputs, deliverPrompt, scheduleSocialReply, drainPromptQueue,
     drainAllPromptQueues, roleForWake, currentRoleHintV2,
   } = createSendChainAndPromptQueue({
+    qzoneMembersForPrompt,
     SEND_TIMEOUT_MS, QUEUE_MAX, KNOWN_AGENT_TOKENS, EXTRA_PROTECTED_TOKENS, cfg, api,
     isAgyBackend, social, socialV2, botPermissions, sqliteMemory, semanticAux, sharedMemory,
     promptAudit, elasticRollover, wechatHealth, pendingWakeKeys, pendingCarryoverReasons,
@@ -871,6 +837,7 @@ async function main() {
     getSelfUserId: () => selfUserId,
     getSelfDisplayName: () => selfDisplayName,
     getSelfNickname: () => selfNickname,
+    getCachedSelfGroupCard: (k) => (typeof getCachedGroupMemberNameRef === 'function' ? getCachedGroupMemberNameRef(k, selfUserId) : ''),
     hasKnownTokenFragment, redactSensitiveText, canonicalV2Key, allowed, isOwnerQqSessionKey, isOwnerChatSessionKey,
     isOwnerPrivateSessionKey, getOwnerInteropContext,
     rememberSelfSentMessageId: (k, id) => rememberSelfSentMessageId(k, id),
@@ -897,10 +864,12 @@ async function main() {
     roleCardSignature: (...a) => roleCardSignature(...a),
     roleInjectStore: () => roleInjectStore(),
     saveRoleInjectStore: () => saveRoleInjectStore(),
-    roleHintForMode: (...a) => roleHintForMode(...a),
+    roleHintForMode: (...a) => roleHintForMode(...a), resolveRoleAnchorText: (...a) => resolveRoleAnchorText(...a),
     convertExampleSpacesToComma: (...a) => convertExampleSpacesToComma(...a),
     beforeAiTextSend: (k) => queuePendingRoamCoverIfAny(k),
     scheduleSocialReplyImpl: (...a) => socialV1Engine.scheduleSocialReply(...a),
+    retireSession: (k) => retireSession(k),
+    ownerContext,
     appendActivity, log,
   });
 
@@ -931,6 +900,7 @@ async function main() {
     sleep, randInt, log,
   });
 
+  let stickerVectorIndexRef = null;
   const {
     getStickerSyncedAt, setStickerSyncedAt, scanLocalStickerEntries,
     mergeLocalStickersIntoLibrary, readStickerImageBuffer, stickerEnabled, saveStickerStoreSafe,
@@ -943,7 +913,8 @@ async function main() {
     maxMediaBytes: MAX_MEDIA_BYTES,
     mediaFetchAllowPorts: MEDIA_FETCH_ALLOW_PORTS,
     getStickerEntries: () => stickerEntries,
-    setStickerEntries: (list) => { stickerEntries = Array.isArray(list) ? list : []; },
+    getBotForKey: (k) => getBotForKey(k),
+    setStickerEntries: (list) => { stickerEntries = Array.isArray(list) ? list : []; void stickerVectorIndexRef?.syncMissingStickerEmbeddings?.(stickerEntries, { maxPerRun: 20 })?.catch?.(() => {}); },
     isStickerStoreWritable: () => stickerStoreWritable,
     getBot: () => bot,
     log,
@@ -958,6 +929,7 @@ async function main() {
     voiceCfg, voiceLibrary, resolveVoicePathForV2, resolveVoicePathForOperator,
     VoiceRateLimitError, voiceBudgetCheck, voiceBudgetCommit, sendVoiceV2, shareMusicCardV2,
   } = createVoiceAndMusicRuntime({
+    isOwnerChatSessionKey,
     ROOT,
     getCfg: () => cfg,
     getState: () => state,
@@ -969,6 +941,7 @@ async function main() {
     rememberSelfSentMessageId: (k, id) => rememberSelfSentMessageId(k, id),
     recordSentMessagesV2: (k, m) => recordSentMessagesV2(k, m),
     sendMessagesV2,
+    ownerContext,
     getSendToolSucceededSessions: () => sendToolSucceededSessions,
     getMarkReadCalledKeys: () => markReadCalledKeys,
     requestedReadThroughSeqV2: (...a) => requestedReadThroughSeqV2(...a),
@@ -982,45 +955,29 @@ async function main() {
   });
 
   const {
-    selfRefShownSessions, verifyVoiceMessageSent, sendVoiceForV2, speakVoiceV2,
+    selfRefShownSessions, verifyVoiceMessageSent, sendVoiceForV2, speakVoiceV2, prewarmAutoVoiceV2,
     rememberSelfSentMessageId, isSelfSentMessageId, sendStickerV2, sendFastPokeV2, resolveSelfAvatarPath,
-    getSelfAvatarThumbForSession, sendSelfImageV2, sendGeneratedImageV2, sendWebImageV2,
+    getSelfAvatarThumbForSession, sendSelfImageV2, sendGeneratedImageV2, sendWebImageV2, sendExtractedVideoV2,
+    sendBiliDigestForwardV2,
     runSlangResearch,
   } = createMediaAndVoiceActions({
     ROOT, CODE_ROOT, STATE_DIR, MAX_MEDIA_BYTES, MAX_MEDIA_PIXELS, MEDIA_FETCH_ALLOW_PORTS, cfg,
     api, isAgyBackend, sqliteMemory, botPermissions, refImageStore, markReadCalledKeys,
     sendToolSucceededSessions, slangResearchingIds, activeSendChainStore,
-    getBot: () => bot,
-    getBotForKey: (k) => getBotForKey(k),
-    getState: () => state,
-    getDshReady: () => dshReady,
-    getStickerEntries: () => stickerEntries,
-    setStickerEntries: (list) => { stickerEntries = Array.isArray(list) ? list : []; },
-    getSlangEntries: () => slangEntries,
-    getSelfDisplayName: () => selfDisplayName,
-    getSocialV2State: (k) => getSocialV2State(k),
-    saveSocialV2State: (...a) => saveSocialV2State(...a),
-    isOwnerQqSessionKey, isOwnerChatSessionKey,
-    onOwnerPrivateSentV2: (...a) => onOwnerPrivateSentV2(...a),
-    onOwnerRawSleepTagV2: (...a) => onOwnerRawSleepTagV2(...a),
-    voiceCfg, resolveVoicePathForV2, voiceBudgetCheck, voiceBudgetCommit, sendVoiceV2,
-    redactKnownTokensOnly, shouldAuditKey, hasKnownTokenFragment,
-    isSleepingConfigV2: (...a) => isSleepingConfigV2(...a),
-    preSleepWaitBlockedV2: (...a) => preSleepWaitBlockedV2(...a),
-    onManualWebImageSent: (k) => clearPendingRoamCoverByKey(k),
-    acknowledgeMessagesV2: (...a) => acknowledgeMessagesV2(...a),
-    ensureWakeableV2: (...a) => ensureWakeableV2(...a),
-    cancelReplyCheckV2: (k) => cancelReplyCheckV2(k),
-    sendMessagesV2,
-    recordSentMessagesV2: (k, m) => recordSentMessagesV2(k, m),
-    captureSendGuard, assertGroupMember: (...a) => assertGroupMember(...a), v2ToolEnabled, getStickerImageData, readStickerImageBuffer,
-    saveStickerStoreSafe, sendChainKey, sendChainFor, rememberSendChain, resolveSessionRole,
-    canonicalV2Key,
-    ensureSlangLearnerSession: (...a) => ensureSlangLearnerSession(...a),
-    waitLearnerTurn: (...a) => waitLearnerTurn(...a),
-    saveSlangStore: () => saveSlangStore(),
-    invalidateSlangLearnerSession: () => invalidateSlangLearnerSession(),
-    randInt, appendActivity, log,
+    getBot: () => bot, getBotForKey: (k) => getBotForKey(k), getState: () => state, getDshReady: () => dshReady,
+    getStickerEntries: () => stickerEntries, setStickerEntries: (list) => { stickerEntries = Array.isArray(list) ? list : []; },
+    getSlangEntries: () => slangEntries, getSelfDisplayName: () => selfDisplayName, getSelfUserId: () => selfUserId, getSocialV2State: (k) => getSocialV2State(k),
+    saveSocialV2State: (...a) => saveSocialV2State(...a), isOwnerQqSessionKey, isOwnerChatSessionKey,
+    onOwnerPrivateSentV2: (...a) => onOwnerPrivateSentV2(...a), onOwnerRawSleepTagV2: (...a) => onOwnerRawSleepTagV2(...a),
+    voiceCfg, resolveVoicePathForV2, voiceBudgetCheck, voiceBudgetCommit, sendVoiceV2, redactKnownTokensOnly, shouldAuditKey, hasKnownTokenFragment,
+    isSleepingConfigV2: (...a) => isSleepingConfigV2(...a), preSleepWaitBlockedV2: (...a) => preSleepWaitBlockedV2(...a),
+    onManualWebImageSent: (k) => clearPendingRoamCoverByKey(k), acknowledgeMessagesV2: (...a) => acknowledgeMessagesV2(...a),
+    ensureWakeableV2: (...a) => ensureWakeableV2(...a), cancelReplyCheckV2: (k) => cancelReplyCheckV2(k), sendMessagesV2,
+    recordSentMessagesV2: (k, m) => recordSentMessagesV2(k, m), captureSendGuard, assertGroupMember: (...a) => assertGroupMember(...a),
+    v2ToolEnabled, getStickerImageData, readStickerImageBuffer, saveStickerStoreSafe, sendChainKey, sendChainFor, rememberSendChain,
+    resolveSessionRole, canonicalV2Key, ensureSlangLearnerSession: (...a) => ensureSlangLearnerSession(...a),
+    waitLearnerTurn: (...a) => waitLearnerTurn(...a), saveSlangStore: () => saveSlangStore(),
+    invalidateSlangLearnerSession: () => invalidateSlangLearnerSession(), ownerContext, randInt, appendActivity, log,
   });
 
   const {
@@ -1037,7 +994,7 @@ async function main() {
     canonicalV2Key, captureSendGuard,
     getSocialV2State: (k) => getSocialV2State(k),
     safeFetchBuffer, mimeFromBuffer, getImageDimensions, fetchOneBotImage, fetchFaceMedia,
-    compressImageForSticker, computeImageDHash, computeImageDHashAsync,
+    compressImageForSticker, computeImageDHash, computeImageDHashAsync, readStickerImageBuffer,
     shouldForkScopedSticker: (existingScope, key) => existingScope === 'global' || !noteScopeVisible(existingScope, key),
     log,
   });
@@ -1057,40 +1014,22 @@ async function main() {
     allowSlangSubmit, publicSlangEntry, confirmedSlangListV2, withSlangContext, recordSlangUsedOnSendV2, observeIncomingSlangReactionV2,
   } = createSlangRuntime({
     STATE_DIR, SLANG_FILE, SLANG_SESSION_FILE,
-    getCfg: () => cfg,
-    getApi: () => api,
-    getIsAgyBackend: () => isAgyBackend,
-    getDshReady: () => dshReady,
-    getCurrentMode: () => currentMode,
-    getSlangEntries: () => slangEntries,
-    setSlangEntries: (list) => { slangEntries = Array.isArray(list) ? list : []; },
-    getSlangStoreWritable: () => slangStoreWritable,
-    getSlangLearnerSessionId: () => slangLearnerSessionId,
-    setSlangLearnerSessionId: (sid) => { slangLearnerSessionId = sid; },
-    slangWindows, slangExtractionCooldowns, slangSubmitTimes, learnerSessions,
-    learnerCollectors, learnerWaiters,
-    getModelAppliedSessions: () => modelAppliedSessions,
-    resolvePresetName, stopRetiredSessionWork,
-    ensureChatModel: (...a) => ensureChatModel(...a),
-    canonicalV2Key,
-    getSocialV2State: (k) => getSocialV2State(k),
-    maybeQueueSlangResearch, readJsonSafe, atomicWriteJson, log,
-  });
+    getCfg: () => cfg, getApi: () => api, getIsAgyBackend: () => isAgyBackend, getDshReady: () => dshReady, getCurrentMode: () => currentMode,
+    getSlangEntries: () => slangEntries, setSlangEntries: (list) => { slangEntries = Array.isArray(list) ? list : []; },
+    getSlangStoreWritable: () => slangStoreWritable, getSlangLearnerSessionId: () => slangLearnerSessionId,
+    setSlangLearnerSessionId: (sid) => { slangLearnerSessionId = sid; }, slangWindows, slangExtractionCooldowns, slangSubmitTimes,
+    learnerSessions, learnerCollectors, learnerWaiters, getModelAppliedSessions: () => modelAppliedSessions, resolvePresetName,
+    stopRetiredSessionWork, ensureChatModel: (...a) => ensureChatModel(...a), canonicalV2Key,
+    getSocialV2State: (k) => getSocialV2State(k), maybeQueueSlangResearch, semanticAux, readJsonSafe, atomicWriteJson, log,
+  }); sqliteMemory.setQuerySlangFn?.((sc, query = '') => confirmedSlangListV2(sc, { query, limit: 1000 }));
 
   // ── 社交引擎（V1 & V2 状态机、主人主动关怀、持久化、唤醒提示词与调度器） ─
-  const SESSION_WAKE_PRESETS = Object.freeze({
-    at_only: Object.freeze({ label: '仅@唤醒', mode: 'diving', atMention: true, nameMention: false, keywordsFromGlobal: false, question: false, poke: false, anyMessage: false, probability: 0, proactiveDisabled: true }),
-    eco: Object.freeze({ label: '极简省流', mode: 'diving', atMention: true, nameMention: true, keywordsFromGlobal: false, question: false, poke: false, anyMessage: false, probability: 0.02, proactiveDisabled: true }),
-    balanced: Object.freeze({ label: '日常均衡', mode: 'diving', atMention: true, nameMention: true, keywordsFromGlobal: true, question: false, poke: true, anyMessage: false, probability: 0.05, proactiveDisabled: false }),
-    lively: Object.freeze({ label: '活跃群聊', mode: 'diving', atMention: true, nameMention: true, keywordsFromGlobal: true, question: true, poke: true, anyMessage: false, probability: 0.3, proactiveDisabled: false }),
-  });
-
   const {
     WAKE_TRIGGER_KEYS, rememberSeenForwardIds, forwardMediaKey, rememberForwardMedia,
-    normalizeSpeakerIdsV2, pickWakeTriggersV2, resolveSessionWakeOverrideV2,
+    normalizeSpeakerIdsV2, pickWakeTriggersV2, resolveSessionWakeOverrideV2, resolveSessionWakeCustomV2,
     defaultWakeConfigV2, refreshDefaultWakeConfigV2, applySessionWakeOverrideNowV2,
     hasExplicitEndV2, isSleepingConfigV2, computeWakeSafetyV2, findSocialV2StateReadOnly: findV2StateReadOnly, getSocialV2State,
-    extractContextQueryV2, formatMemoryV2, roleHintForMode, currentRoleHint,
+    extractContextQueryV2, formatMemoryV2, roleHintForMode, resolveRoleAnchorText, currentRoleHint,
     convertExampleSpacesToComma, findCjkSpaceWarning, findSplitBoundaryWarning,
     roleCardSignature, roleInjectStore, saveRoleInjectStore,
   } = createWakeAndRoleHelpers({
@@ -1112,52 +1051,17 @@ async function main() {
   });
   findSocialV2StateReadOnly = findV2StateReadOnly;
 
-  function refreshAllDefaultWakeConfigsV2() {
-    let changed = false;
-    for (const [key, st] of socialV2.conversations.entries()) {
-      if (refreshDefaultWakeConfigV2(st, key)) changed = true;
-    }
-    if (changed) saveSocialV2State();
-    return changed;
-  }
-
-  function preSleepWaitBlockedV2(st, key = '') {
-    if (!st) return false;
-    const effectiveKey = String(key || st?.key || '').trim();
-    if (effectiveKey && isPrivateSessionKey(effectiveKey)) return false;
-    const w = cfg.socialV2?.wake ?? {};
-    if (w.preSleepWaitEnabled === false) return false;
-    if (hasExplicitEndV2(st)) return false;
-    const waitMs = Math.max(0, Number(w.preSleepWaitMs) || 300000);
-    const now = Date.now();
-    if ((st.lastIncomingAt || 0) && now - st.lastIncomingAt >= waitMs) return false;
-    if (st.preSleepWaitSatisfiedAt && (!st.lastIncomingAt || st.lastIncomingAt <= st.preSleepWaitSatisfiedAt)) return false;
-    if (st.preSleepWaitObservedAt && (!st.lastIncomingAt || st.lastIncomingAt <= st.preSleepWaitObservedAt)) return false;
-    return true;
-  }
-
-  function ensureWakeableV2(st, opts = {}) {
-    if (!st || !st.wakeConfig) return;
-    const key = opts.key || st.key;
-    const wc = st.wakeConfig;
-    if (!wc.triggers || typeof wc.triggers !== 'object') wc.triggers = {};
-    const tr = wc.triggers;
-    tr.speakerIds = normalizeSpeakerIdsV2(tr.speakerIds);
-    const timed = !wc.infinite && wc.sleepUntil && Number.isFinite(Date.parse(wc.sleepUntil)) && Date.parse(wc.sleepUntil) > Date.now();
-    const wakeable = wc.mode === 'active' || tr.anyMessage || tr.atMention || tr.nameMention || tr.poke
-      || (Array.isArray(tr.keywords) && tr.keywords.length > 0) || tr.question || Number(tr.probability) > 0
-      || tr.speakerIds.length > 0 || timed;
-    if (!wakeable) {
-      if (st.sleepTimer) {
-        clearTimeout(st.sleepTimer);
-        st.sleepTimer = null;
-      }
-      st.wakeConfig = defaultWakeConfigV2(key);
-      if (!opts.skipSave) saveSocialV2State(key ? { key } : undefined);
-      if (key) setupSleepTimerV2(key);
-      log('[reserved2] 唤醒配置无任何触发条件，已重置为默认配置，避免永眠');
-    }
-  }
+  const {
+    fetchModelCatalog, resolveBotForMedia, refreshAllDefaultWakeConfigsV2,
+    preSleepWaitBlockedV2, ensureWakeableV2,
+  } = createModelCatalogAndWakeGuards({
+    getApi: () => api, getCfg: () => cfg, getSocialV2: () => socialV2,
+    getBot: () => bot, getWechatBot: () => wechatBot,
+    resolveSessionPlatform: (k) => resolveSessionPlatform(k),
+    isPrivateSessionKey, hasExplicitEndV2, normalizeSpeakerIdsV2, defaultWakeConfigV2,
+    refreshDefaultWakeConfigV2, saveSocialV2State: (...a) => saveSocialV2State(...a),
+    setupSleepTimerV2: (k) => setupSleepTimerV2(k), log,
+  });
 
   cfg.desktopPet = normalizeDesktopPetConfig(cfg.desktopPet);
   const desktopPetRuntime = createDesktopPetRuntime({
@@ -1173,10 +1077,25 @@ async function main() {
     },
     getOwnerIdentity: () => getOwnerInteropContext(),
     getCompanionContext: () => companionState?.getSnapshot?.() ?? null,
-    getRoleName: () => resolveSessionRole(DESKTOP_PET_SESSION_KEY) || readRoleState()?.role || '哈基米',
+    getRoleName: () => resolveSessionRole(DESKTOP_PET_SESSION_KEY) || '哈基米',
+    isChannelPersonaAligned: (sourceKey) => {
+      const petSig = resolveOwnerChannelPersonaSignature(DESKTOP_PET_SESSION_KEY, { resolveSessionRole, readRoleState, ownerContext });
+      const srcSig = resolveOwnerChannelPersonaSignature(sourceKey, { resolveSessionRole, readRoleState, ownerContext });
+      return !petSig || !srcSig || petSig === srcSig;
+    },
     fetchImpl: proxyAwareFetch,
     log,
   });
+  lateGetOwnerRoleFallbackContext = () => {
+    const ownerInfo = getOwnerInteropContext?.() || {};
+    return {
+      syncMemoryWithChat: cfg.desktopPet?.syncMemoryWithChat !== false,
+      followOwnerPrivateRole: cfg.desktopPet?.followOwnerPrivateRole !== false,
+      ownerQq: String(ownerInfo.ownerQq || cfg.ownerQQ || '').trim(),
+      ownerWechatId: String(ownerInfo.ownerWechatId || cfg.wechat?.ownerWechatId || '').trim(),
+      isMaskTarget: (k) => Boolean(ownerContext?.isTargetKey?.(k)),
+    };
+  };
   globalThis.__qqCatStopDesktopPet = () => { desktopPetRuntime.close(); globalThis.__qqCatStopFloatingPetSidecar?.(); };
 
   const ownerProactiveScheduler = createOwnerProactiveScheduler({
@@ -1185,7 +1104,7 @@ async function main() {
     getCurrentMode: () => currentMode,
     getDshReady: () => dshReady,
     isOnebotOnline: () => Boolean(onebotHealth.connected || bot?.isConnected),
-    isWechatOnline: () => Boolean(wechatHealth.connected || wechatBot?.isConnected),
+    isWechatOnline: () => Boolean(wechatHealth.connected || wechatBot?.isConnected || whaleWechatAdapter?.isOnline?.()),
     isOwnerQqSessionKey, isOwnerChatSessionKey, resolveOwnerWechatUid,
     proactiveTargetEnabled: (k) => proactiveTargetEnabled(k),
     getSocialV2State,
@@ -1227,16 +1146,9 @@ async function main() {
   } = socialV2Persistence;
 
   const socialV1Engine = createSocialV1Engine({
-    cfg, social, state, messageMediaStore, promptQueues,
-    getCurrentMode: () => currentMode,
-    getSelfNickname: () => selfNickname,
-    getSelfNickCandidates, mediaHintFor, randInt, boundedTimerDelay, currentRoleHint,
-    ensureSession: (k) => ensureSession(k),
-    deliverPrompt,
-    silentMarker: SILENT_MARKER,
-    spaceSplitHint: SPACE_SPLIT_HINT,
-    directionHintText: DIRECTION_HINT,
-    log,
+    cfg, social, state, messageMediaStore, promptQueues, getCurrentMode: () => currentMode, getSelfNickname: () => selfNickname,
+    getSelfNickCandidates, mediaHintFor, randInt, boundedTimerDelay, currentRoleHint, ensureSession: (k) => ensureSession(k),
+    deliverPrompt, ownerContext, silentMarker: SILENT_MARKER, spaceSplitHint: SPACE_SPLIT_HINT, directionHintText: DIRECTION_HINT, log,
   });
 
   const {
@@ -1249,16 +1161,40 @@ async function main() {
   syncV1SocialLoopForMode({ currentMode, socialEnabled: cfg.social?.enabled !== false, social, startSocialLoop });
 
   const {
-    replyInfoCache, assertGroupMember, resolveGroupMemberName, resolveReplyInfo,
-    resolveReplyTargetV2, isQuoteTargetSelf,
+    replyInfoCache, assertGroupMember, getCachedGroupMemberName, resolveGroupMemberName, rememberGroupMemberCard, listGroupMembersPublic,
+    resolveGroupMemberNamePublic, resolveReplyInfo, resolveReplyTargetV2, isQuoteTargetSelf, getQQGroupMemberIds, invalidateQQGroupMembers,
   } = createGroupMemberAndReplyResolver({
-    getBotForKey: (k) => getBotForKey(k),
-    segmentsToText, extractMediaFromSegments, rememberSeenForwardIds, log,
+    getSelfUserId: () => selfUserId,
+    getBotForKey: (k) => getBotForKey(k), segmentsToText, extractMediaFromSegments, rememberSeenForwardIds, log,
   });
+  function qzoneMembersForPrompt(key) {
+    if (!/^qq:group:[1-9]\d*$/.test(key) || !cfg.qzone?.enabled || !cfg.sharedMemory?.enabled || !cfg.sharedMemory?.injectGroupPublic || !sharedMemory.hasQzoneSightings?.()) return;
+    return getQQGroupMemberIds(key, { refresh: true });
+  }
+  getCachedGroupMemberNameRef = getCachedGroupMemberName;
+  const getGroupNameByKey = (sessionKey) => {
+    const parsed = parsePlatformKey(sessionKey);
+    if (!parsed || parsed.kind !== 'group') return '';
+    const targetPlatform = parsed.platform === 'wechat' ? 'wechat' : 'qq';
+    const groups = Array.isArray(memContactsCache?.groups) ? memContactsCache.groups : [];
+    const hit = groups.find((g) => {
+      if (!g) return false;
+      const gp = g.platform === 'wechat' ? 'wechat' : 'qq';
+      return gp === targetPlatform && String(g.group_id ?? g.id ?? '') === String(parsed.id);
+    });
+    const rawName = String(hit?.group_name ?? hit?.name ?? '').trim();
+    return targetPlatform === 'wechat' ? rawName.replace(/^\[微信\]\s*/, '').trim() : rawName;
+  };
+  extGroupReaders = {
+    name: resolveGroupMemberNamePublic,
+    list: listGroupMembersPublic,
+    identityLinks: async () => (getResolvedIdentityLinks({ includeUnresolved: false }) || []).map((l) => ({ qq: String(l?.qq || ''), wechat: String(l?.wechat || '') })).filter((l) => l.qq || l.wechat),
+    publicContacts: async (plat) => ([...(Array.isArray(memContactsCache?.friends) ? memContactsCache.friends : []), ...(Array.isArray(state?.contacts?.friends) ? state.contacts.friends : [])]).filter((f) => f && (!plat || (f.platform === 'wechat' ? 'wechat' : 'qq') === plat)).map((f) => ({ userId: String(f.id ?? f.user_id ?? '').trim(), platform: f.platform === 'wechat' ? 'wechat' : 'qq', nickname: String(f.nickname || f.name || '').replace(/^\[微信\]\s*/, '').trim() })).filter((f) => f.userId),
+  };
 
   const {
-    appendSocialV2PokeImpl, recordSentMessagesV2, hasAtAllWithoutExplicitSelf, isGroupMutedNow,
-    markGroupMuted, handleGroupBanNotice, handleGroupIncreaseNotice, readThroughSeqV2,
+    appendSocialV2PokeImpl, recordSentMessagesV2, recordExtensionHistoryV2, hasAtAllWithoutExplicitSelf, isGroupMutedNow,
+    markGroupMuted, handleGroupBanNotice, handleGroupIncreaseNotice, handleGroupDecreaseNotice, readThroughSeqV2,
     noteModelMessagesV2, requestedReadThroughSeqV2, acknowledgeMessagesV2, wakeReasonSeq,
     findV2MessageBySeq, buildTimeSenseLine, warmIncomingMediaForWake, preCacheWakeSnapshotImages, buildWakeSnapshotV2,
     replyTimingV2, selfIdentityTextV2,
@@ -1269,16 +1205,19 @@ async function main() {
     getSocialV2: () => socialV2,
     getSelfUserId: () => selfUserId,
     getSelfDisplayName: () => selfDisplayName,
+    getWechatSelfName: () => String(wechatHealth?.nickname || cfg.wechat?.selfName || '').trim(),
+    getCachedSelfGroupCard: (k) => getCachedGroupMemberName(k, selfUserId),
+    getGroupNameByKey,
     getBot: () => bot,
     getBotForKey: (k) => getBotForKey(k),
     getJoinRequestManager: () => joinRequestManager,
-    wechatHealth, sqliteMemory, semanticAux, companionState, extensionManager, factCheckStore,
+    wechatHealth, sqliteMemory, semanticAux, companionState, extensionManager, factCheckStore, trpgStore,
     pendingFactCheckByKey, groupWelcomeTracker, parsePlatformKey, isGroupSessionKey, convKey,
     canonicalV2Key, allowed, modeAllowed, shouldBlockSilentReply, getSocialV2State, recordSlangUsedOnSendV2,
     saveSocialV2State, isOwnerQqSessionKey, isOwnerChatSessionKey, onOwnerPrivateIncomingV2, onOwnerPrivateSentV2,
     onOwnerCrossChannelBubble: (k, dir, txt) => {
-      if (isOwnerQqSessionKey(k)) desktopPetRuntime?.notifyCrossChannelOwnerMessage?.({ channel: 'qq', direction: dir, text: txt });
-      else if (isOwnerWechatSessionKey(k)) desktopPetRuntime?.notifyCrossChannelOwnerMessage?.({ channel: 'wechat', direction: dir, text: txt });
+      if (isOwnerQqSessionKey(k)) desktopPetRuntime?.notifyCrossChannelOwnerMessage?.({ channel: 'qq', sourceKey: k, direction: dir, text: txt });
+      else if (isOwnerWechatSessionKey(k)) desktopPetRuntime?.notifyCrossChannelOwnerMessage?.({ channel: 'wechat', sourceKey: k, direction: dir, text: txt });
     },
     recordSmartChimeReply, redactKnownTokensOnly, resolveSessionRole,
     clearSocialV2Timers: (k) => clearSocialV2Timers(k),
@@ -1296,17 +1235,15 @@ async function main() {
       if (resolveSessionWakeOverrideV2(key)?.preset === 'at_only') return;
       return true;
     },
+    ownerContext,
     appendActivity, log,
   });
 
-  const {
-    readFeedbackEntries, appendFeedbackEntry, readToolLog, appendToolLog, sanitizeToolArgs,
-  } = createAuditAndToolLogManager({
-    feedbackFile: FEEDBACK_FILE,
-    toolLogFile: TOOL_LOG_FILE,
+  const { readFeedbackEntries, appendFeedbackEntry, readToolLog, appendToolLog, sanitizeToolArgs } = createAuditAndToolLogManager({
+    feedbackFile: FEEDBACK_FILE, toolLogFile: TOOL_LOG_FILE,
     readJsonSafe, atomicWriteJson, createCappedLogger, redactSensitiveText, log,
   });
-
+  const stickerVectorIndex = stickerVectorIndexRef = createStickerVectorIndex({ stateDir: STATE_DIR, getCfg: () => cfg, semanticAux, log });
   const {
     appendSocialV2Message, appendSocialV2Poke, evaluateWakeTriggerV2, buildV2TargetTokenHeader,
     buildCarryoverDigestV2, compressPrivateSessionSummaryV2, buildWakePromptV2, buildWakeReminderPromptV2,
@@ -1314,15 +1251,17 @@ async function main() {
     isDirectedWakeReason, isTimerWakeReason, extendPendingMessageMergeV2, scheduleWakeV2,
     replayPendingWakeReasonsV2, setupSleepTimerV2, cancelProactiveCheckV2,
     proactiveTargetEnabled, syncProactiveTimersV2, scheduleProactiveCheckV2,
+    runFriendProactiveCheckNowV2,
     clearSocialV2Timers, clearAllSocialV2Timers,
   } = createWakePromptAndScheduler({
-    STATE_DIR, TURN_BUSY_LEASE_MS, MAX_SEEN_MESSAGE_IDS, cfg, socialV2, sqliteMemory, runtimeDb, observeIncomingSlangReactionV2,
+    qzoneMembersForPrompt,
+    api, STATE_DIR, TURN_BUSY_LEASE_MS, MAX_SEEN_MESSAGE_IDS, cfg, socialV2, sqliteMemory, runtimeDb, observeIncomingSlangReactionV2,
     sharedMemory, refImageStore, companionState, agyDailySchedule, groupStyleManager,
-    ncmTogether, semanticAux, extensionManager, ownerProactiveScheduler, seenMessageIds,
-    selfRefShownSessions, activeTurnReadOnlyLeases, hostLookupUsedKeys, activeWaits, ACTIVE_WAIT_LEASE_MS, pendingFactCheckByKey, sessionRegistry,
+    ncmTogether, semanticAux, stickerVectorIndex, extensionManager, ownerProactiveScheduler, seenMessageIds,
+    selfRefShownSessions, activeTurnReadOnlyLeases, hostLookupUsedKeys, activeWaits, ACTIVE_WAIT_LEASE_MS, pendingFactCheckByKey, pendingIdiomByKey, sessionRegistry,
     pendingNcmEventByKey, pendingWakeKeys, wakeConfigUpdatedKeys, markReadCalledKeys,
     wakeConfigMissCount, messageMediaStore, promptQueues, v2TurnStartAt, collectors,
-    turnLeaseNoted,
+    turnLeaseNoted, botPermissions,
     getState: () => state,
     getCurrentMode: () => currentMode,
     getSelfUserId: () => selfUserId,
@@ -1330,8 +1269,8 @@ async function main() {
     canonicalV2Key, allowed, isOwnerQqSessionKey, isOwnerChatSessionKey, isOwnerPrivateSessionKey, isOwnerUser, resolveLinkedPeer, getOwnerInteropContext, getSocialV2State, saveSocialV2State,
     rememberSeenForwardIds, onOwnerPrivateIncomingV2,
     onOwnerCrossChannelBubble: (k, dir, txt) => {
-      if (isOwnerQqSessionKey(k)) desktopPetRuntime?.notifyCrossChannelOwnerMessage?.({ channel: 'qq', direction: dir, text: txt });
-      else if (isOwnerWechatSessionKey(k)) desktopPetRuntime?.notifyCrossChannelOwnerMessage?.({ channel: 'wechat', direction: dir, text: txt });
+      if (isOwnerQqSessionKey(k)) desktopPetRuntime?.notifyCrossChannelOwnerMessage?.({ channel: 'qq', sourceKey: k, direction: dir, text: txt });
+      else if (isOwnerWechatSessionKey(k)) desktopPetRuntime?.notifyCrossChannelOwnerMessage?.({ channel: 'wechat', sourceKey: k, direction: dir, text: txt });
     },
     appendSocialV2PokeImpl, isGroupMutedNow,
     hasAtAllWithoutExplicitSelf, resolveSessionWakeOverrideV2, getSelfNickCandidates,
@@ -1349,11 +1288,12 @@ async function main() {
       && !sendChains.has(sendChainKey(key)) && !pendingSendToolCalls.get(state.sessions[key])?.size
       && api.isIdleFixedBackendSession(state.sessions[key]),
     prewarmWakeInputs,
+    ownerContext,
     prewarmSessionForWake: (targetKey) => {
       if (!isAgyBackend || !dshReady || cfg.socialV2?.fastPath?.debouncePrewarm === false) return;
       void (async () => {
         try {
-          const sid = state.sessions[targetKey] || await ensureSession(targetKey);
+          const sid = await ensureSession(targetKey);
           if (sid && typeof api.prewarmSessionForUpcomingTurn === 'function') {
             api.prewarmSessionForUpcomingTurn(sid, { reason: 'debounce_prewarm' });
           }
@@ -1399,31 +1339,25 @@ async function main() {
     ensureChatModel: (...a) => ensureChatModel(...a),
     v2ToolEnabled, resolveSessionRole, roleForWake, currentRoleHint, selfIdentityTextV2,
     noteReceiveHealth: (...a) => noteReceiveHealth(...a),
+    activeTurnReadOnlyLeases, canonicalV2Key,
+    ownerContext,
     appendActivity, log,
   });
 
   const {
     resolveSessionPlatform, isWechatKey, getBotForKey, resolveWechatLauncherConfig,
     wechatHealthSnapshot, noteUpstreamPacket, noteReceiveHealth, applyContactsSnapshotImpl,
-    seedContactsCacheFromDiskImpl, dismissFriendProfile, undismissFriendProfile,
+    seedContactsCacheFromDiskImpl, getContactsCacheControls, setContactsCachePaused, dismissFriendProfile, undismissFriendProfile,
     getMemContactsCached, ensureMissingGroupNames, resolveSessionDisplayMetaImpl,
     buildLiveSessionDisplayPayloadImpl, getBiliShareCandidates, auditAndSend, ensureChatModel,
     ensureSession, attachWechatBotDispatch,
   } = createContactsAndSessionRunner({
     ROOT, CODE_ROOT, STATE_DIR, CONTACTS_CACHE_FILE, WECHAT_ID_MAP_FILE, DSH_CONTROL_TIMEOUT_MS,
     BOUND_SESSION_ID_RE,
-    getCfg: () => cfg,
-    getState: () => state,
-    getApi: () => api,
-    getBot: () => bot,
-    getWechatBot: () => wechatBot,
-    getWechatLauncher: () => wechatLauncher,
-    getConsoleServerRef: () => consoleServerRef,
-    getCurrentMode: () => currentMode,
-    getDshPresetIds: () => dshPresetIds,
-    getSessionEpoch: () => sessionEpoch,
-    getModelSelectionEpoch: () => modelSelectionEpoch,
-    getSocialV2: () => socialV2,
+    getCfg: () => cfg, getState: () => state, getApi: () => api, getBot: () => bot, getWechatBot: () => wechatBot,
+    getWechatLauncher: () => wechatLauncher, getWhaleWechatAdapter: () => whaleWechatAdapter, getConsoleServerRef: () => consoleServerRef,
+    getCurrentMode: () => currentMode, getDshPresetIds: () => dshPresetIds, getSessionEpoch: () => sessionEpoch,
+    getModelSelectionEpoch: () => modelSelectionEpoch, getSocialV2: () => socialV2,
     sqliteMemory, reverse, sessionPromises, modelAppliedSessions, sessionTransportMap,
     qqEntityIds, wechatEntityIds, wechatHealth, onebotHealth, memContactsCache, readJsonSafe,
     atomicWriteJson, withTimeout, encodeSelfKey, modePreset, sessionPolicy,
@@ -1443,155 +1377,55 @@ async function main() {
     return seedContactsCacheFromDiskImpl();
   }
 
-  function startConsoleServer() {
-    const port = cfg.consolePort ?? 3100;
-    const configuredToken = String(cfg.consoleToken ?? '').trim();
-    const tokenValid = configuredToken.length >= 16 && configuredToken.length <= 128 && /^[A-Za-z0-9_-]+$/.test(configuredToken);
-    let consoleToken = tokenValid ? configuredToken : loadOrCreateConsoleToken();
-    const desktopOwnerToken = loadOrCreateDesktopOwnerToken();
-    rememberProtectedCredential(consoleToken);
-    rememberProtectedCredential(desktopOwnerToken);
-    if (!consoleToken) throw new Error('控制台令牌为空：拒绝以无鉴权方式启动控制台 API');
-    if (!tokenValid && configuredToken) log('控制台 config.consoleToken 长度/字符不合法，已忽略并回退到自动生成令牌');
-    if (!configuredToken) log('控制台未配置 consoleToken，已自动生成并保存到 state/console-token');
+  whaleWechatAdapter = createWhaleWeChatBridgeInstance({
+    STATE_DIR, getCfg: () => cfg, getCurrentMode: () => currentMode, getDshReady: () => dshReady,
+    getIsAgyBackend: () => isAgyBackend, getApi: () => api, getSocialV2: () => socialV2,
+    getSocialV2State, saveSocialV2State, sqliteMemory, sharedMemory, companionState, agyDailySchedule,
+    silenceJudge, reminderStore, trpgStore, repeatChain, resolveSessionWakeOverride: resolveSessionWakeOverrideV2, extensionManager, wechatHealth, wechatEntityIds, sessionTransportMap, memContactsCache,
+    applyContactsSnapshot, allowed, isOwnerUser, isOwnerWechatSessionKey, getOwnerInteropContext,
+    desktopPetRuntime, resolveSessionRole, readRoleState, writeRoleState, readRoleContent, roleFilePath,
+    sanitizeRoleName, getRoleInjectMaxChars: () => roleInjectMaxChars, genericChannelLocks, genericWakeCounter,
+    learnerSessions, learnerCollectors, waitLearnerTurn: (...a) => waitLearnerTurn(...a),
+    ensureChatModel: (...a) => ensureChatModel(...a), getStickerImageData, readStickerImageBuffer,
+    getVisibleStickerEntries, getStickerEntries: () => stickerEntries,
+    confirmedSlangListV2: (...a) => confirmedSlangListV2(...a),
+    toModelMedia, semanticAux, sanitizeDisplayName,
+    sanitizeUntrustedText, hasKnownTokenFragment, redactKnownTokensOnly, rememberProtectedCredential,
+    seenForwardIds, rememberSelfSentMessageId,
+    appendActivity, log,
+  });
+  globalThis.__qqCatStopWhaleWechat = () => whaleWechatAdapter?.stopAll?.();
 
-    const {
-      tokenEq, agentTokenOk, hasActiveNonOwnerCatTurn,
-    } = createConsoleAuthAndTurnGuards({
-      findSocialV2StateReadOnly, reverse,
-      getState: () => state,
-      hasActiveSemanticAuxTurns, v2TurnStartAt, learnerCollectors, biliRuntime,
-      isOwnerChatSessionKey, isOwnerBiliSessionKey,
-    });
-    function resolveSessionDisplayMeta(key, contacts = memContactsCache, overviewCacheRef = null) { return resolveSessionDisplayMetaImpl(key, contacts, overviewCacheRef); }
-    function buildLiveSessionDisplayPayload(rawStatus, history = [], contacts = memContactsCache) { return buildLiveSessionDisplayPayloadImpl(rawStatus, history, contacts); }
-    const adminOnlyV2Paths = ADMIN_ONLY_V2_PATHS;
-    const tokenlessAgentAllowedPrefixes = TOKENLESS_AGENT_ALLOWED_PREFIXES;
-    const chatWithDesktopPet = createDesktopPetChatRunner({
-      stateDir: STATE_DIR,
-      getCfg: () => cfg,
-      getDshReady: () => dshReady,
-      getIsAgyBackend: () => isAgyBackend,
-      getApi: () => api,
-      getSocialV2: () => socialV2,
-      getSocialV2State, saveSocialV2State, sqliteMemory, sharedMemory, companionState, agyDailySchedule,
-      genericChannelLocks, learnerSessions, learnerCollectors,
-      waitLearnerTurn: (...a) => waitLearnerTurn(...a),
-      ensureChatModel: (...a) => ensureChatModel(...a),
-      currentRoleHintV2: (...a) => currentRoleHintV2(...a),
-      resolveSessionRole, readRoleState,
-      getSelfUserId: () => selfUserId,
-      getSelfDisplayName: () => selfDisplayName,
+  function startConsoleServer() {
+    return launchBridgeConsoleServer({
+      cfg, STATE_DIR, loadOrCreateConsoleToken, loadOrCreateDesktopOwnerToken, rememberProtectedCredential,
+      findSocialV2StateReadOnly, reverse, getState: () => state, hasActiveSemanticAuxTurns, v2TurnStartAt,
+      learnerCollectors, biliRuntime, isOwnerChatSessionKey, isOwnerBiliSessionKey, memContactsCache,
+      resolveSessionDisplayMetaImpl, buildLiveSessionDisplayPayloadImpl, getDshReady: () => dshReady,
+      getIsAgyBackend: () => isAgyBackend, getApi: () => api, getSocialV2: () => socialV2,
+      ownerContext, getSocialV2State, saveSocialV2State, sqliteMemory, sharedMemory, companionState, agyDailySchedule,
+      genericChannelLocks, learnerSessions, waitLearnerTurn: (...a) => waitLearnerTurn(...a),
+      ensureChatModel: (...a) => ensureChatModel(...a), currentRoleHintV2: (...a) => currentRoleHintV2(...a),
+      resolveSessionRole, readRoleState, getSelfUserId: () => selfUserId, getSelfDisplayName: () => selfDisplayName,
       allowed, isOwnerPrivateSessionKey, getOwnerInteropContext, sanitizeUntrustedText, redactKnownTokensOnly,
       appendActivity, log,
-    });
-
-    return startConsoleServerRuntime({
-      PLUGIN_VERSION, ROOT, CODE_ROOT, STATE_DIR, USER_STICKERS_DIR, BUILTIN_STICKERS_DIR,
-      ACTIVE_WAIT_LEASE_MS, ACTIVITY_LOG, CONVERSATION_TOKENS, DSH_CONTROL_TIMEOUT_MS,
-      FEEDBACK_FILE, KNOWN_AGENT_TOKENS, MAX_MEDIA_COUNT, MAX_MEDIA_PIXELS, PRESET_BACKUP_DIR,
-      PRESET_NAMES, ROLE_CONTENT_MAX_BYTES, ROLE_NAME_MAX, ROLE_SNAPSHOTS_DIR, SOCIAL_V2_FILE,
-      TOOL_LOG_FILE, VALID_MODES, VoiceRateLimitError, WAKE_TRIGGER_KEYS, EDGE_TTS_VOICES,
-      DOUBAO_TTS_VOICES, GOOGLECLOUD_TTS_VOICES, DEFAULT_TTS_CONFIG, SENSITIVE_RE,
-      port, tokenEq, agentTokenOk, desktopOwnerToken,
-      getConsoleToken: () => consoleToken, setConsoleToken: (v) => { consoleToken = v; },
-      hasActiveNonOwnerCatTurn, resolveSessionDisplayMeta, buildLiveSessionDisplayPayload,
-      adminOnlyV2Paths, tokenlessAgentAllowedPrefixes, remoteTaskRunner, joinRequestManager, sessionRegistry,
-      desktopPetRuntime, chatWithDesktopPet, resolveSelfAvatarPath,
-      isBlockedAvatarUid: (uid) => { if (isVirtualSystemUid(uid)) return true; return false; },
-      guardResponseAlive: (res) => { if (res.headersSent || res.writableEnded || res.destroyed) return; return true; },
-      markConnectionClose: (res) => { res.setHeader('Connection', 'close'); },
-      probeExistingBridgePort: (port, cb) => http.get(`http://127.0.0.1:${port}/api/status`, { timeout: 1200 }, cb),
-      fetchImpl: proxyAwareFetch, proxyAwareFetch, createBridgeRouter, handleConsoleDoctorRoutes,
-      evaluateScopedMcpAccess, probeFfmpegExecutable, renderConsoleAuthHtml, getConsoleAssetVer, isVirtualSystemFriend,
-      getCfg: () => cfg, getState: () => state, setState: (v) => { state = v; }, getStateWritable,
-      getStateDirHardened: () => stateDirHardened, setStateDirHardened: (v) => { stateDirHardened = v; },
-      getApi: () => api, getIsAgyBackend: () => isAgyBackend,
-      getBot: () => bot, getWechatBot: () => wechatBot, getWechatLauncher: () => wechatLauncher,
-      wechatHealth, onebotHealth,
-      getDshReady: () => dshReady, setDshReady: (v) => { dshReady = v; },
-      getCurrentMode: () => currentMode, setCurrentMode: (v) => { currentMode = v; },
-      getLastMode, setLastMode,
-      getClosedAgentPreset: () => closedAgentPreset, setClosedAgentPreset: (v) => { closedAgentPreset = v; },
-      getSessionEpoch: () => sessionEpoch, setSessionEpoch: (v) => { sessionEpoch = v; },
-      getModelSelectionEpoch: () => modelSelectionEpoch, setModelSelectionEpoch: (v) => { modelSelectionEpoch = v; },
-      getRoleInjectMaxChars: () => roleInjectMaxChars, setRoleInjectMaxChars: (v) => { roleInjectMaxChars = v; },
-      getSelfDisplayName: () => selfDisplayName, setSelfDisplayName: (v) => { selfDisplayName = v; },
-      getSelfNickname: () => selfNickname, setSelfNickname: (v) => { selfNickname = v; },
-      getSelfUserId: () => selfUserId, setSelfUserId: (v) => { selfUserId = v; },
-      getStickerEntries: () => stickerEntries, setStickerEntries: (v) => { stickerEntries = Array.isArray(v) ? v : []; },
-      getStickerStoreWritable: () => stickerStoreWritable, setStickerStoreWritable: (v) => { stickerStoreWritable = v; },
-      getStickerSyncedAt, setStickerSyncedAt,
-      getSlangEntries: () => slangEntries, setSlangEntries: (v) => { slangEntries = v; },
-      getSlangStoreWritable: () => slangStoreWritable, setSlangStoreWritable: (v) => { slangStoreWritable = v; },
-      getInitialPromptsWritable, setInitialPromptsWritable,
-      getPending: () => pending, setPending: (v) => { pending = v; },
-      setConsoleServerRef: (s) => { consoleServerRef = s; },
-      social, socialV2, biliRuntime, activeWaits, sessionTransportMap, qqEntityIds, wechatEntityIds,
-      collectors, feedbackTimes, forwardMediaRefs, initialPrompts, markReadCalledKeys, memContactsCache,
-      messageMediaStore, modelAppliedSessions, pendingCarryoverReasons, pendingSendToolCalls,
-      pendingWakeKeys, activeTurnReadOnlyLeases, queued, queuedHintAt, reverse, seenForwardIds,
-      sendToolSucceededSessions, sessionModels, sessionPromises, slangExtractionCooldowns,
-      slangResearchingIds, slangSubmitTimes, slangWindows, toolCallNames, turnLeaseNoted,
-      v2TurnStartAt, wakeConfigMissCount, wakeConfigUpdatedKeys, selfRefShownSessions,
-      botPermissions, silenceJudge, sqliteMemory, semanticAux, sharedMemory, genericAdapter,
-      biliClient, BiliAuthError, companionState, agyDailySchedule, groupStyleManager,
-      douyinCdp, douyinWatch, qzoneClient, runAutonomousQzonePost, syncQzoneAutoScheduler, tokenLedger, runtimeDb, slowWorkerPool, elasticRollover,
-      promptAudit, runtimeMetrics, onebotLauncher, priceTable, extensionManager, extensionMarket, refImageStore,
-      trpgStore, factCheckStore, reminderStore, musicClient, ncmTogether, autoHealWatchdog,
-      drainSlowRuntimeQueue, readConfigObject, atomicWriteJson, atomicWriteText, readJsonSafe,
-      normalizeSemanticAuxConfig, maskSemanticAuxConfig, runSleepWithSemantic, embedSingleFactQuietly,
-      currentEmbeddingModelLabel, getMemContactsCached, dismissFriendProfile, undismissFriendProfile,
-      sanitizeDisplayName, normalizeSharedMemoryConfig, normalizeGenericChannelConfig,
-      getAllowedBiliMids, isOwnerBiliSessionKey, isOwnerQqSessionKey, isOwnerWechatSessionKey, isOwnerChatSessionKey, isOwnerPrivateSessionKey, isOwnerUser, resolveOwnerWechatUid, getResolvedIdentityLinks, resolveLinkedPeer, sendToQQ, canonicalV2Key,
-      normalizeBiliConfig, parseRoamShareTargets, normalizeCompanionConfig, normalizeGroupStyleConfig,
-      getGroupRecentMessagesForStyle, getBiliShareCandidates, isSessionAllowedInCurrentMode,
-      normalizeDouyinConfig, scheduleBiliWatch, triggerBiliRoamShare, resolveBiliStickerFilePath,
-      rememberProtectedCredential, hasKnownTokenFragment, redactSensitiveText, redactKnownTokensOnly, onebotHealthSnapshot,
-      wechatHealthSnapshot, isAgyEngineReady, getLocalVersionInfo, getInstalledPluginDir,
-      checkPluginUpdate, performOnlineUpdate, discoverClientLanguageServer, callClientLsRpc,
-      saveState, saveSocialV2State, syncStickerLibrary, scanLocalStickerEntries, saveStickerStoreSafe,
-      readStickerImageBuffer, getSelfAvatarThumbForSession, releaseLock, spawnDetached,
-      appendActivity, readActivityTail, log, acknowledgeMessagesV2, agyEffortOptions, allowSlangSubmit,
-      allowed, appendFeedbackEntry, appendMemoryV2, applyContactsSnapshot, applyRoleInjectLimit,
-      applyStickerNoteV2, assertGroupMember, backupPresetFile, invalidateRolePresetCache, resolveWechatLauncherConfig,
-      normalizeWechatConfig, isWechatKey, getBotForKey, resolveSessionPlatform, parsePlatformKey,
-      makePlatformKey, contactCompositeKey, isGroupSessionKey, isPrivateSessionKey,
-      buildV2TargetTokenHeader, isCliProcessIdentityBound, cancelAllSocialTimers, cancelPendingEntry, cancelProactiveCheckV2,
-      cancelReplyCheckV2, cancelSocialTimers, captureSendGuard, catAgentsMdPath, checkDsh,
-      cleanupSocialForModeChange, clearAllPendingWakeLeases, disarmPendingWakeLease, resetSendChain,
-      clearAllSocialV2Timers, clearSocialV2Timers, collectStickerV2, computeGapsV2, computeWakeSafetyV2,
-      confirmedSlangListV2, currentRoleHint, currentRoleHintV2, deliverPrompt, dispatchBiliWakePrompt,
-      drainAllPromptQueues, drainPromptQueue, ensureMissingGroupNames, ensureSession, ensureWakeableV2,
-      enterActive, escapeCqText, fetchMediaData, fetchModelCatalog, fetchOneBotAvBuffer,
-      findCjkSpaceWarning, findMessageMedia, findSplitBoundaryWarning, flushSummaries, forgetAgentToken,
-      forgetDeliveryCursor, formatMemoryV2, formatParticipationV2, resolveSessionPromptHintsV2,
-      resolveSessionWakeOverrideV2, applySessionWakeOverrideNowV2, defaultWakeConfigV2, forwardMediaKey,
-      getSocialV2State, getStickerImageData, hardenStateDirAcl, initialPromptMaxChars,
-      invalidateSlangLearnerSession, isSelfSentMessageId, isSleepingConfigV2, knownPresetName,
-      leaveActive, listPresetBackups, maybeQueueSlangResearch, modeAllowed, normalizeModeInput,
-      normalizeOwnerQQ, normalizeReasoningEffort, normalizeSpeakerIdsV2, noteModelMessagesV2,
-      pickWakeTriggersV2, preSleepWaitBlockedV2, presetPromptWarnings, presetStatus, publicSlangEntry,
-      queueSlangTask, readFeedbackEntries, readPresetPromptText, readRoleContent, readRoleState,
-      readThroughSeqV2, readToolLog, reconcileSessionPolicies, recordSentMessagesV2,
-      refreshAllDefaultWakeConfigsV2, rememberForwardMedia, replyTimingV2, requestedReadThroughSeqV2,
-      resolveReplyInfo, resolveReplyTargetV2, resolveSelfAvatarPath, resolveVoicePathForOperator,
-      resolveVoicePathForV2, roleFilePath, roleForWake, roleSummaries, roleWarnings,
-      runSlangExtraction, runSlangResearch, safeResolveAgyBinary, sanitizeRoleName, saveSlangStore,
-      scheduleProactiveCheckV2, scheduleReplyCheckV2, seedContactsCacheFromDisk, selfIdentityTextV2,
-      sendGeneratedImageV2, sendMessagesV2, sendSelfImageV2, sendStickerV2, sendVoiceForV2,
-      speakVoiceV2, normalizeTtsConfig, maskTtsConfig, synthesizeSpeech, triggerReminderNow,
-      shareMusicCardV2, sendVoiceV2, sendWakePromptV2, syncProactiveTimersV2,
-      getOwnerProactiveStatusV2, scheduleOwnerProactiveV2, runOwnerProactiveCheckNowV2,
-      enterOwnerSleepModeV2, cancelOwnerSleepModeV2, wakeResetOwnerProactiveV2,
-      createOwnerEventAlarmV2, cancelOwnerEventAlarmV2, adjustOwnerSlotByBotV2,
-      clearOwnerProactiveLogsV2, onOwnerRawSleepTagV2, normalizeOwnerProactiveSchedule,
-      stripHiddenProactiveTags, sendWebImageV2, resolveSessionRole, setSessionRoleOverride,
-      setInitialPrompt, setStickerRemarkV2, setupSleepTimerV2, shouldBlockSilentReply, sleep,
-      stickerEnabled, commitStickerEntries, getVisibleStickerEntries, stopRetiredSessionWork,
-      suggestQuietMsV2, toModelMedia, unquoteJsonString, unwrap, v2ToolEnabled, validateRoleContent,
-      validateRoleName, verifyVoiceMessageSent, voiceBudgetCheck, voiceBudgetCommit, voiceCfg,
-      voiceLibrary, withTimeout, writeRoleContent, writeRoleState,
+      runtimeParams: {
+        PLUGIN_VERSION, ROOT, CODE_ROOT, STATE_DIR, USER_STICKERS_DIR, BUILTIN_STICKERS_DIR, ACTIVE_WAIT_LEASE_MS, ACTIVITY_LOG, CONVERSATION_TOKENS, DSH_CONTROL_TIMEOUT_MS, FEEDBACK_FILE, KNOWN_AGENT_TOKENS, MAX_MEDIA_COUNT, MAX_MEDIA_PIXELS, PRESET_BACKUP_DIR, PRESET_NAMES, ROLE_CONTENT_MAX_BYTES, ROLE_NAME_MAX, ROLE_SNAPSHOTS_DIR, SOCIAL_V2_FILE, TOOL_LOG_FILE, VALID_MODES, VoiceRateLimitError, WAKE_TRIGGER_KEYS, EDGE_TTS_VOICES, DOUBAO_TTS_VOICES, GOOGLECLOUD_TTS_VOICES, DEFAULT_TTS_CONFIG, SENSITIVE_RE,
+        remoteTaskRunner, joinRequestManager, sessionRegistry, desktopPetRuntime, resolveSelfAvatarPath, genericChannelLocks, learnerSessions, learnerCollectors, waitLearnerTurn: (...a) => waitLearnerTurn(...a), ensureChatModel: (...a) => ensureChatModel(...a), fetchImpl: proxyAwareFetch, proxyAwareFetch, createBridgeRouter, handleConsoleDoctorRoutes, evaluateScopedMcpAccess, probeFfmpegExecutable, renderConsoleAuthHtml, getConsoleAssetVer,
+        getCfg: () => cfg, getState: () => state, setState: (v) => { state = v; }, getStateWritable, getStateDirHardened: () => stateDirHardened, setStateDirHardened: (v) => { stateDirHardened = v; }, getApi: () => api, getIsAgyBackend: () => isAgyBackend, getBot: () => bot, getWechatBot: () => wechatBot, getWechatLauncher: () => wechatLauncher, wechatHealth, onebotHealth, getDshReady: () => dshReady, setDshReady: (v) => { dshReady = v; }, getCurrentMode: () => currentMode, setCurrentMode: (v) => { currentMode = v; }, getLastMode, setLastMode,
+        getClosedAgentPreset: () => closedAgentPreset, setClosedAgentPreset: (v) => { closedAgentPreset = v; }, getSessionEpoch: () => sessionEpoch, setSessionEpoch: (v) => { sessionEpoch = v; }, getModelSelectionEpoch: () => modelSelectionEpoch, setModelSelectionEpoch: (v) => { modelSelectionEpoch = v; }, getRoleInjectMaxChars: () => roleInjectMaxChars, setRoleInjectMaxChars: (v) => { roleInjectMaxChars = v; }, getSelfDisplayName: () => selfDisplayName, setSelfDisplayName: (v) => { selfDisplayName = v; }, getSelfNickname: () => selfNickname, setSelfNickname: (v) => { selfNickname = v; }, getSelfUserId: () => selfUserId, setSelfUserId: (v) => { selfUserId = v; },
+        getStickerEntries: () => stickerEntries, setStickerEntries: (v) => { stickerEntries = Array.isArray(v) ? v : []; }, getStickerStoreWritable: () => stickerStoreWritable, setStickerStoreWritable: (v) => { stickerStoreWritable = v; }, getStickerSyncedAt, setStickerSyncedAt, getSlangEntries: () => slangEntries, setSlangEntries: (v) => { slangEntries = v; }, getSlangStoreWritable: () => slangStoreWritable, setSlangStoreWritable: (v) => { slangStoreWritable = v; }, getInitialPromptsWritable, setInitialPromptsWritable, getPending: () => pending, setPending: (v) => { pending = v; }, setConsoleServerRef: (s) => { consoleServerRef = s; },
+        social, socialV2, biliRuntime, activeWaits, sessionTransportMap, qqEntityIds, wechatEntityIds, collectors, feedbackTimes, forwardMediaRefs, initialPrompts, markReadCalledKeys, memContactsCache, messageMediaStore, modelAppliedSessions, pendingCarryoverReasons, pendingSendToolCalls, pendingWakeKeys, activeTurnReadOnlyLeases, queued, queuedHintAt, reverse, seenForwardIds, sendToolSucceededSessions, sessionModels, sessionPromises, slangExtractionCooldowns, slangResearchingIds, slangSubmitTimes, slangWindows, toolCallNames, turnLeaseNoted, v2TurnStartAt, wakeConfigMissCount, wakeConfigUpdatedKeys, selfRefShownSessions,
+        ownerContext, botPermissions, silenceJudge, sqliteMemory, semanticAux, sharedMemory, genericAdapter, whaleWechatAdapter, biliClient, BiliAuthError, companionState, agyDailySchedule, groupStyleManager, douyinCdp, douyinWatch, qzoneClient, runAutonomousQzonePost, resolveDynamicQzoneImages, syncQzoneAutoScheduler, tokenLedger, runtimeDb, slowWorkerPool, elasticRollover, promptAudit, runtimeMetrics, onebotLauncher, priceTable, extensionManager, extensionMarket, refImageStore, trpgStore, factCheckStore, idiomHistoryStore, reminderStore, musicClient, ncmTogether, autoHealWatchdog,
+        drainSlowRuntimeQueue, readConfigObject, atomicWriteJson, atomicWriteText, readJsonSafe, normalizeSemanticAuxConfig, maskSemanticAuxConfig, runSleepWithSemantic, embedSingleFactQuietly, currentEmbeddingModelLabel, getMemContactsCached, getContactsCacheControls, setContactsCachePaused, dismissFriendProfile, undismissFriendProfile, sanitizeDisplayName, normalizeSharedMemoryConfig, normalizeGenericChannelConfig, getAllowedBiliMids, isOwnerBiliSessionKey, isOwnerQqSessionKey, isOwnerWechatSessionKey, isOwnerChatSessionKey, isOwnerPrivateSessionKey, isOwnerUser, resolveWechatUid, resolveOwnerWechatUid, getResolvedIdentityLinks, resolveLinkedPeer, sendToQQ, canonicalV2Key,
+        normalizeBiliConfig, parseRoamShareTargets, normalizeCompanionConfig, normalizeGroupStyleConfig, getGroupRecentMessagesForStyle, getBiliShareCandidates, isSessionAllowedInCurrentMode, normalizeDouyinConfig, scheduleBiliWatch, triggerBiliRoamShare, resolveBiliStickerFilePath, rememberProtectedCredential, hasKnownTokenFragment, redactSensitiveText, redactKnownTokensOnly, onebotHealthSnapshot, wechatHealthSnapshot, isAgyEngineReady, getLocalVersionInfo, getInstalledPluginDir, checkPluginUpdate, performOnlineUpdate, discoverClientLanguageServer, callClientLsRpc,
+        saveState, saveSocialV2State, syncStickerLibrary, stickerVectorIndex, scanLocalStickerEntries, saveStickerStoreSafe, readStickerImageBuffer, getSelfAvatarThumbForSession, releaseLock, spawnDetached, appendActivity, readActivityTail, log, acknowledgeMessagesV2, agyEffortOptions, allowSlangSubmit, allowed, appendFeedbackEntry, appendMemoryV2, applyContactsSnapshot, applyRoleInjectLimit, applyStickerNoteV2, assertGroupMember, backupPresetFile, invalidateRolePresetCache, resolveWechatLauncherConfig, normalizeWechatConfig, isWechatKey, getBotForKey, resolveSessionPlatform, parsePlatformKey, makePlatformKey, contactCompositeKey, isGroupSessionKey, isPrivateSessionKey,
+        buildV2TargetTokenHeader, isCliProcessIdentityBound, cancelAllSocialTimers, cancelPendingEntry, cancelProactiveCheckV2, cancelReplyCheckV2, cancelSocialTimers, captureSendGuard, catAgentsMdPath, checkDsh, cleanupSocialForModeChange, clearAllPendingWakeLeases, disarmPendingWakeLease, resetSendChain, clearAllSocialV2Timers, clearSocialV2Timers, collectStickerV2, computeGapsV2, computeWakeSafetyV2, confirmedSlangListV2, currentRoleHint, currentRoleHintV2, deliverPrompt, dispatchBiliWakePrompt, drainAllPromptQueues, drainPromptQueue, ensureMissingGroupNames, ensureSession, ensureWakeableV2,
+        enterActive, escapeCqText, fetchMediaData, fetchModelCatalog, fetchOneBotAvBuffer, findCjkSpaceWarning, findMessageMedia, findSplitBoundaryWarning, flushSummaries, forgetAgentToken, forgetDeliveryCursor, formatMemoryV2, formatParticipationV2, resolveSessionPromptHintsV2, resolveSessionWakeOverrideV2, resolveSessionWakeCustomV2, applySessionWakeOverrideNowV2, defaultWakeConfigV2, forwardMediaKey, getSocialV2State, getStickerImageData, hardenStateDirAcl, initialPromptMaxChars, invalidateSlangLearnerSession, isSelfSentMessageId, isSleepingConfigV2, knownPresetName, leaveActive, listPresetBackups, maybeQueueSlangResearch, modeAllowed, normalizeModeInput,
+        normalizeOwnerQQ, normalizeAdminQQs, normalizeAccessMode, normalizeReasoningEffort, normalizeSpeakerIdsV2, noteModelMessagesV2, pickWakeTriggersV2, preSleepWaitBlockedV2, presetPromptWarnings, presetStatus, publicSlangEntry, queueSlangTask, readFeedbackEntries, readPresetPromptText, readRoleContent, readRoleState, readThroughSeqV2, readToolLog, reconcileSessionPolicies, recordSentMessagesV2, refreshAllDefaultWakeConfigsV2, rememberForwardMedia, replyTimingV2, requestedReadThroughSeqV2, resolveReplyInfo, resolveReplyTargetV2, resolveSelfAvatarPath, resolveVoicePathForOperator, resolveVoicePathForV2, roleFilePath, roleForWake, roleSummaries, roleWarnings,
+        runSlangExtraction, runSlangResearch, safeResolveAgyBinary, sanitizeRoleName, saveSlangStore, scheduleProactiveCheckV2, runFriendProactiveCheckNowV2, scheduleReplyCheckV2, seedContactsCacheFromDisk, selfIdentityTextV2, sendGeneratedImageV2, sendMessagesV2, sendSelfImageV2, sendStickerV2, sendVoiceForV2, speakVoiceV2, normalizeTtsConfig, maskTtsConfig, synthesizeSpeech, triggerReminderNow, shareMusicCardV2, sendVoiceV2, sendWakePromptV2, syncProactiveTimersV2, getOwnerProactiveStatusV2, scheduleOwnerProactiveV2, runOwnerProactiveCheckNowV2, enterOwnerSleepModeV2, cancelOwnerSleepModeV2, wakeResetOwnerProactiveV2,
+        createOwnerEventAlarmV2, cancelOwnerEventAlarmV2, adjustOwnerSlotByBotV2, clearOwnerProactiveLogsV2, onOwnerRawSleepTagV2, normalizeOwnerProactiveSchedule, stripHiddenProactiveTags, sendWebImageV2, sendExtractedVideoV2, sendBiliDigestForwardV2, resolveSessionRole, setSessionRoleOverride, setInitialPrompt, setStickerRemarkV2, setupSleepTimerV2, shouldBlockSilentReply, sleep, stickerEnabled, commitStickerEntries, getVisibleStickerEntries, stopRetiredSessionWork, suggestQuietMsV2, toModelMedia, unquoteJsonString, unwrap, v2ToolEnabled, validateRoleContent, validateRoleName, verifyVoiceMessageSent, voiceBudgetCheck, voiceBudgetCommit, voiceCfg, voiceLibrary, withTimeout, writeRoleContent, writeRoleState,
+      },
     });
   }
 
@@ -1627,32 +1461,14 @@ async function main() {
     appendActivity,
     log,
   });
-
   joinRequestManager = createJoinRequestManager({
-    runtimeDb,
-    getCfg: () => cfg,
-    getBot: () => bot,
-    getSelfUserId: () => selfUserId,
-    botPermissions,
-    isOwnerUser,
-    sendToQQ: (...a) => sendToQQ(...a),
-    convKey,
-    appendActivity,
-    log,
+    runtimeDb, getCfg: () => cfg, getBot: () => bot, getSelfUserId: () => selfUserId,
+    botPermissions, isOwnerUser, sendToQQ: (...a) => sendToQQ(...a), convKey, appendActivity, log,
   });
-
   const handleAdminModelCommand = createAdminModelCommandHandler({
-    ROOT,
-    getCfg: () => cfg,
-    getState: () => state,
-    getApi: () => api,
-    getIsAgyBackend: () => isAgyBackend,
-    readConfigObject,
-    atomicWriteJson,
-    agyEffortOptions,
-    normalizeReasoningEffort,
-    bumpModelSelectionEpoch: () => { modelSelectionEpoch += 1; },
-    log,
+    ROOT, getCfg: () => cfg, getState: () => state, getApi: () => api, getIsAgyBackend: () => isAgyBackend,
+    readConfigObject, atomicWriteJson, agyEffortOptions, normalizeReasoningEffort,
+    bumpModelSelectionEpoch: () => { modelSelectionEpoch += 1; }, log,
   });
 
   // ── 入站消息处理、事件多路复用与 OneBot 双通道启动 ─────────────────────────
@@ -1660,13 +1476,13 @@ async function main() {
     handleIncoming, handlePokeNotice, recallIncoming,
   } = createIncomingCommandAndChatHandler({
     sessionRegistry,
-    ROOT, MAX_MEDIA_COUNT, MAX_MEDIA_STORE_PER_KEY, DSH_CONTROL_TIMEOUT_MS, SILENT_MARKER,
+    ROOT, STATE_DIR, MAX_MEDIA_COUNT, MAX_MEDIA_STORE_PER_KEY, DSH_CONTROL_TIMEOUT_MS, SILENT_MARKER,
     DIRECTION_HINT, SPACE_SPLIT_HINT,
     getCfg: () => cfg,
     getState: () => state,
     getApi: () => api,
     getBot: () => bot,
-    getWechatBot: () => wechatBot,
+    getWechatBot: () => wechatBot, getWhaleWechatAdapter: () => whaleWechatAdapter,
     getDshReady: () => dshReady,
     getCurrentMode: () => currentMode,
     getSelfUserId: () => selfUserId,
@@ -1680,10 +1496,12 @@ async function main() {
     getSocial: () => social,
     getSocialV2: () => socialV2,
     bumpSessionEpoch: () => { sessionEpoch += 1; },
-    agyDailySchedule, ncmTogether, extensionManager, remoteTaskRunner, joinRequestManager, trpgStore, repeatChain, factCheckStore,
-    factCheckAutoCooldown, pendingFactCheckPrevCooldown, pendingFactCheckByKey, silenceJudge,
+    agyDailySchedule, ncmTogether, extensionManager, sqliteMemory, remoteTaskRunner, joinRequestManager, trpgStore, repeatChain, factCheckStore, idiomHistoryStore,
+    factCheckAutoCooldown, pendingFactCheckPrevCooldown, pendingFactCheckByKey, pendingIdiomByKey, silenceJudge,
     semanticAux, convKey, matchesPlatformScopedList, modeAllowed, allowed, ignoredSender,
-    isSessionAllowedInCurrentMode, resolveGroupMemberName, resolveReplyInfo, segmentsToText,
+    isSessionAllowedInCurrentMode, resolveGroupMemberName, rememberGroupMemberCard, resolveReplyInfo,
+    warmSelfGroupCard: (k, uid) => resolveGroupMemberName(k, uid, 'qq'),
+    segmentsToText,
     extractMediaFromSegments, isQuoteTargetSelf, transcribeIncomingVoiceSegments,
     fetchOneBotAvBuffer, detectAudioFormat, readRoleState, writeRoleState, resolveSessionRole,
     sanitizeRoleName, currentRoleHint,
@@ -1691,7 +1509,7 @@ async function main() {
     cancelPendingEntry: (...a) => cancelPendingEntry(...a),
     forgetDeliveryCursor, drainPromptQueue, cancelSocialTimers, clearSocialV2Timers,
     disarmPendingWakeLease, forgetAgentToken, saveSocialV2State, saveState, withTimeout,
-    sendToQQ, lastSendSucceeded, recordSentMessagesV2, appendSocialV2Message,
+    sendToQQ, sendExtractedVideoV2, sendBiliDigestForwardV2, lastSendSucceeded, recordSentMessagesV2, recordExtensionHistoryV2, appendSocialV2Message,
     resolveSessionWakeOverrideV2, readThroughSeqV2, acknowledgeMessagesV2,
     evaluateWakeTriggerV2, isDirectedWakeReason, extendPendingMessageMergeV2, feedSlangWindow,
     sanitizeDisplayName, sanitizeUntrustedText, mediaHintFor, isGroupMutedNow,
@@ -1702,13 +1520,20 @@ async function main() {
     warmIncomingMediaForWake,
     isOwnerUser,
     handleAdminModelCommand,
+    readConfigObject,
+    atomicWriteJson,
     isPokeBlockedByOverride: (a, b) => resolveSessionWakeOverrideV2(b || a)?.preset === 'at_only',
+    ownerContext,
+    redactSensitiveText,
     appendActivity, log,
   });
 
   const {
     cancelPendingEntry, handlePendingAnswer, handleRecallNotice, handleInlineHostLookup, pumpMux,
   } = createMuxAndNoticeRuntime({
+    companionState,
+    ROOT,
+    isOwnerChatSessionKey,
     APPROVE_WORDS, REJECT_WORDS, DSH_CONTROL_TIMEOUT_MS, SILENT_TURN_TIMEOUT_MS, SILENT_MARKER,
     getCfg: () => cfg,
     getState: () => state,
@@ -1725,6 +1550,7 @@ async function main() {
     biliRuntime, replyInfoCache, messageMediaStore, seenForwardIds, markReadCalledKeys,
     wakeConfigUpdatedKeys, wakeConfigMissCount, pendingWakeKeys, activeTurnReadOnlyLeases,
     hostLookupUsedKeys, activeWaits, sqliteMemory, elasticRollover, botPermissions, sessionRegistry,
+    factCheckStore, pendingFactCheckByKey,
     runtimeMetrics, withTimeout, convKey, canonicalV2Key, saveSocialV2State, getSocialV2State,
     sendToQQ, sendBurstToQQ, planSocialTimeline, lastSendSucceeded, markTurnStarted,
     markTurnDelivered, refreshMode, refreshPresetList, reconcileSessionPolicies,
@@ -1732,10 +1558,11 @@ async function main() {
     sanitizeToolArgs, appendToolLog, v2SessionAllowed, v2ToolEnabled, shouldBlockSilentReply,
     shouldAuditKey, hasKnownTokenFragment, redactSensitiveText, isSleepingConfigV2, preSleepWaitBlockedV2,
     readThroughSeqV2, requestedReadThroughSeqV2, acknowledgeMessagesV2, ensureWakeableV2,
-    cancelReplyCheckV2, scheduleReplyCheckV2, resolveReplyTargetV2, sendStickerV2, sendFastPokeV2, speakVoiceV2,
+    cancelReplyCheckV2, scheduleReplyCheckV2, resolveReplyTargetV2, sendStickerV2, sendFastPokeV2, speakVoiceV2, prewarmAutoVoiceV2,
     computeGapsV2, sendMessagesV2, recordSentMessagesV2, armPendingWakeLease,
     disarmPendingWakeLease, clearAllPendingWakeLeases, deliverPrompt, buildWakeReminderPromptV2,
     defaultWakeConfigV2, replayPendingWakeReasonsV2, onOwnerProactiveTurnEndedV2,
+    ownerContext,
     onOwnerRawSleepTagV2, isSilentMarker, isSocialEnabled, socialState, isTimerWakeReason,
     reportTurnFailure,
     cleanupOrphanLearnerSession: (frame) => {
@@ -1748,7 +1575,9 @@ async function main() {
     resetThinkingGuardWakeConfig: (key) => {
       const guardSt = getSocialV2State(key);
       acknowledgeMessagesV2(guardSt, readThroughSeqV2(guardSt));
+      const prevMaxWakePerHour = Number(guardSt.wakeConfig?.maxWakePerHour) > 0 ? Math.min(200, Math.round(Number(guardSt.wakeConfig.maxWakePerHour))) : 0;
       guardSt.wakeConfig = defaultWakeConfigV2(key);
+      if (!guardSt.wakeConfig.maxWakePerHour && prevMaxWakePerHour > 0) guardSt.wakeConfig.maxWakePerHour = prevMaxWakePerHour;
       saveSocialV2State({ key });
     },
     isInternalSummaryOutput: (cleanedPrivate) => {
@@ -1765,16 +1594,9 @@ async function main() {
   });
   api?.setInlineHostLookupHandler?.(handleInlineHostLookup);
 
-  onebotLauncher = createOneBotLauncher({
-    getConfig: () => cfg.onebotLauncher,
-    log,
-  });
+  onebotLauncher = createOneBotLauncher({ getConfig: () => cfg.onebotLauncher, log });
   globalThis.__qqCatStopOnebotLauncher = () => onebotLauncher.stop();
-
-  bot = new OneBotClient({
-    ...cfg.onebot,
-    reconnect: true,
-  });
+  bot = new OneBotClient({ ...cfg.onebot, reconnect: true });
 
   const flowAlert = createFlowOwnerAlert({
     bot, stateDir: STATE_DIR, getOwner: () => cfg.ownerQQ, log,
@@ -1784,7 +1606,9 @@ async function main() {
 
   attachOneBotEventDispatch(bot, {
     getCfg: () => cfg,
-    handleIncoming, handlePokeNotice, handleGroupBanNotice, handleGroupIncreaseNotice,
+    handleIncoming, handlePokeNotice, handleGroupBanNotice,
+    handleGroupIncreaseNotice: event => { invalidateQQGroupMembers(event.group_id); return handleGroupIncreaseNotice(event); },
+    handleGroupDecreaseNotice: event => { invalidateQQGroupMembers(event.group_id); return handleGroupDecreaseNotice(event); },
     handleRecallNotice: event => {
       recallIncoming(event);
       return handleRecallNotice(event);
@@ -1793,7 +1617,7 @@ async function main() {
     noteUpstreamPacket, noteReceiveHealth, reportOnebotHealth, onebotHealth,
     runtimeMetrics, pollOnebotStatus,
     getSelfUserId: () => selfUserId,
-    setSelfUserId: (uid) => { selfUserId = uid; },
+    setSelfUserId: (uid) => { if (uid !== selfUserId) invalidateQQGroupMembers(); selfUserId = uid; },
     setSelfIdentity: (nick) => {
       selfNickname = String(nick).toLowerCase();
       selfDisplayName = String(nick).trim();
@@ -1808,51 +1632,35 @@ async function main() {
     log,
   });
 
-  wechatLauncher = createOneBotLauncher({
-    getConfig: () => resolveWechatLauncherConfig(),
-    log,
-  });
+  wechatLauncher = createOneBotLauncher({ getConfig: () => resolveWechatLauncherConfig(), log });
   globalThis.__qqCatStopWechatLauncher = () => wechatLauncher.stop();
-
   wechatBot = new OneBotClient({
-    mode: 'ws-reverse',
-    reversePath: cfg.wechat?.reversePath || '/onebot/v11/wechat',
-    strictReversePath: true,
-    accessToken: cfg.onebot?.accessToken || '',
-    reconnect: true,
+    mode: 'ws-reverse', reversePath: cfg.wechat?.reversePath || '/onebot/v11/wechat',
+    strictReversePath: true, accessToken: cfg.onebot?.accessToken || '', reconnect: true,
   });
   globalThis.__qqCatStopWechatBot = () => wechatBot?.close?.();
 
   attachWechatBotDispatch(wechatBot);
 
   startConsoleServer();
+  void whaleWechatAdapter.syncDedicatedServer().catch(() => {});
   if (isAgyBackend && cfg.remoteTask?.enabled === true && cfg.remoteTask?.bootPrewarm !== false) {
     setTimeout(() => { remoteTaskRunner.prewarmStandby().catch(() => {}); }, 1500).unref?.();
   }
+  const extensionScheduler = startBridgeExtensionScheduler({
+    extensionManager, getCfg: () => cfg, getSocialV2: () => socialV2,
+    isOwnerQqSessionKey, allowed, isSessionAllowedInCurrentMode,
+    hasKnownTokenFragment, sendToQQ: (...a) => sendToQQ(...a),
+    recordExtensionHistoryV2, appendActivity, log,
+  });
+  globalThis.__qqCatStopExtensionScheduler = () => extensionScheduler.stop();
+
   startDshWatch();
   startOnebotWatch();
   scheduleBiliWatch();
   scheduleReminderWatch();
 
-  if (cfg.onebotLauncher?.enabled && cfg.onebotLauncher?.executablePath) {
-    onebotLauncher.start({ manual: false }).catch((err) => {
-      log(`[onebot-launcher] 自动拉起协议端失败: ${err?.message ?? err}`);
-    });
-  }
-
-  if (cfg.wechat?.enabled && cfg.wechat?.autoStart) {
-    wechatLauncher.start({ manual: false }).catch((err) => {
-      log(`[wechat] 自动拉起微信本地桥失败: ${err?.message ?? err}`);
-    });
-  }
-
-  if (cfg.onebot?.mode !== 'ws-reverse') {
-    bot.connect().catch((error) => {
-      log(`OneBot 首次正向连接未成功（将在后台自动重连，也可在控制台切换接入方式）: ${error?.message ?? error}`);
-    });
-  } else {
-    log('正在等待 OneBot 机器人通过反向 WebSocket 连入...');
-  }
+  startBridgeTransportLaunchers({ cfg, bot, onebotLauncher, wechatLauncher, whaleWechatAdapter, log });
 
   if (cfg.socialV2?.sticker?.enabled !== false) {
     syncStickerLibrary(true).catch(() => {});
@@ -1861,43 +1669,30 @@ async function main() {
   await pumpMux();
 }
 
-process.on('SIGINT', () => {
-  log('退出中…');
-  try { globalThis.__qqCatStopReminders?.(); } catch {}
-  try { globalThis.__qqCatStopAgySchedule?.(); } catch {}
-  try { globalThis.__qqCatStopDouyin?.(); } catch {}
-  try { globalThis.__qqCatStopNcm?.(); } catch {}
-  try { globalThis.__qqCatStopOnebotLauncher?.(); } catch {}
-  try { globalThis.__qqCatStopWechatLauncher?.(); } catch {}
-  try { globalThis.__qqCatStopWechatBot?.(); } catch {}
-  try { globalThis.__qqCatStopDesktopPet?.(); } catch {}
-  try { globalThis.__qqCatStopExtensions?.(); } catch {}
-  try { globalThis.__agyApiInstance?.closeAllWarmProcesses?.(); } catch {}
-  try { globalThis.__qqCatFlushSocialV2State?.(); } catch {}
-  try { globalThis.__sqliteMemoryClose?.(); } catch {}
-  try { globalThis.__runtimeDbClose?.(); } catch {}
-  saveState();
-  releaseLock();
-  process.exit(0);
+const bridgeOwnerState = createBridgeRuntimeOwnerState(process.env, { codeRoot: CODE_ROOT });
+globalThis.__qqCatBridgeOwnerState = bridgeOwnerState;
+const { gracefulStopAllSubsystems, exitBridgeGracefully } = createGracefulShutdownController({
+  getStopHooks: () => [
+    globalThis.__qqCatStopSidecarOwnerWatchdog, globalThis.__qqCatStopReminders, globalThis.__qqCatStopExtensionScheduler, globalThis.__qqCatStopAgySchedule,
+    globalThis.__qqCatStopDouyin, globalThis.__qqCatStopNcm, globalThis.__qqCatStopOnebotLauncher,
+    globalThis.__qqCatStopWechatLauncher, globalThis.__qqCatStopWechatBot, globalThis.__qqCatStopWhaleWechat,
+    globalThis.__qqCatStopDesktopPet, globalThis.__qqCatStopExtensions,
+  ],
+  closeWarmProcesses: () => globalThis.__agyApiInstance?.closeAllWarmProcesses?.(),
+  flushSocialV2State: () => globalThis.__qqCatFlushSocialV2State?.(),
+  closeConsoleServers: () => globalThis.__qqCatCloseConsoleServers?.(),
+  closeSqliteMemory: () => globalThis.__sqliteMemoryClose?.(),
+  closeRuntimeDb: () => globalThis.__runtimeDbClose?.(),
+  saveState, releaseLock, log,
 });
-process.on('SIGTERM', () => {
-  try { globalThis.__qqCatStopReminders?.(); } catch {}
-  try { globalThis.__qqCatStopAgySchedule?.(); } catch {}
-  try { globalThis.__qqCatStopDouyin?.(); } catch {}
-  try { globalThis.__qqCatStopNcm?.(); } catch {}
-  try { globalThis.__qqCatStopOnebotLauncher?.(); } catch {}
-  try { globalThis.__qqCatStopWechatLauncher?.(); } catch {}
-  try { globalThis.__qqCatStopWechatBot?.(); } catch {}
-  try { globalThis.__qqCatStopDesktopPet?.(); } catch {}
-  try { globalThis.__qqCatStopExtensions?.(); } catch {}
-  try { globalThis.__agyApiInstance?.closeAllWarmProcesses?.(); } catch {}
-  try { globalThis.__qqCatFlushSocialV2State?.(); } catch {}
-  try { globalThis.__sqliteMemoryClose?.(); } catch {}
-  try { globalThis.__runtimeDbClose?.(); } catch {}
-  saveState();
-  releaseLock();
-  process.exit(0);
+globalThis.__qqCatGracefulStopSubsystems = gracefulStopAllSubsystems;
+globalThis.__qqCatStopSidecarOwnerWatchdog = startBridgeSidecarOwnerWatchdog({
+  getOwnerState: () => bridgeOwnerState,
+  onOwnerDead: () => exitBridgeGracefully(),
+  log,
 });
+process.on('SIGINT', () => exitBridgeGracefully('退出中…'));
+process.on('SIGTERM', () => exitBridgeGracefully());
 process.on('unhandledRejection', (error) => {
   log('未处理异常:', error?.stack ?? error?.message ?? error);
 });

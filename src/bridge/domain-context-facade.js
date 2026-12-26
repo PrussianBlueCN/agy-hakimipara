@@ -22,7 +22,7 @@ const DOMAIN_KEY_GROUPS = Object.freeze({
     'v2SessionAllowed', 'v2ToolEnabled', 'acknowledgeMessagesV2', 'readThroughSeqV2',
     'requestedReadThroughSeqV2', 'ensureWakeableV2', 'defaultWakeConfigV2',
     'sendMessagesV2', 'sendWakePromptV2', 'deliverPrompt', 'silenceJudge',
-    'companionState', 'agyDailySchedule', 'groupStyleManager', 'factCheckStore',
+    'companionState', 'agyDailySchedule', 'groupStyleManager', 'factCheckStore', 'idiomHistoryStore',
     'trpgStore', 'reminderStore',
   ]),
   memory: Object.freeze([
@@ -35,14 +35,14 @@ const DOMAIN_KEY_GROUPS = Object.freeze({
     'getStickerEntries', 'setStickerEntries', 'saveStickerStoreSafe', 'syncStickerLibrary',
     'sendStickerV2', 'collectStickerV2', 'sendVoiceForV2', 'speakVoiceV2', 'voiceCfg',
     'voiceLibrary', 'synthesizeSpeech', 'normalizeTtsConfig', 'maskTtsConfig',
-    'refImageStore', 'sendGeneratedImageV2', 'sendSelfImageV2', 'sendWebImageV2',
+    'refImageStore', 'sendGeneratedImageV2', 'sendSelfImageV2', 'sendWebImageV2', 'sendExtractedVideoV2',
     'musicClient', 'ncmTogether', 'shareMusicCardV2',
   ]),
   transports: Object.freeze([
     'getBot', 'getWechatBot', 'getWechatLauncher', 'getBotForKey', 'onebotLauncher',
     'onebotHealth', 'wechatHealth', 'onebotHealthSnapshot', 'wechatHealthSnapshot',
     'biliClient', 'biliRuntime', 'douyinCdp', 'douyinWatch', 'qzoneClient',
-    'genericAdapter', 'desktopPetRuntime', 'chatWithDesktopPet', 'joinRequestManager',
+    'genericAdapter', 'whaleWechatAdapter', 'desktopPetRuntime', 'chatWithDesktopPet', 'joinRequestManager',
     'remoteTaskRunner',
   ]),
   security: Object.freeze([
@@ -54,7 +54,38 @@ const DOMAIN_KEY_GROUPS = Object.freeze({
   ]),
 });
 
-export function createDomainContextFacade(rawCtx = {}) {
+export const REQUIRED_DOMAIN_CONTRACT = Object.freeze({
+  runtime: Object.freeze(['ROOT', 'STATE_DIR', 'getCfg', 'log']),
+  sessions: Object.freeze(['getState', 'ensureSession']),
+  socialV2: Object.freeze(['socialV2', 'getSocialV2State', 'saveSocialV2State']),
+  memory: Object.freeze(['sqliteMemory', 'semanticAux']),
+  media: Object.freeze(['getStickerEntries', 'syncStickerLibrary']),
+  transports: Object.freeze(['getBot', 'onebotHealthSnapshot']),
+  security: Object.freeze(['tokenEq', 'agentTokenOk']),
+});
+
+export function assertDomainContextContract(facade) {
+  if (!facade || !facade.__isDomainContextFacade || !facade.domains) {
+    throw new Error('[domain-contract] 非法的领域上下文门面实例');
+  }
+  const missing = [];
+  for (const [domainName, reqKeys] of Object.entries(REQUIRED_DOMAIN_CONTRACT)) {
+    const view = facade.domains[domainName];
+    if (!view) {
+      missing.push(`${domainName}.*`);
+      continue;
+    }
+    for (const k of reqKeys) {
+      if (view[k] === undefined) missing.push(`${domainName}.${k}`);
+    }
+  }
+  if (missing.length > 0) {
+    throw new Error(`[domain-contract] 领域容器缺少必填依赖: ${missing.join(', ')}`);
+  }
+  return facade.domains;
+}
+
+export function createDomainContextFacade(rawCtx = {}, { verifyContract = false } = {}) {
   if (!rawCtx || typeof rawCtx !== 'object') return rawCtx;
   if (rawCtx.__isDomainContextFacade) return rawCtx;
 
@@ -108,6 +139,8 @@ export function createDomainContextFacade(rawCtx = {}) {
     enumerable: false,
     configurable: false,
   });
+
+  if (verifyContract) assertDomainContextContract(ctx);
 
   return ctx;
 }

@@ -9,20 +9,21 @@ var obLastConnected = false;
 var obActiveJumpTarget = 'section-onboarding-status';
 let obLauncherFormLoaded = false;
 let wxDualFormLoaded = false;
+let wxWhaleFormLoaded = false;
+let wxWhalePlainTokenCache = '';
 
 function syncOnboardingSectionVisibility() {
   const onPage = typeof currentConsolePage === 'string' && currentConsolePage === 'onboarding';
   const statusSec = document.getElementById('section-onboarding-status');
   const connectSec = document.getElementById('section-onboarding-step2');
   const launcherSec = document.getElementById('section-onboarding-launcher');
-  const wechatSec = document.getElementById('section-onboarding-wechat-dual');
   const checkSec = document.getElementById('section-onboarding-checklist');
   const jumpNav = document.getElementById('obJumpNav');
   const editBtn = document.getElementById('obStatusEditBtn');
 
   // 严禁跨页泄漏：非 onboarding 页时强制保持全部 onboarding 卡片隐藏！
   if (!onPage) {
-    for (const el of [jumpNav, statusSec, connectSec, launcherSec, wechatSec, checkSec]) {
+    for (const el of [jumpNav, statusSec, connectSec, launcherSec, checkSec]) {
       if (el) el.hidden = true;
     }
     return;
@@ -44,7 +45,6 @@ function syncOnboardingSectionVisibility() {
   const showConnect = tab === 'section-onboarding-step2' || (tab === 'section-onboarding-status' && (!liveConnected || obEditExpanded));
   if (connectSec) connectSec.hidden = !showConnect;
   if (launcherSec) launcherSec.hidden = tab !== 'section-onboarding-launcher';
-  if (wechatSec) wechatSec.hidden = tab !== 'section-onboarding-wechat-dual';
   if (checkSec) checkSec.hidden = !(tab === 'section-onboarding-checklist' || (tab === 'section-onboarding-status' && liveConnected && !obEditExpanded));
 
   if (editBtn) {
@@ -55,14 +55,14 @@ function syncOnboardingSectionVisibility() {
 window.syncOnboardingSectionVisibility = syncOnboardingSectionVisibility;
 
 window.setOnboardingSubTab = function (targetId, { animate = true } = {}) {
-  const obOrder = ['section-onboarding-status', 'section-onboarding-step2', 'section-onboarding-launcher', 'section-onboarding-wechat-dual', 'section-onboarding-checklist'];
+  const obOrder = ['section-onboarding-status', 'section-onboarding-step2', 'section-onboarding-launcher', 'section-onboarding-checklist'];
   const prevTab = obActiveJumpTarget || 'section-onboarding-status';
   const nextTab = targetId || 'section-onboarding-status';
   const onObPage = typeof currentConsolePage === 'string' && currentConsolePage === 'onboarding';
   const motion = typeof window.resolveTabDirection === 'function'
     ? window.resolveTabDirection(obOrder, prevTab, nextTab)
     : { dir: 1, span: 1, changed: prevTab !== nextTab };
-  const managed = ['section-onboarding-step2', 'section-onboarding-launcher', 'section-onboarding-wechat-dual', 'section-onboarding-checklist']
+  const managed = ['section-onboarding-step2', 'section-onboarding-launcher', 'section-onboarding-checklist']
     .map((id) => document.getElementById(id))
     .filter(Boolean);
   const prevVisible = managed.filter((el) => !el.hidden);
@@ -371,7 +371,11 @@ function renderObPresets() {
   const grid = document.getElementById('obPresetGrid');
   if (!grid) return;
   grid.replaceChildren();
-  for (const p of obPresetsCache) {
+  const visiblePresets = obPresetsCache.filter((p) => p && !p.hiddenInOnebotOnboarding && p.id !== 'wechat-4x-local');
+  if (!visiblePresets.some((p) => p.id === obCurrentPresetId) && visiblePresets[0]) {
+    obCurrentPresetId = visiblePresets[0].id;
+  }
+  for (const p of visiblePresets) {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'ob-preset-card' + (p.id === obCurrentPresetId ? ' active' : '');
@@ -387,7 +391,7 @@ function renderObPresets() {
     });
     grid.appendChild(btn);
   }
-  const active = obPresetsCache.find((x) => x.id === obCurrentPresetId) || obPresetsCache[0];
+  const active = visiblePresets.find((x) => x.id === obCurrentPresetId) || visiblePresets[0];
   if (active) renderObGuide(active);
 }
 
@@ -423,11 +427,12 @@ function renderQuotaStatus(agy, loadFields = false) {
     document.getElementById('quotaKeepLegacy').checked = Boolean(q.model);
     document.getElementById('quotaDaily').value = q.dailyLimit;
   }
-  const reason = { daily: '日配额耗尽', limit: '已达回合上限', rate: '暂时限流', auth: '鉴权失败，请检查密钥' };
+  const reason = { daily: '日配额耗尽', limit: '已达回合上限', rate: '暂时限流', auth: '鉴权失败，请检查密钥', unavailable: '服务暂时不可用' };
   const key = q.keySource === 'file' ? '已保存密钥' : q.keySource === 'env' ? '使用环境变量' : '未配置密钥';
-  const next = { api: 'Gemini API', account: '订阅', external: '外部 API 直连' }[q.next] || '暂停';
+  const next = { api: 'Gemini API', account: '订阅', external: q.fallbackBackend ? '备用 API' : '外部 API 直连' }[q.next] || '暂停';
   const warning = q.modelBlocked ? ' · 当前可用渠道不支持所选模型或强度' : q.next === 'api' && !agy.binaryExists ? ' · 未找到 agy CLI' : '';
-  const cooldown = q.until ? ' · ' + reason[q.reason] + '，预计 ' + new Date(q.until).toLocaleString() + ' 重试' : '';
+  const reasonText = Object.hasOwn(reason, q.reason) ? reason[q.reason] : '通道冷却中';
+  const cooldown = q.until ? ' · ' + reasonText + '，预计 ' + new Date(q.until).toLocaleString() + ' 重试' : '';
   el.textContent = key + ' · 全局模型预计使用 ' + next + ' · 今日 API ' + q.api + ' 回合 / 订阅 ' + q.account + ' 回合' + cooldown + warning;
   el.className = 'meta' + (warning || q.reason === 'auth' || !q.next ? ' err' : '');
 }
@@ -444,9 +449,11 @@ async function loadOnboardingConfig() {
     const [r, w] = await Promise.all([api('/api/onebot/config'), api('/api/whitelist')]);
     if (r && r.ok) {
       obBridgePort = Number(r.consolePort) || 3120;
-      obPresetsCache = Array.isArray(r.presets) ? r.presets : [];
+      obPresetsCache = (Array.isArray(r.presets) ? r.presets : []).filter(
+        (p) => p && !p.hiddenInOnebotOnboarding && p.id !== 'wechat-4x-local',
+      );
       const ob = r.onebot || {};
-      obCurrentPresetId = ob.preset || 'napcat-reverse';
+      obCurrentPresetId = (!ob.preset || ob.preset === 'wechat-4x-local') ? 'napcat-reverse' : ob.preset;
       document.getElementById('obWsUrl').value = ob.wsUrl || '';
       document.getElementById('obHttpUrl').value = ob.httpUrl || '';
       document.getElementById('obReversePath').value = ob.reversePath || '/onebot/v11/ws';
@@ -460,8 +467,9 @@ async function loadOnboardingConfig() {
         : '（当前未设密码，本机直连可用）';
       badge.className = ob.hasToken ? 'meta ok' : 'meta';
       syncObModeVisibility(ob.mode || 'ws-reverse');
+      const hadObPresets = Boolean(document.querySelector('#obPresetGrid .ob-preset-card'));
       renderObPresets();
-      if (currentConsolePage === 'onboarding' && typeof window.staggerRevealCards === 'function') {
+      if (!hadObPresets && currentConsolePage === 'onboarding' && typeof window.staggerRevealCards === 'function') {
         window.staggerRevealCards(document.querySelectorAll('#obPresetGrid .ob-preset-card'), { baseDelay: 40, stepMs: 32, maxDelay: 380 });
       }
 
@@ -494,16 +502,46 @@ async function loadOnboardingConfig() {
       renderObStatusCard(r, w);
       renderObChecklist(r, w);
     }
-    if (typeof loadGenericChannelConfig === 'function') void loadGenericChannelConfig();
+    void loadOneBotLauncherPanel({ fillForm: !obLauncherFormLoaded });
+    void loadWechatDualPanel({ fillForm: !wxDualFormLoaded });
   } catch (err) {
     // ignore transient load failure
   }
 }
 
-async function loadGenericChannelConfig() {
+let genericChannelLoaded = false;
+let genericChannelLoad = null;
+
+function syncGenericChannelControls() {
+  for (const id of ['gcSaveBtn', 'gcRegenTokenBtn']) {
+    const btn = document.getElementById(id);
+    if (btn) btn.disabled = !genericChannelLoaded || Boolean(genericChannelLoad);
+  }
+  const retry = document.getElementById('gcRetryBtn');
+  if (retry) retry.hidden = genericChannelLoaded || Boolean(genericChannelLoad);
+}
+
+function loadGenericChannelConfig({ ifNeeded = false } = {}) {
+  if (!document.getElementById('gcEnabled') || (ifNeeded && genericChannelLoaded)) return;
+  if (genericChannelLoad) return genericChannelLoad;
+  const status = document.getElementById('gcSaveMsg');
+  if (!genericChannelLoaded && status) {
+    status.textContent = '正在读取通用桥接设置…';
+    status.className = 'meta';
+  }
+  genericChannelLoad = readGenericChannelConfig().finally(() => {
+    genericChannelLoad = null;
+    syncGenericChannelControls();
+  });
+  syncGenericChannelControls();
+  return genericChannelLoad;
+}
+
+async function readGenericChannelConfig() {
+  const status = document.getElementById('gcSaveMsg');
   try {
     const r = await api('/api/generic/admin/config');
-    if (!r || !r.ok || !r.config) return;
+    if (!r?.ok || !r.config) throw new Error('读取通用桥接设置失败');
     const c = r.config;
     document.getElementById('gcEnabled').checked = c.enabled === true;
     document.getElementById('gcInjectPublicMem').checked = c.injectSharedMemoryPublic !== false;
@@ -520,9 +558,15 @@ async function loadGenericChannelConfig() {
       badge.className = 'pill ' + (c.enabled ? 'g' : 'b');
       badge.textContent = `${c.enabled ? '已启用' : '未启用'} · WS 在线 ${Number(r.onlineClients) || 0}`;
     }
-  } catch {}
-  void loadOneBotLauncherPanel({ fillForm: !obLauncherFormLoaded });
-  void loadWechatDualPanel({ fillForm: !wxDualFormLoaded });
+    if (!genericChannelLoaded && status) status.textContent = '';
+    genericChannelLoaded = true;
+  } catch {
+    genericChannelLoaded = false;
+    if (status) {
+      status.textContent = '读取通用桥接设置失败，请重试。';
+      status.className = 'meta err';
+    }
+  }
 }
 
 function renderOneBotLauncher(data, { fillForm = false } = {}) {
@@ -577,6 +621,7 @@ async function loadOneBotLauncherPanel({ fillForm = false } = {}) {
 }
 
 async function saveGenericChannelConfig({ regenerateToken = false } = {}) {
+  if (!genericChannelLoaded || genericChannelLoad) return;
   const msgEl = document.getElementById('gcSaveMsg');
   msgEl.textContent = '保存中…';
   msgEl.className = 'meta';
@@ -651,6 +696,7 @@ function selectElementText(el) {
   } catch {}
 }
 
+document.getElementById('gcRetryBtn')?.addEventListener('click', () => void loadGenericChannelConfig());
 document.getElementById('gcSaveBtn')?.addEventListener('click', () => void saveGenericChannelConfig({ regenerateToken: false }));
 document.getElementById('gcRegenTokenBtn')?.addEventListener('click', () => void saveGenericChannelConfig({ regenerateToken: true }));
 document.getElementById('gcCopyHttpBtn')?.addEventListener('click', async () => {
@@ -967,12 +1013,210 @@ function renderBotAgyHomePanel(agyInfo) {
 }
 
 const EXT_OPENAI_PRESETS = {
-  deepseek: { baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
+  qwen: { baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-plus' },
+  glm: { baseUrl: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-4.7-flash' },
+  qianfan: { baseUrl: 'https://qianfan.baidubce.com/v2', model: 'ernie-4.5-turbo-128k' },
+
+  deepseek: { baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-flash' },
   openai: { baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini' },
   siliconflow: { baseUrl: 'https://api.siliconflow.cn/v1', model: 'deepseek-ai/DeepSeek-V3' },
   openrouter: { baseUrl: 'https://openrouter.ai/api/v1', model: 'deepseek/deepseek-chat' },
   ollama: { baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen2.5:7b' },
 };
+
+const obModelSelect = document.getElementById('obOpenaiModelSelect');
+const obModelInput = document.getElementById('obOpenaiModel');
+const obBaseInput = document.getElementById('obOpenaiBaseUrl');
+const obVisionInput = document.getElementById('obExtVisionEnabled');
+const obRules = globalThis.HakimiReasoning;
+const obEffortChoices = document.getElementById('obEffortChoices');
+const obFormat = document.getElementById('obReasoningFormat');
+const obBudget = document.getElementById('obThinkingBudget');
+const obDrafts = new Map();
+const obReported = new Map();
+let obLegacyEffort = 'default';
+let obActiveTarget = '';
+let obPreference = {};
+
+function createObSelectOption(label, value) {
+  const option = document.createElement('option');
+  option.textContent = label;
+  option.value = value;
+  return option;
+}
+
+obFormat.replaceChildren(...Object.entries(obRules.formats).map(([key, title]) => createObSelectOption(title, key)));
+
+function obTarget() {
+  return JSON.stringify([obBaseInput.value.trim().replace(/\/+$/, ''), obModelInput.value.trim()]);
+}
+
+function obReasoningOptions() {
+  return obRules.resolve({
+    openaiBaseUrl: obBaseInput.value.trim(), openaiModel: obModelInput.value.trim(),
+    deepseekEffort: obLegacyEffort, openaiReasoning: obPreference,
+  });
+}
+
+let obModelsRevision = 0;
+
+function showObModelsMessage(text = '', failed = false) {
+  const el = document.getElementById('obModelsMsg');
+  el.hidden = !text;
+  el.textContent = text;
+  el.className = failed ? 'meta err' : 'meta';
+}
+
+function syncObExternalModel() {
+  const previousTest = document.getElementById('obExtApiTestMsg');
+  if (previousTest) previousTest.textContent = '';
+  const model = obModelInput.value.trim();
+  const target = obTarget();
+  if (obActiveTarget !== target) {
+    obActiveTarget = target;
+    obPreference = { ...obDrafts.get(target) };
+    obBudget.value = obPreference.budget ?? '';
+    obFormat.value = obPreference.format || 'auto';
+  }
+  if (obReported.has(model)) obPreference.reported = obReported.get(model);
+  const opt = obReasoningOptions();
+  const known = opt.choices.length > 0;
+  document.getElementById('obModelCustomRow').hidden = Boolean(obModelSelect.value);
+  document.getElementById('obReasoningRow').hidden = !known;
+  document.getElementById('obEffortLabel').textContent = opt.choices.every((v) => ['off', 'on'].includes(v)) ? '思考模式' : '思考强度';
+  const levels = ['default', ...opt.choices];
+  if (obEffortChoices.dataset.levels !== levels.join(',')) {
+    obEffortChoices.dataset.levels = levels.join(',');
+    obEffortChoices.replaceChildren(...levels.map((value) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'small';
+      btn.dataset.effort = value;
+      btn.textContent = obRules.labels[value];
+      return btn;
+    }));
+  }
+  for (const btn of obEffortChoices.children) {
+    const pressed = btn.dataset.effort === opt.effort;
+    btn.classList.toggle('primary', pressed);
+    btn.setAttribute('aria-pressed', String(pressed));
+  }
+  const useBudget = opt.budgetMode && opt.effort === 'on';
+  document.getElementById('obBudgetRow').hidden = !useBudget;
+  obBudget.min = opt.min;
+  obBudget.max = opt.max;
+  obBudget.required = opt.protocol === 'budgetOnly' && useBudget;
+  obBudget.placeholder = obBudget.required ? '请填写预算' : '留空使用模型默认值';
+  document.getElementById('obBudgetRange').textContent = opt.min + ' ~ ' + opt.max + ' tokens，实际上限以模型为准';
+  const hint = document.getElementById('obEffortHint');
+  const label = opt.name || '自定义接口';
+  if (opt.format === 'disabled') hint.textContent = '不发送思考参数，沿用服务商默认设置。';
+  else if (!known) {
+    hint.textContent = label + (['deepseek-chat', 'deepseek-reasoner'].includes(model) && opt.name === 'DeepSeek'
+      ? ' · 当前为旧模型 ID，请选择 Flash 或 Pro。'
+      : ' · 未识别到可调档位，沿用服务商默认。可刷新模型或手动选择参数格式。');
+  } else {
+    const mode = opt.format === 'auto' ? label : '手动指定 · ' + obRules.formats[opt.format];
+    hint.textContent = mode + ' · ' + (opt.effort === 'default' ? '不指定思考参数。' : '仅用于此接口，不影响 AGY 主模型。');
+    if (opt.protocol === 'budgetOnly') hint.textContent += ' 该模型始终思考，开启后可指定预算。';
+  }
+  const blocked = !document.getElementById('obOpenaiFields').hidden && !opt.vision;
+  if (blocked && !obVisionInput.disabled) obVisionInput.dataset.preferred = String(obVisionInput.checked);
+  if (!blocked && obVisionInput.disabled) obVisionInput.checked = obVisionInput.dataset.preferred === 'true';
+  obVisionInput.disabled = blocked;
+  if (blocked) {
+    obVisionInput.checked = false;
+    hint.textContent += model === 'deepseek-v4-pro' ? ' Pro 仅支持文本，已暂停附图。' : ' 暂不附图。';
+  }
+}
+
+function rebuildObModelOptions(models = []) {
+  const current = obModelInput.value.trim();
+  const choices = new Map();
+  const provider = obRules.provider(obBaseInput.value);
+  const examples = {
+    '通义千问': ['qwen-plus', 'qwen-flash', 'qwen3.5-plus', 'qwen3.6-plus', 'qwen4-max'],
+    '智谱 GLM': ['glm-4.7-flash', 'glm-4.7', 'glm-5.2', 'glm-5.3', 'glm-5.4'],
+    '百度千帆': ['ernie-5.1', 'ernie-5.5-flash-preview', 'ernie-light-dt-1.0'],
+    '硅基流动': ['Qwen/Qwen3-32B', 'Pro/deepseek-ai/DeepSeek-V3.2', 'deepseek-ai/DeepSeek-V4-Flash'],
+    OpenAI: ['gpt-4o-mini', 'gpt-5-mini', 'gpt-5.2', 'gpt-5.4', 'o3-mini'],
+    OpenRouter: ['openai/gpt-5.2', 'deepseek/deepseek-v4-flash'],
+    Ollama: ['qwen3:8b', 'gpt-oss:20b'],
+  };
+  if (!models.length) for (const id of examples[provider] || []) choices.set(id, id);
+  if (provider === 'DeepSeek') {
+    choices.set('deepseek-flash', 'DeepSeek V4.1 Flash · 日常群聊');
+    choices.set('deepseek-v4-pro', 'DeepSeek V4 Pro · 复杂推理');
+  }
+  for (const item of models) {
+    const id = String(item?.id || '').trim();
+    if (id && id.length <= 160 && !choices.has(id)) choices.set(id, id);
+    if (Array.isArray(item?.reported)) obReported.set(id, item.reported);
+  }
+  if (current && !choices.has(current)) choices.set(current, current);
+  obModelSelect.replaceChildren(
+    ...Array.from(choices, ([id, name]) => createObSelectOption(name, id)),
+    createObSelectOption('自定义模型 ID…', ''),
+  );
+  obModelSelect.value = current;
+  obModelSelect.__aqSync?.();
+  syncObExternalModel();
+}
+
+function resetObModelOptions() {
+  obModelsRevision += 1;
+  obReported.clear();
+  showObModelsMessage();
+  rebuildObModelOptions();
+}
+
+obModelSelect.addEventListener('change', () => {
+  if (obModelSelect.value) obModelInput.value = obModelSelect.value;
+  syncObExternalModel();
+  if (!obModelSelect.value) { obModelInput.focus(); obModelInput.select(); }
+});
+obModelInput.addEventListener('input', syncObExternalModel);
+obBaseInput.addEventListener('input', resetObModelOptions);
+for (const id of ['obOpenaiApiKey', 'obClearOpenaiKey']) {
+  document.getElementById(id).addEventListener('input', resetObModelOptions);
+}
+obEffortChoices.addEventListener('click', (event) => {
+  const btn = event.target.closest('button[data-effort]');
+  if (!btn) return;
+  obPreference.effort = btn.dataset.effort;
+  obDrafts.set(obActiveTarget, obPreference);
+  syncObExternalModel();
+});
+obFormat.addEventListener('change', () => {
+  obPreference = { format: obFormat.value, effort: 'default', reported: obPreference.reported };
+  obDrafts.set(obActiveTarget, obPreference);
+  obBudget.value = '';
+  syncObExternalModel();
+});
+obBudget.addEventListener('input', () => {
+  obPreference.budget = obBudget.value ? obBudget.valueAsNumber : null;
+  obDrafts.set(obActiveTarget, obPreference);
+  document.getElementById('obExtApiTestMsg').textContent = '';
+});
+
+document.getElementById('obRefreshModels').addEventListener('click', async function () {
+  const rev = ++obModelsRevision;
+  this.disabled = true;
+  try {
+    if (!obBaseInput.value.trim() || !obBaseInput.checkValidity()) throw new Error('请填写有效的 Base URL');
+    showObModelsMessage('正在获取模型列表…');
+    const externalApi = collectExternalApiFormPayload({ modelsOnly: true });
+    const result = await api('/api/agy/external-models', 'POST', { provider: 'openai-compat', externalApi, modelsOnly: true });
+    if (rev !== obModelsRevision) return;
+    if (!result?.ok || !result.models?.length) throw new Error('未获取到模型列表，请检查端点及密钥，或手动填写模型 ID。');
+    rebuildObModelOptions(result.models);
+    showObModelsMessage('模型列表已刷新，当前选择保持不变。');
+  } catch (err) {
+    if (rev === obModelsRevision) showObModelsMessage(err.message || '模型列表获取失败', true);
+  } finally {
+    this.disabled = false;
+  }
+});
 
 function syncExternalApiPanelVisibility({ animate = false } = {}) {
   const modeVal = document.getElementById('obAgyBackendMode')?.value || 'auto';
@@ -996,6 +1240,8 @@ function syncExternalApiPanelVisibility({ animate = false } = {}) {
 
   if (openaiFields) openaiFields.hidden = activeChannel !== 'openai-compat';
   if (geminiFields) geminiFields.hidden = activeChannel !== 'gemini-api';
+  document.getElementById('obModelLabel').textContent = isDirectExt ? '默认模型' : '备用模型';
+  syncObExternalModel();
 
   if (box) {
     const wasHidden = box.hidden;
@@ -1006,19 +1252,31 @@ function syncExternalApiPanelVisibility({ animate = false } = {}) {
   }
 }
 
-function collectExternalApiFormPayload() {
+function collectExternalApiFormPayload({ modelsOnly = false } = {}) {
+  const openaiActive = !document.getElementById('obExternalApiBox').hidden && !document.getElementById('obOpenaiFields').hidden;
+  if (openaiActive && !modelsOnly && !obModelInput.value.trim()) throw new Error('请先选择或填写模型 ID');
+  const opt = obReasoningOptions();
+  if (openaiActive && !modelsOnly && opt.budgetMode && opt.effort === 'on' && !obBudget.reportValidity()) {
+    throw new Error('请检查思考预算的取值范围');
+  }
   return {
     autoFallbackOnQuota: Boolean(document.getElementById('obAutoFallbackOnQuota')?.checked),
+    quotaThresholdPercent: (() => {
+      const raw = Number(document.getElementById('obQuotaThresholdPercent')?.value);
+      return Number.isFinite(raw) ? Math.min(99, Math.max(0, Math.round(raw))) : 0;
+    })(),
     fallbackProvider: document.getElementById('obFallbackProvider')?.value || 'openai-compat',
     openaiBaseUrl: document.getElementById('obOpenaiBaseUrl')?.value?.trim() || 'https://api.openai.com/v1',
     openaiApiKey: document.getElementById('obOpenaiApiKey')?.value?.trim() || '',
     clearOpenaiApiKey: Boolean(document.getElementById('obClearOpenaiKey')?.checked),
-    openaiModel: document.getElementById('obOpenaiModel')?.value?.trim() || 'gpt-4o-mini',
+    openaiModel: obModelInput.value.trim() || undefined,
+    deepseekEffort: obLegacyEffort,
+    openaiReasoning: { format: opt.format, effort: opt.effort, budget: opt.budget, reported: obPreference.reported },
     geminiBaseUrl: document.getElementById('obGeminiBaseUrl')?.value?.trim() || 'https://generativelanguage.googleapis.com',
     geminiApiKey: document.getElementById('obGeminiApiKey')?.value?.trim() || '',
     clearGeminiApiKey: Boolean(document.getElementById('obClearGeminiKey')?.checked),
     geminiModel: document.getElementById('obGeminiModel')?.value?.trim() || 'gemini-2.5-flash',
-    visionEnabled: document.getElementById('obExtVisionEnabled') ? Boolean(document.getElementById('obExtVisionEnabled').checked) : true,
+    visionEnabled: obVisionInput.disabled ? obVisionInput.dataset.preferred === 'true' : obVisionInput.checked,
   };
 }
 
@@ -1026,8 +1284,22 @@ function renderExternalApiPanel(agyInfo) {
   const ext = agyInfo?.externalApi || {};
   const fbChk = document.getElementById('obAutoFallbackOnQuota');
   const fbSel = document.getElementById('obFallbackProvider');
+  const thInput = document.getElementById('obQuotaThresholdPercent');
+  const thHint = document.getElementById('obQuotaThresholdHint');
   if (fbChk) fbChk.checked = Boolean(ext.autoFallbackOnQuota);
   if (fbSel) fbSel.value = ext.fallbackProvider === 'gemini-api' ? 'gemini-api' : 'openai-compat';
+  const thVal = Number.isFinite(Number(ext.quotaThresholdPercent))
+    ? Math.min(99, Math.max(0, Math.round(Number(ext.quotaThresholdPercent))))
+    : 0;
+  if (thInput) thInput.value = String(thVal);
+  if (thHint) {
+    const qPct = typeof agyInfo?.quotaPercent === 'number' && Number.isFinite(agyInfo.quotaPercent)
+      ? `当前剩余 ${agyInfo.quotaPercent}% · `
+      : '';
+    thHint.textContent = thVal > 0
+      ? `${qPct}≤${thVal}% 主动切换备用 API`
+      : `${qPct}填 20 即 ≤20% 主动切；0 仅 429 兜底`;
+  }
 
   const oUrl = document.getElementById('obOpenaiBaseUrl');
   const oKey = document.getElementById('obOpenaiApiKey');
@@ -1061,8 +1333,13 @@ function renderExternalApiPanel(agyInfo) {
     gBdg.className = ext.hasGeminiApiKey ? 'meta ok' : 'meta';
   }
 
-  const visChk = document.getElementById('obExtVisionEnabled');
-  if (visChk) visChk.checked = ext.visionEnabled !== false;
+  obVisionInput.disabled = false;
+  obVisionInput.checked = ext.visionEnabled !== false;
+  obLegacyEffort = ext.deepseekEffort || 'default';
+  obActiveTarget = '';
+  obDrafts.clear();
+  obDrafts.set(obTarget(), ext.openaiReasoning || {});
+  resetObModelOptions();
 
   const bMode = agyInfo?.backendMode || 'auto';
   const detailsEl = document.getElementById('obAgyEngineDetails');
@@ -1078,10 +1355,16 @@ function renderAgyEngineBadge(agyInfo) {
   const mode = agyInfo.backendMode || 'auto';
   const ext = agyInfo.externalApi || {};
   const isoSuffix = (agyInfo.botAgyHomeEnabled || agyInfo.botAgyHome) ? ' · 🛡️ CLI 独立目录已隔离' : '';
+  const thVal = Number.isFinite(Number(ext.quotaThresholdPercent))
+    ? Math.min(99, Math.max(0, Math.round(Number(ext.quotaThresholdPercent))))
+    : 0;
+  const qPctText = typeof agyInfo.quotaPercent === 'number' && Number.isFinite(agyInfo.quotaPercent)
+    ? ` · 当前额度 ${agyInfo.quotaPercent}%`
+    : '';
   const fbSuffix = ext.autoFallbackOnQuota
     ? (ext.fallbackReady
-        ? ` · 🛡️ 429自动降级(${ext.effectiveFallbackProvider === 'gemini-api' ? 'Gemini API' : 'OpenAI API'})已开启`
-        : ' · ⚠️ 429自动降级待填密钥')
+        ? ` · 🛡️ 自动切换(${ext.effectiveFallbackProvider === 'gemini-api' ? 'Gemini API' : 'OpenAI API'}${thVal > 0 ? ` · ≤${thVal}%` : ' · 429'})已开启${qPctText}`
+        : ' · ⚠️ 自动切换待填密钥')
     : '';
 
   if (mode === 'openai-compat') {
@@ -1107,7 +1390,13 @@ function renderAgyEngineBadge(agyInfo) {
     return;
   }
   if (agyInfo.quotaFallbackActive) {
-    statusEl.textContent = `⚡ AGY 429 冷却中，当前已由备用 ${agyInfo.quotaFallbackBackend === 'gemini-api' ? 'Google Gemini API' : 'OpenAI 兼容 API'} 无感接管回复`;
+    const fb = getQuotaFallbackMeta({ backend: 'agy-cli', agy: agyInfo });
+    const fbName = [fb.providerLabel, fb.model, fb.effort && '思考：' + fb.effort].filter(Boolean).join(' · ');
+    if (agyInfo.quotaFallbackReason === 'threshold') {
+      statusEl.textContent = `⚡ AGY 剩余额度 ${agyInfo.quotaPercent ?? '?'}% · 设定阈值 ${agyInfo.quotaThresholdPercent || thVal}% · ${fbName} 接管中，额度恢复后自动切回 AGY`;
+    } else {
+      statusEl.textContent = `⚡ AGY 429 冷却中，当前已由备用 ${fbName} 无感接管回复`;
+    }
     statusEl.className = 'meta ok';
     renderObAgyChecklistItem(agyInfo);
     return;
@@ -1154,11 +1443,18 @@ document.querySelectorAll('[data-ext-preset]').forEach((btn) => {
     if (!preset) return;
     const urlInput = document.getElementById('obOpenaiBaseUrl');
     const modInput = document.getElementById('obOpenaiModel');
+    if (urlInput && urlInput.value !== preset.baseUrl) {
+      const key = document.getElementById('obOpenaiApiKey');
+      if (key) key.value = '';
+      const badge = document.getElementById('obOpenaiKeyBadge');
+      if (badge) badge.textContent = '切换服务商后请填写对应 API Key';
+    }
     if (urlInput) urlInput.value = preset.baseUrl;
     if (modInput) modInput.value = preset.model;
+    resetObModelOptions();
     const testMsg = document.getElementById('obExtApiTestMsg');
     if (testMsg) {
-      testMsg.textContent = `已填入 ${btn.textContent} 端点与推荐模型，请填写 API Key 后测试或保存`;
+      testMsg.textContent = `已填入 ${btn.textContent} 端点与推荐模型，请确认密钥后测试或保存`;
       testMsg.className = 'meta';
     }
   });
@@ -1180,7 +1476,8 @@ document.getElementById('obTestExtApiBtn')?.addEventListener('click', async func
     const externalApi = collectExternalApiFormPayload();
     const r = await api('/api/agy/external-test', 'POST', { provider, externalApi });
     if (r?.ok) {
-      const text = `✅ 连通正常 · ${r.model || ''} · ${Number(r.latencyMs) || 0}ms（回复: ${r.sampleReply || 'OK'}）`;
+      const effort = provider === 'openai-compat' ? externalEffortLabel(externalApi) : '';
+      const text = `✅ 连通正常${effort ? ` · 思考：${effort}` : ''} · ${r.model || ''} · ${Number(r.latencyMs) || 0}ms（回复: ${r.sampleReply || 'OK'}）`;
       if (msgEl) {
         msgEl.textContent = text;
         msgEl.className = 'meta ok';
@@ -1405,1388 +1702,3 @@ let v2PresetApplying = false;
 let v2PresetEditorState = { mode: 'create', id: '' };
 let v2PresetDeleteArmedId = '';
 let v2PresetDeleteArmedTimer = null;
-
-function openV2PresetEditor({ mode = 'create', id = '', initialName = '' } = {}) {
-  const bar = document.getElementById('v2PresetEditorBar');
-  const label = document.getElementById('v2PresetEditorLabel');
-  const input = document.getElementById('v2PresetNameInput');
-  const confirmBtn = document.getElementById('v2PresetEditorConfirmBtn');
-  if (!bar || !input) return;
-  v2PresetEditorState = { mode, id: String(id || '') };
-  const existingCount = Array.isArray(v2CustomPresetsCache) ? v2CustomPresetsCache.length : 0;
-  if (mode === 'rename') {
-    if (label) label.textContent = '重命名预设：';
-    if (confirmBtn) confirmBtn.textContent = '确认改名';
-    input.value = initialName || '';
-  } else {
-    if (label) label.textContent = '另存当前设置为预设：';
-    if (confirmBtn) confirmBtn.textContent = '保存预设';
-    input.value = initialName || `场景预设 ${existingCount + 1}`;
-  }
-  bar.hidden = false;
-  requestAnimationFrame(() => {
-    input.focus();
-    input.select();
-  });
-}
-
-function closeV2PresetEditor() {
-  const bar = document.getElementById('v2PresetEditorBar');
-  if (bar) bar.hidden = true;
-}
-
-async function saveV2CustomPreset({
-  silent = false,
-  id = '',
-  name = '',
-  createNew = false,
-  setActive = true,
-} = {}) {
-  try {
-    if (!silent && typeof v2Dirty !== 'undefined' && v2Dirty.size > 0 && typeof saveV2Config === 'function') {
-      await saveV2Config({ preserveActivePreset: true });
-    }
-    const payload = { action: 'save', setActive };
-    if (id) payload.id = id;
-    if (name) payload.name = name;
-    if (createNew) payload.createNew = true;
-    const r = await api('/api/socialV2/custom-preset', 'POST', payload);
-    if (r && r.ok) {
-      if (typeof renderV2CustomPresetsList === 'function') {
-        renderV2CustomPresetsList(r.customPresets, r.customPreset || null);
-      } else if (typeof renderV2CustomPresetCard === 'function') {
-        renderV2CustomPresetCard(r.customPreset || null, r.customPresets);
-      }
-      if (typeof syncV2PresetCards === 'function' && !silent && setActive) {
-        syncV2PresetCards(r.activePreset || (r.preset?.id ? `custom:${r.preset.id}` : 'custom'));
-      }
-      if (!silent) {
-        const savedName = r.preset?.name || name || '自定义预设';
-        const v2Msg = document.getElementById('v2EcoPresetMsg');
-        if (v2Msg) {
-          v2Msg.textContent = createNew
-            ? `✅ 已新建并启用场景预设「${savedName}」（日常微调设置不会覆盖它）`
-            : `✅ 已用当前页面设置更新预设「${savedName}」`;
-          v2Msg.className = 'meta ok';
-        }
-        showConsoleToast(createNew ? `✅ 已保存新预设「${savedName}」` : `✅ 已更新预设「${savedName}」`);
-      }
-      return true;
-    }
-    if (!silent) showConsoleToast('❌ 保存场景预设失败：' + (r?.error || '未知错误'));
-  } catch (err) {
-    if (!silent) showConsoleToast('❌ 保存场景预设失败：' + (err?.message ?? err));
-  }
-  return false;
-}
-
-async function applyV2CustomPresetById(customId = '') {
-  if (v2PresetApplying) return;
-  v2PresetApplying = true;
-  if (typeof syncV2PresetCards === 'function') {
-    syncV2PresetCards(customId ? `custom:${customId}` : 'custom');
-  }
-  try {
-    const payload = { action: 'apply', forceSyncSessions: true };
-    if (customId) payload.id = customId;
-    const r = await api('/api/socialV2/custom-preset', 'POST', payload);
-    if (r && r.ok) {
-      if (typeof loadV2Config === 'function') await loadV2Config();
-      if (typeof v2Dirty !== 'undefined' && typeof syncV2SaveBar === 'function') {
-        v2Dirty.clear();
-        syncV2SaveBar();
-      }
-      if (typeof renderV2WakeMonitor === 'function') void renderV2WakeMonitor();
-      if (typeof refreshSlang === 'function') void Promise.resolve(refreshSlang()).catch(() => {});
-      if (typeof refreshV2HubSlangCfg === 'function') void Promise.resolve(refreshV2HubSlangCfg()).catch(() => {});
-      void Promise.resolve(refresh()).catch(() => {});
-      const activeKey = r.activePreset || (customId ? `custom:${customId}` : 'custom');
-      if (typeof syncV2PresetCards === 'function') syncV2PresetCards(activeKey);
-      if (typeof updateV2PromptOverheadCard === 'function') updateV2PromptOverheadCard();
-      const appliedName = r.preset?.name || '自定义预设';
-      const syncHint = r.forceSyncedCount ? `（已刷新 ${r.forceSyncedCount} 个存量会话）` : '';
-      const v2Msg = document.getElementById('v2EcoPresetMsg');
-      if (v2Msg) {
-        v2Msg.textContent = `✅ 已切换至预设「${appliedName}」${syncHint}`;
-        v2Msg.className = 'meta ok';
-      }
-      showConsoleToast(`✅ 已切换至「${appliedName}」${syncHint}`);
-    } else {
-      if (typeof loadV2Config === 'function') await loadV2Config();
-      showConsoleToast('❌ 切换预设失败：' + (r?.error || '未知错误'));
-    }
-  } catch (err) {
-    if (typeof loadV2Config === 'function') await loadV2Config();
-    showConsoleToast('❌ 切换预设失败：' + (err?.message ?? err));
-  } finally {
-    v2PresetApplying = false;
-  }
-}
-
-async function renameV2CustomPresetById(customId, nextName) {
-  const trimmed = String(nextName || '').trim();
-  if (!customId || !trimmed) {
-    showConsoleToast('请输入预设名称');
-    return false;
-  }
-  try {
-    const r = await api('/api/socialV2/custom-preset', 'POST', { action: 'rename', id: customId, name: trimmed });
-    if (r && r.ok) {
-      if (typeof renderV2CustomPresetsList === 'function') {
-        renderV2CustomPresetsList(r.customPresets, r.customPreset || null);
-      }
-      if (typeof syncV2PresetCards === 'function') {
-        syncV2PresetCards(r.activePreset || '');
-      }
-      showConsoleToast(`✅ 已重命名为「${r.preset?.name || trimmed}」`);
-      return true;
-    }
-    showConsoleToast('❌ 重命名失败：' + (r?.error || '未知错误'));
-  } catch (err) {
-    showConsoleToast('❌ 重命名失败：' + (err?.message ?? err));
-  }
-  return false;
-}
-
-async function deleteV2CustomPresetById(customId) {
-  if (!customId) return false;
-  try {
-    const r = await api('/api/socialV2/custom-preset', 'POST', { action: 'delete', id: customId });
-    if (r && r.ok) {
-      if (typeof renderV2CustomPresetsList === 'function') {
-        renderV2CustomPresetsList(r.customPresets, r.customPreset || null);
-      }
-      if (typeof syncV2PresetCards === 'function') {
-        syncV2PresetCards(r.activePreset || '');
-      }
-      const v2Msg = document.getElementById('v2EcoPresetMsg');
-      if (v2Msg) {
-        v2Msg.textContent = '🗑️ 已删除该自定义场景预设';
-        v2Msg.className = 'meta';
-      }
-      showConsoleToast('🗑️ 已删除自定义预设');
-      return true;
-    }
-    showConsoleToast('❌ 删除预设失败：' + (r?.error || '未知错误'));
-  } catch (err) {
-    showConsoleToast('❌ 删除预设失败：' + (err?.message ?? err));
-  }
-  return false;
-}
-
-async function submitV2PresetEditor() {
-  const input = document.getElementById('v2PresetNameInput');
-  const name = String(input?.value || '').trim();
-  if (!name) {
-    showConsoleToast('请先输入场景预设名称');
-    input?.focus();
-    return;
-  }
-  let ok = false;
-  if (v2PresetEditorState.mode === 'rename' && v2PresetEditorState.id) {
-    ok = await renameV2CustomPresetById(v2PresetEditorState.id, name);
-  } else {
-    ok = await saveV2CustomPreset({ silent: false, name, createNew: true, setActive: true });
-  }
-  if (ok) closeV2PresetEditor();
-}
-
-async function applyV2WakeEcoPreset(presetId) {
-  if (v2PresetApplying) return;
-  if (presetId === 'custom') {
-    const customCardEl = document.getElementById('v2CustomPresetCard');
-    const hasAny = (typeof v2CustomPresetsCache !== 'undefined' && Array.isArray(v2CustomPresetsCache) && v2CustomPresetsCache.length > 0)
-      || (typeof v2CustomPresetCache !== 'undefined' && Boolean(v2CustomPresetCache));
-    if (!hasAny || customCardEl?.dataset?.manualTuning === '1') {
-      openV2PresetEditor({ mode: 'create' });
-      return;
-    }
-    const firstId = (Array.isArray(v2CustomPresetsCache) && v2CustomPresetsCache[0]?.id) || '';
-    await applyV2CustomPresetById(firstId);
-    return;
-  }
-  const presets = {
-    eco: {
-      label: '🛡️ 极致省流档（推荐）',
-      disableSlang: true,
-      sticker: {
-        enabled: true,
-        includeInPrompt: false,
-        sendProbability: 1,
-      },
-      smartChime: {
-        chimeProbability: 0,
-      },
-      wake: {
-        defaultMode: 'diving',
-        preSleepWaitEnabled: false,
-        recommendedDefaultInfinite: true,
-        recommendedProbability: 0,
-        recommendedAtMention: true,
-        recommendedNameMention: true,
-        recommendedQuestion: false,
-        recommendedPoke: true,
-        maxWakePerMinute: 1,
-        maxWakePerHour: 10,
-      },
-      proactive: {
-        enabled: false,
-        ownerPrivateEnabled: false,
-      },
-      send: {
-        maxSendPerMinute: 12,
-        maxSendPerHour: 90,
-      },
-    },
-    balanced: {
-      label: '⚖️ 均衡群友档',
-      disableSlang: true,
-      sticker: {
-        enabled: true,
-        includeInPrompt: true,
-        sendProbability: 1,
-      },
-      smartChime: {
-        chimeProbability: 0.1,
-      },
-      wake: {
-        defaultMode: 'diving',
-        preSleepWaitEnabled: false,
-        recommendedDefaultInfinite: true,
-        recommendedProbability: 0.03,
-        recommendedAtMention: true,
-        recommendedNameMention: true,
-        recommendedQuestion: false,
-        recommendedPoke: true,
-        maxWakePerMinute: 1,
-        maxWakePerHour: 15,
-      },
-      proactive: {
-        enabled: false,
-        ownerPrivateEnabled: false,
-      },
-      send: {
-        maxSendPerMinute: 20,
-        maxSendPerHour: 150,
-      },
-    },
-    lively: {
-      label: '🔥 活跃群聊档（互动 + 控耗）',
-      disableSlang: false,
-      enableSlang: true,
-      sticker: {
-        enabled: true,
-        includeInPrompt: true,
-        sendProbability: 1,
-      },
-      smartChime: {
-        chimeProbability: 0.2,
-      },
-      wake: {
-        defaultMode: 'diving',
-        preSleepWaitEnabled: false,
-        recommendedDefaultInfinite: true,
-        recommendedProbability: 0.05,
-        recommendedAtMention: true,
-        recommendedNameMention: true,
-        recommendedQuestion: true,
-        recommendedPoke: true,
-        maxWakePerMinute: 2,
-        maxWakePerHour: 20,
-      },
-      proactive: {
-        enabled: true,
-        ownerPrivateEnabled: true,
-        probability: 0.2,
-      },
-      send: {
-        maxSendPerMinute: 28,
-        maxSendPerHour: 210,
-      },
-    },
-    full: {
-      label: '🚀 全功能完整模式',
-      disableSlang: false,
-      enableSlang: true,
-      enableAllTools: true,
-      provideRecommendations: true,
-      sticker: {
-        enabled: true,
-        includeInPrompt: true,
-        sendProbability: 1,
-      },
-      smartChime: {
-        chimeProbability: 0.3,
-      },
-      wake: {
-        defaultMode: 'diving',
-        preSleepWaitEnabled: true,
-        recommendedDefaultInfinite: true,
-        recommendedProbability: 0.08,
-        recommendedAtMention: true,
-        recommendedNameMention: true,
-        recommendedQuestion: true,
-        recommendedPoke: true,
-        maxWakePerMinute: 3,
-        maxWakePerHour: 30,
-      },
-      proactive: {
-        enabled: true,
-        ownerPrivateEnabled: true,
-        probability: 0.35,
-      },
-      send: {
-        maxSendPerMinute: 36,
-        maxSendPerHour: 280,
-      },
-    },
-  };
-  const chosen = presets[presetId];
-  if (!chosen) return;
-  if (typeof window !== 'undefined') {
-    window.__cancelWakeSlidersAutoSave?.();
-    window.__cancelScopedV2AutoSave?.();
-    window.__lgSliderEngine?.releaseAll?.({ resetNativeDrag: true });
-    if (document.activeElement?.matches?.('input[type="range"].lg-slider')) {
-      try { document.activeElement.blur(); } catch {}
-    }
-  }
-  v2PresetApplying = true;
-  if (typeof syncV2PresetCards === 'function') {
-    syncV2PresetCards(presetId);
-  }
-  try {
-    let autoBackedUp = false;
-    let hasExistingCustom = (typeof v2CustomPresetsCache !== 'undefined' && Array.isArray(v2CustomPresetsCache) && v2CustomPresetsCache.length > 0)
-      || (typeof v2CustomPresetCache !== 'undefined' && Boolean(v2CustomPresetCache));
-    if (!hasExistingCustom && (typeof v2ConfigLoadedOnce === 'undefined' || !v2ConfigLoadedOnce)) {
-      try {
-        const probe = await api('/api/socialV2/config');
-        const probeList = probe?.config?.customPresets;
-        if ((Array.isArray(probeList) && probeList.length > 0) || probe?.config?.customPreset) {
-          hasExistingCustom = true;
-          if (typeof renderV2CustomPresetsList === 'function') {
-            renderV2CustomPresetsList(probeList, probe?.config?.customPreset || null);
-          }
-        }
-      } catch {}
-    }
-    if (!hasExistingCustom) {
-      autoBackedUp = await saveV2CustomPreset({ silent: true, name: '初始备份', createNew: true, setActive: false });
-    }
-    if (lastKnownStatus && lastKnownStatus.mode !== 'reserved2' && (presetId === 'eco' || presetId === 'full')) {
-      await api('/api/mode', 'POST', { mode: 'reserved2' });
-    }
-    // 黑话开关走 /api/slang/config（/api/slang 的 POST 是「新增词条」接口，传 enabled 会被当成空词条拒绝）。
-    // 省流档只关后台学习与联网研究，保留已确认词库注入，避免误伤你手动维护的黑话。
-    if (chosen.disableSlang) {
-      try { await api('/api/slang/config', 'POST', { autoExtract: false, autoResearch: false, autoConfirm: false }); } catch {}
-    } else if (chosen.enableSlang) {
-      try { await api('/api/slang/config', 'POST', { enabled: true, autoExtract: true, autoResearch: true, autoConfirm: true }); } catch {}
-    }
-    const ecoHintText = '推荐一步省流收尾：发言时在 qq_send_message 中直接传入 throughSeq（及可选 stickerId）一步完成回复与已读收尾；不发言则直接调用 qq_mark_read(throughSeq) 结束回合。潜水建议设 infinite: true，保留 @/名字/关键词/拍一拍唤醒。';
-    const payload = {
-      enabled: true,
-      activePreset: presetId,
-      wake: { ...chosen.wake, recommendedHint: ecoHintText },
-      proactive: chosen.proactive,
-      forceSyncSessions: true,
-    };
-    if (chosen.provideRecommendations !== undefined) {
-      payload.provideRecommendations = chosen.provideRecommendations;
-    }
-    if (chosen.sticker) {
-      payload.sticker = chosen.sticker;
-    }
-    if (chosen.smartChime) {
-      payload.smartChime = chosen.smartChime;
-    }
-    // 颜文字开关在「人设与性格」页独立维护，切换内置场景预设时不覆盖用户偏好
-    if (chosen.send) {
-      payload.send = chosen.send;
-    }
-    if (chosen.enableAllTools) {
-      const tools = {};
-      document.querySelectorAll('[data-v2-tool]').forEach((el) => {
-        const k = el.dataset.v2Tool;
-        if (!k) return;
-        if (k === 'setStickerRemark') tools[k] = false;
-        else if (k === 'sendVoice') tools[k] = Boolean(el.checked);
-        else tools[k] = true;
-      });
-      if (Object.keys(tools).length) payload.tools = tools;
-    }
-    const r = await api('/api/socialV2/config', 'POST', payload);
-    if (r && r.ok) {
-      if (typeof loadV2Config === 'function') await loadV2Config();
-      if (typeof v2Dirty !== 'undefined' && typeof syncV2SaveBar === 'function') {
-        v2Dirty.clear();
-        syncV2SaveBar();
-      }
-      if (typeof renderV2WakeMonitor === 'function') void renderV2WakeMonitor();
-      if (typeof refreshSlang === 'function') void Promise.resolve(refreshSlang()).catch(() => {});
-      if (typeof refreshV2HubSlangCfg === 'function') void Promise.resolve(refreshV2HubSlangCfg()).catch(() => {});
-      void Promise.resolve(refresh()).catch(() => {});
-      if (typeof syncV2PresetCards === 'function') {
-        syncV2PresetCards(presetId);
-      } else {
-        document.querySelectorAll('[data-v2-eco-preset]').forEach((btn) => {
-          const on = btn.dataset.v2EcoPreset === presetId;
-          btn.classList.toggle('primary', on);
-          btn.classList.toggle('is-active', on);
-          const act = btn.querySelector('.v2-preset-action');
-          if (act) act.textContent = on ? '当前生效' : '切换';
-        });
-      }
-      if (typeof updateV2PromptOverheadCard === 'function') updateV2PromptOverheadCard();
-      const actionSummary = chosen.enableSlang
-        ? '已开启全套工具、5 分钟蹲守与后台黑话'
-        : (chosen.disableSlang ? '已同步关闭 5 分钟蹲守、后台黑话' : '已同步关闭 5 分钟蹲守');
-      const syncHint = r.forceSyncedCount
-        ? `（${actionSummary}，并刷新 ${r.forceSyncedCount} 个存量会话${autoBackedUp ? '；原配置已自动备份至自定义' : ''}）`
-        : `（${actionSummary}${autoBackedUp ? '；原配置已自动备份至自定义' : ''}）`;
-      const v2Msg = document.getElementById('v2EcoPresetMsg');
-      if (v2Msg) {
-        v2Msg.textContent = `✅ 已切换至 ${chosen.label}${syncHint}`;
-        v2Msg.className = 'meta ok';
-      }
-      showConsoleToast(`✅ 已启用 ${chosen.label}${syncHint}`);
-    } else {
-      if (typeof loadV2Config === 'function') await loadV2Config();
-      showConsoleToast('❌ 应用预设失败：' + (r?.error || '未知错误'));
-    }
-  } catch (err) {
-    if (typeof loadV2Config === 'function') await loadV2Config();
-    showConsoleToast('❌ 应用预设失败：' + (err?.message ?? err));
-  } finally {
-    v2PresetApplying = false;
-  }
-}
-
-document.getElementById('obApplyEcoPresetBtn')?.addEventListener('click', () => applyV2WakeEcoPreset('eco'));
-document.getElementById('v2SaveCustomPresetBtn')?.addEventListener('click', () => openV2PresetEditor({ mode: 'create' }));
-document.getElementById('v2PresetEditorConfirmBtn')?.addEventListener('click', () => { void submitV2PresetEditor(); });
-document.getElementById('v2PresetEditorCancelBtn')?.addEventListener('click', () => closeV2PresetEditor());
-document.getElementById('v2PresetNameInput')?.addEventListener('keydown', (ev) => {
-  if (ev.key === 'Enter') {
-    ev.preventDefault();
-    void submitV2PresetEditor();
-  } else if (ev.key === 'Escape') {
-    ev.preventDefault();
-    closeV2PresetEditor();
-  }
-});
-document.querySelectorAll('[data-v2-eco-preset]').forEach((btn) => {
-  btn.addEventListener('click', () => applyV2WakeEcoPreset(btn.dataset.v2EcoPreset));
-});
-document.getElementById('v2CustomPresetsList')?.addEventListener('click', (ev) => {
-  const actEl = ev.target.closest('[data-v2-custom-act]');
-  if (actEl) {
-    ev.preventDefault();
-    ev.stopPropagation();
-    const act = actEl.dataset.v2CustomAct;
-    const id = actEl.dataset.id || '';
-    const found = (Array.isArray(v2CustomPresetsCache) ? v2CustomPresetsCache : []).find((p) => p.id === id);
-    if (act === 'overwrite') {
-      void saveV2CustomPreset({ silent: false, id, name: found?.name || '', createNew: false, setActive: true });
-    } else if (act === 'rename') {
-      openV2PresetEditor({ mode: 'rename', id, initialName: found?.name || '' });
-    } else if (act === 'delete') {
-      if (v2PresetDeleteArmedId !== id) {
-        v2PresetDeleteArmedId = id;
-        actEl.textContent = '确认?';
-        actEl.classList.add('is-confirming');
-        if (v2PresetDeleteArmedTimer) clearTimeout(v2PresetDeleteArmedTimer);
-        v2PresetDeleteArmedTimer = setTimeout(() => {
-          if (v2PresetDeleteArmedId === id) v2PresetDeleteArmedId = '';
-          if (actEl.isConnected) {
-            actEl.textContent = '×';
-            actEl.classList.remove('is-confirming');
-          }
-        }, 3000);
-        return;
-      }
-      if (v2PresetDeleteArmedTimer) clearTimeout(v2PresetDeleteArmedTimer);
-      v2PresetDeleteArmedId = '';
-      void deleteV2CustomPresetById(id);
-    }
-    return;
-  }
-  const cardBtn = ev.target.closest('[data-v2-custom-id]');
-  if (cardBtn && cardBtn.dataset.v2CustomId) {
-    void applyV2CustomPresetById(cardBtn.dataset.v2CustomId);
-  }
-});
-
-async function renderV2WakeMonitor() {
-  const listEl = document.getElementById('v2WakeMonitorList');
-  const sumEl = document.getElementById('v2WakeMonitorSummary');
-  if (!listEl) return;
-  try {
-    if (!window.__msCatalogLoaded && typeof refreshDshModel === 'function') {
-      try { await refreshDshModel(false, { keepMsg: true }); } catch {}
-    }
-    const r = await api('/api/socialV2/states');
-    if (!r || !r.ok) {
-      listEl.innerHTML = `<div class="meta err">读取失败：${esc(r?.error || '未知错误')}</div>`;
-      return;
-    }
-    if (r.globalModel && typeof msGlobalModelState === 'object') {
-      if (r.globalModel.model) msGlobalModelState.model = String(r.globalModel.model);
-      if (r.globalModel.effort) msGlobalModelState.effort = String(r.globalModel.effort);
-    }
-    if (r.sessionModelOverrides && typeof r.sessionModelOverrides === 'object' && typeof msSessionModelOverrides !== 'undefined') {
-      msSessionModelOverrides = r.sessionModelOverrides;
-      if (typeof renderModelScopeSidebar === 'function') renderModelScopeSidebar();
-      if (typeof selectModelStudioScope === 'function' && typeof msSelectedScopeKey === 'string') {
-        selectModelStudioScope(msSelectedScopeKey, { animate: false });
-      }
-    }
-    const convs = Array.isArray(r.conversations) ? r.conversations : [];
-    const lim = r.limits || {};
-    const maxHour = Number(lim.maxWakePerHour) || 0;
-    const recProb = Number(lim.recommendedProbability ?? 0.05);
-    if (sumEl) {
-      sumEl.textContent = `共 ${convs.length} 个会话 · 常规上限 ${maxHour ? `${maxHour} 次/小时` : '不限'}（直接 @ 保底 ${maxHour ? Math.max(maxHour * 3, 60) : '不限'} 次/小时）· ${lim.lockAgentWakeOverride !== false ? '🔒 档位已锁定' : '🔓 允许猫自调'}`;
-    }
-    if (!convs.length) {
-      listEl.innerHTML = '<div class="meta">暂无群聊/私聊唤醒状态记录，群里发一条消息后即在此实时显示。</div>';
-      return;
-    }
-    const isGroupWakeKey = (k) => /^(?:(?:qq|wechat):)?group:/.test(String(k || ''));
-    const sessionOverrides = r.sessionWakeOverrides && typeof r.sessionWakeOverrides === 'object' ? r.sessionWakeOverrides : {};
-    const presetBadgeMap = {
-      at_only: '<span class="pill apple-badge-amber">🔕 仅 @ 唤醒</span>',
-      eco: '<span class="pill">🌱 省流预设</span>',
-      balanced: '<span class="pill">⚖️ 均衡预设</span>',
-      lively: '<span class="pill b">🔥 活跃预设</span>',
-    };
-    const globalModelParts = typeof getModelDisplayParts === 'function'
-      ? getModelDisplayParts(r.globalModel?.model || msGlobalModelState?.model || '', r.globalModel?.effort || msGlobalModelState?.effort || 'medium')
-      : { cleanName: r.globalModel?.model || '默认模型', effort: r.globalModel?.effort || 'medium', effortTitle: r.globalModel?.effort || 'medium', summary: r.globalModel?.model || '默认模型' };
-    const availableFamilies = Array.isArray(msFamilies) ? msFamilies : [];
-    const effortDefsList = Array.isArray(MS_EFFORT_DEFS) ? MS_EFFORT_DEFS : [
-      { id: 'low', title: '低 · Low' },
-      { id: 'medium', title: '中 · Medium' },
-      { id: 'high', title: '高 · High' },
-      { id: 'xhigh', title: '极高 · XHigh' },
-    ];
-    // 群聊排前面，按本小时唤醒数倒序
-    convs.sort((a, b) => {
-      const ag = isGroupWakeKey(a.key) ? 0 : 1;
-      const bg = isGroupWakeKey(b.key) ? 0 : 1;
-      if (ag !== bg) return ag - bg;
-      return (Number(b.wakesLastHour) || 0) - (Number(a.wakesLastHour) || 0);
-    });
-    listEl.innerHTML = convs.map((c) => {
-      const wc = c.wakeConfig || {};
-      const tr = wc.triggers || {};
-      const isGroup = isGroupWakeKey(c.key);
-      const wakePreset = String(c.sessionWakePreset || sessionOverrides[c.key]?.preset || '').trim();
-      const isActiveAll = wc.mode === 'active' || tr.anyMessage === true;
-      const modePill = isActiveAll
-        ? '<span class="pill r">活跃</span>'
-        : '<span class="pill g">潜水</span>';
-      const presetPill = isGroup && presetBadgeMap[wakePreset] ? presetBadgeMap[wakePreset] : '';
-      const customGroupHour = Number(wc.maxWakePerHour) || 0;
-      const effMaxHour = customGroupHour > 0 ? customGroupHour : maxHour;
-      const usedHr = Number(c.wakesLastHour) || 0;
-      const hitLimit = effMaxHour > 0 && usedHr >= effMaxHour;
-      const quotaPill = effMaxHour > 0
-        ? `<span class="pill ${hitLimit ? 'r' : 'b'}">${usedHr} / ${effMaxHour} 次·时${customGroupHour > 0 ? ' (单群)' : ''}${hitLimit ? ' · 常规已满(@仍可用)' : ''}</span>`
-        : `<span class="pill b">本小时 ${usedHr} 次</span>`;
-      const effModel = typeof getEffectiveModelForKey === 'function'
-        ? getEffectiveModelForKey(c.key, c.modelOverride)
-        : { isCustom: Boolean(c.modelOverride?.model), baseId: '', cleanName: globalModelParts.cleanName, effort: globalModelParts.effort, effortTitle: globalModelParts.effortTitle, summary: globalModelParts.summary };
-      const modelPill = `<span class="pill ${effModel.isCustom ? 'b' : ''}" title="当前会话生效模型与思考强度">🤖 ${esc(effModel.summary)}${effModel.isCustom ? ' · 独立' : ' · 全局'}</span>`;
-      const triggers = [];
-      if (tr.atMention) triggers.push('@/引用');
-      if (tr.nameMention) triggers.push('名字');
-      if (tr.poke) triggers.push('拍一拍');
-      if (Array.isArray(tr.keywords) && tr.keywords.length) triggers.push(`词×${tr.keywords.length}`);
-      if (Number(tr.probability) > 0) triggers.push(`随机 ${Math.round(Number(tr.probability) * 100)}%`);
-      if (tr.anyMessage) triggers.push('全部消息');
-      const probPct = Math.min(30, Math.max(0, Math.round((Number(tr.probability) || 0) * 100)));
-      const probZeroHint = isGroup ? `接话概率: ${Math.round((Number(tr.probability) || 0) * 100)}%` : '私聊每条必醒';
-
-      const modelOptParts = [
-        `<option value="__inherit__"${!effModel.isCustom ? ' selected' : ''}>跟随全局（${esc(globalModelParts.summary)}）</option>`,
-      ];
-      let matchedCustomFam = false;
-      for (const fam of availableFamilies) {
-        const sel = effModel.isCustom && effModel.baseId === fam.baseId;
-        if (sel) matchedCustomFam = true;
-        modelOptParts.push(`<option value="${esc(fam.baseId)}"${sel ? ' selected' : ''}>${esc(fam.cleanName)}</option>`);
-      }
-      if (effModel.isCustom && !matchedCustomFam && effModel.baseId) {
-        modelOptParts.push(`<option value="${esc(effModel.baseId)}" selected>${esc(effModel.cleanName || effModel.baseId)}</option>`);
-      }
-
-      const activeFamObj = effModel.isCustom
-        ? availableFamilies.find((f) => f.baseId === effModel.baseId) || null
-        : null;
-      const supportedEfforts = (activeFamObj && typeof getFamilySupportedEfforts === 'function')
-        ? getFamilySupportedEfforts(activeFamObj)
-        : ['low', 'medium', 'high', 'xhigh'];
-      const effortOptParts = [];
-      if (!effModel.isCustom) {
-        effortOptParts.push(`<option value="${esc(globalModelParts.effort)}" selected>跟随全局（${esc(globalModelParts.effortTitle)}）</option>`);
-      } else {
-        for (const def of effortDefsList) {
-          if (!supportedEfforts.includes(def.id)) continue;
-          const sel = effModel.effort === def.id;
-          effortOptParts.push(`<option value="${esc(def.id)}"${sel ? ' selected' : ''}>${esc(def.title)}</option>`);
-        }
-        if (!supportedEfforts.includes(effModel.effort)) {
-          effortOptParts.push(`<option value="${esc(effModel.effort)}" selected>${esc(effModel.effort)}</option>`);
-        }
-      }
-
-      const wakeModelBarHtml = `<div class="wake-group-tune wake-model-tune" style="margin-top:6px">`
-        + `<div class="wake-group-tune-row" style="gap:8px;align-items:center">`
-        + `<label style="margin:0;flex:0 0 88px;font-weight:600">🤖 本会话模型</label>`
-        + `<select data-wake-model-select="${esc(c.key)}" data-prev-model="${esc(effModel.isCustom ? effModel.baseId : '__inherit__')}" style="flex:1;min-width:150px;padding:4px 8px;font-size:12px" aria-label="本会话模型">`
-        + modelOptParts.join('')
-        + `</select></div>`
-        + `<div class="wake-group-tune-row" style="gap:8px;align-items:center">`
-        + `<label style="margin:0;flex:0 0 88px;font-weight:600">🧠 思考强度</label>`
-        + `<select data-wake-effort-select="${esc(c.key)}" data-prev-effort="${esc(effModel.effort)}"${effModel.isCustom ? '' : ' disabled'} style="flex:1;min-width:150px;padding:4px 8px;font-size:12px" aria-label="本会话思考强度">`
-        + effortOptParts.join('')
-        + `</select></div>`
-        + `</div>`;
-
-      const wakePresetBarHtml = isGroup
-        ? `<div class="wake-group-tune" style="margin-top:8px">`
-          + `<div class="wake-group-tune-row" style="gap:8px;align-items:center">`
-          + `<label style="margin:0;flex:0 0 auto;font-weight:600">🎚️ 本群活跃度：</label>`
-          + `<select data-group-wake-preset="${esc(c.key)}" data-prev-preset="${esc(wakePreset || 'inherit')}" style="flex:1;min-width:165px;padding:4px 8px;font-size:12px" aria-label="本群活跃度">`
-          + `<option value="inherit"${!wakePreset ? ' selected' : ''}>跟随全局档位</option>`
-          + `<option value="at_only"${wakePreset === 'at_only' ? ' selected' : ''}>🔕 仅 @ 唤醒（不随机插话、不主动冒泡）</option>`
-          + `<option value="eco"${wakePreset === 'eco' ? ' selected' : ''}>🌱 省流潜水（约 3% · 10 次/时）</option>`
-          + `<option value="balanced"${wakePreset === 'balanced' ? ' selected' : ''}>⚖️ 均衡默认（约 5% · 15 次/时）</option>`
-          + `<option value="lively"${wakePreset === 'lively' ? ' selected' : ''}>🔥 活跃互动（约 12% · 25 次/时）</option>`
-          + `</select></div>`
-          + (wakePreset === 'at_only'
-            ? `<div class="meta" style="margin-top:4px">已锁定为「仅 @ 唤醒」：仅在被直接 @ 或引用回复时触发，已关闭随机插话与主动冒泡。</div>`
-            : '')
-          + `</div>`
-        : '';
-      const customTuneHtml = isGroup && wakePreset !== 'at_only'
-        ? `<div class="wake-group-tune">`
-          + `<div class="wake-group-tune-row"><span style="flex:1">本群随机概率：<b data-group-prob-label="${esc(c.key)}" style="color:var(--accent)">${probPct}%</b></span><span class="meta">0%=仅@与叫名字 · 自动保存</span></div>`
-          + `<input type="range" class="lg-slider" data-group-prob-slider="${esc(c.key)}" min="0" max="30" step="1" value="${probPct}" style="--pct:${(probPct / 30 * 100).toFixed(1)}%">`
-          + `<div class="wake-group-tune-row"><label style="margin:0;flex:0 0 auto">本群小时上限</label><input type="number" data-group-hour-input="${esc(c.key)}" min="0" max="200" value="${customGroupHour || ''}" placeholder="跟随全局(${maxHour || '不限'})" style="width:118px;padding:4px 8px;font-size:12px"><span class="meta" data-group-save-status="${esc(c.key)}">已热生效</span><button type="button" class="small" data-group-save-wake="${esc(c.key)}" hidden>保存</button></div>`
-          + `</div>`
-        : '';
-      const dn = typeof getLiveSessionDisplayName === 'function' ? getLiveSessionDisplayName(c.key) : '';
-      return `<div class="wake-monitor-item">`
-        + `<div class="wake-monitor-top"><strong>${esc(dn || c.key)}${dn ? `<span class="wm-key">${esc(c.key)}</span>` : ''}</strong><div style="display:flex;gap:4px;flex-wrap:wrap">${modePill}${presetPill}${quotaPill}${modelPill}</div></div>`
-        + `<div class="meta">触发：${esc(triggers.join(' / ') || '无')} · ${esc(probZeroHint)} · 上次唤醒：${esc(c.lastWakeReason || '无')}</div>`
-        + wakeModelBarHtml
-        + wakePresetBarHtml
-        + customTuneHtml
-        + `<div class="wake-monitor-actions">`
-        + (isGroup && wakePreset !== 'at_only' ? `<button type="button" class="small" data-wake-reset-diving="${esc(c.key)}" data-wake-prob="${recProb}">切回潜水</button>` : '')
-        + (isGroup ? `<button type="button" class="small" data-wake-open-detail="${esc(c.key)}">⚙️ 群详情</button>` : '')
-        + `<button type="button" class="small" data-wake-reset-quota="${esc(c.key)}">清零计数</button>`
-        + `</div></div>`;
-    }).join('');
-
-    listEl.querySelectorAll('[data-wake-model-select]').forEach((sel) => {
-      sel.addEventListener('change', async () => {
-        const key = sel.dataset.wakeModelSelect;
-        const val = String(sel.value || '__inherit__').trim();
-        const prev = sel.dataset.prevModel || '__inherit__';
-        const effSel = [...listEl.querySelectorAll('[data-wake-effort-select]')].find((el) => el.dataset.wakeEffortSelect === key);
-        sel.disabled = true;
-        if (effSel) effSel.disabled = true;
-        try {
-          if (val === '__inherit__') {
-            await saveSessionModelOverride(key, { inherit: true });
-            showConsoleToast(`✅ 已将 ${key} 恢复跟随全局默认模型`);
-          } else {
-            const desiredEffort = effSel?.value || msGlobalModelState?.effort || 'medium';
-            const resolved = typeof resolveModelFamilyRoute === 'function'
-              ? resolveModelFamilyRoute(val, desiredEffort)
-              : { modelId: val, effort: desiredEffort };
-            await saveSessionModelOverride(key, { model: resolved.modelId, effort: resolved.effort });
-            showConsoleToast(`✅ 已将 ${key} 模型切换为 ${resolved.modelId} (${resolved.effort})`);
-          }
-        } catch (err) {
-          sel.value = prev;
-          showConsoleToast('❌ 模型切换失败：' + (err?.message || err));
-          void renderV2WakeMonitor();
-        }
-      });
-    });
-
-    listEl.querySelectorAll('[data-wake-effort-select]').forEach((sel) => {
-      sel.addEventListener('change', async () => {
-        const key = sel.dataset.wakeEffortSelect;
-        const nextEffort = String(sel.value || 'medium').trim().toLowerCase();
-        const prev = sel.dataset.prevEffort || 'medium';
-        const modelSel = [...listEl.querySelectorAll('[data-wake-model-select]')].find((el) => el.dataset.wakeModelSelect === key);
-        const baseId = String(modelSel?.value || '').trim();
-        if (!baseId || baseId === '__inherit__') return;
-        sel.disabled = true;
-        if (modelSel) modelSel.disabled = true;
-        try {
-          const resolved = typeof resolveModelFamilyRoute === 'function'
-            ? resolveModelFamilyRoute(baseId, nextEffort)
-            : { modelId: baseId, effort: nextEffort };
-          await saveSessionModelOverride(key, { model: resolved.modelId, effort: resolved.effort });
-          showConsoleToast(`✅ 已将 ${key} 思考强度设为 ${resolved.effort}`);
-        } catch (err) {
-          sel.value = prev;
-          showConsoleToast('❌ 思考强度切换失败：' + (err?.message || err));
-          void renderV2WakeMonitor();
-        }
-      });
-    });
-
-    listEl.querySelectorAll('[data-group-wake-preset]').forEach((sel) => {
-      sel.addEventListener('change', async () => {
-        const key = sel.dataset.groupWakePreset;
-        const preset = String(sel.value || 'inherit').trim() || 'inherit';
-        const prev = sel.dataset.prevPreset || 'inherit';
-        const labelMap = { inherit: '跟随全局档位', at_only: '🔕 仅 @ 唤醒', eco: '🌱 省流潜水', balanced: '⚖️ 均衡默认', lively: '🔥 活跃互动' };
-        sel.disabled = true;
-        try {
-          const res = await api('/api/socialV2/session-wake', 'POST', { key, preset });
-          if (res && res.ok) {
-            showConsoleToast(`✅ 已将 ${key} 设为「${labelMap[preset] || preset}」`);
-            if (typeof refreshSessions === 'function') void refreshSessions();
-            void renderV2WakeMonitor();
-          } else {
-            sel.value = prev;
-            showConsoleToast('❌ 切换失败：' + (res?.error || '未知错误'));
-          }
-        } catch (err) {
-          sel.value = prev;
-          showConsoleToast('❌ 切换失败：' + (err?.message || err));
-        } finally {
-          sel.disabled = false;
-        }
-      });
-    });
-
-    listEl.querySelectorAll('[data-wake-open-detail]').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        const key = btn.dataset.wakeOpenDetail;
-        if (!key) return;
-        if (typeof setConsolePage === 'function') setConsolePage('sessions', { focus: true });
-        if (typeof refreshSessions === 'function') {
-          try { await refreshSessions(); } catch {}
-        }
-        if (typeof openSessionDetailDrawer === 'function') {
-          void openSessionDetailDrawer(key);
-        }
-      });
-    });
-
-    upgradeLgGlassSliders(listEl);
-    const groupWakeTimers = new Map();
-    const saveGroupWakeForKey = async (key) => {
-      const sl = [...listEl.querySelectorAll('[data-group-prob-slider]')].find((el) => el.dataset.groupProbSlider === key);
-      const hrInp = [...listEl.querySelectorAll('[data-group-hour-input]')].find((el) => el.dataset.groupHourInput === key);
-      const stSpan = [...listEl.querySelectorAll('[data-group-save-status]')].find((el) => el.dataset.groupSaveStatus === key);
-      const btn = [...listEl.querySelectorAll('[data-group-save-wake]')].find((el) => el.dataset.groupSaveWake === key);
-      const prob = Number((Math.max(0, Math.min(30, Number(sl?.value) || 0)) / 100).toFixed(2));
-      const rawHr = hrInp?.value?.trim() || '';
-      const customHr = rawHr === '' ? 0 : Math.min(200, Math.max(0, Math.round(Number(rawHr) || 0)));
-      if (btn) btn.disabled = true;
-      if (stSpan) stSpan.textContent = '保存中…';
-      try {
-        const res = await api('/api/socialV2/wake-config', 'POST', {
-          key,
-          config: {
-            mode: 'diving',
-            maxWakePerHour: customHr,
-            triggers: { anyMessage: false, probability: prob, atMention: true, nameMention: true, poke: true, question: false },
-          },
-        });
-        if (res && res.ok) {
-          if (stSpan) stSpan.textContent = '✅ 已保存';
-          showConsoleToast(`✅ 已自动保存 ${key} 独立频率（${Math.round(prob * 100)}%${customHr > 0 ? `，上限 ${customHr} 次/时` : '，上限跟随全局'}）`);
-          void renderV2WakeMonitor();
-        } else {
-          if (stSpan) stSpan.textContent = '❌ 失败';
-          showConsoleToast('❌ 保存失败：' + (res?.error || '未知错误'));
-        }
-      } finally {
-        if (btn) btn.disabled = false;
-      }
-    };
-    const scheduleGroupWakeSave = (key, delayMs = 280) => {
-      const prev = groupWakeTimers.get(key);
-      if (prev) clearTimeout(prev);
-      groupWakeTimers.set(key, setTimeout(() => {
-        groupWakeTimers.delete(key);
-        void saveGroupWakeForKey(key);
-      }, delayMs));
-    };
-
-    listEl.querySelectorAll('[data-group-prob-slider]').forEach((sl) => {
-      setLgSliderPct(sl);
-      sl.addEventListener('input', () => {
-        setLgSliderPct(sl);
-        const lbl = [...listEl.querySelectorAll('[data-group-prob-label]')].find((el) => el.dataset.groupProbLabel === sl.dataset.groupProbSlider);
-        if (lbl) lbl.textContent = `${sl.value}%`;
-      });
-      sl.addEventListener('change', () => scheduleGroupWakeSave(sl.dataset.groupProbSlider, 260));
-    });
-    listEl.querySelectorAll('[data-group-hour-input]').forEach((inp) => {
-      inp.addEventListener('change', () => scheduleGroupWakeSave(inp.dataset.groupHourInput, 260));
-    });
-    listEl.querySelectorAll('[data-group-save-wake]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const key = btn.dataset.groupSaveWake;
-        const prev = groupWakeTimers.get(key);
-        if (prev) { clearTimeout(prev); groupWakeTimers.delete(key); }
-        void saveGroupWakeForKey(key);
-      });
-    });
-
-    listEl.querySelectorAll('[data-wake-reset-diving]').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        const key = btn.dataset.wakeResetDiving;
-        const prob = Number(btn.dataset.wakeProb ?? 0.05) || 0;
-        const res = await api('/api/socialV2/wake-config', 'POST', {
-          key,
-          config: { mode: 'diving', triggers: { anyMessage: false, probability: prob, atMention: true, nameMention: true, poke: true, question: false } },
-        });
-        if (res && res.ok) {
-          showConsoleToast(`🌙 已将 ${key} 强制切回省流潜水（概率 ${Math.round(prob * 100)}%）`);
-          void renderV2WakeMonitor();
-        } else {
-          showConsoleToast('❌ 操作失败：' + (res?.error || '未知错误'));
-        }
-      });
-    });
-
-    listEl.querySelectorAll('[data-wake-reset-quota]').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        const key = btn.dataset.wakeResetQuota;
-        const res = await api('/api/socialV2/wake-quota-reset', 'POST', { key });
-        if (res && res.ok) {
-          showConsoleToast(`↻ 已清零 ${key} 本小时唤醒计数`);
-          void renderV2WakeMonitor();
-        } else {
-          showConsoleToast('❌ 清零失败：' + (res?.error || '未知错误'));
-        }
-      });
-    });
-  } catch (err) {
-    listEl.innerHTML = `<div class="meta err">监控读取失败：${esc(err?.message ?? err)}</div>`;
-  }
-}
-
-let lastDoctorReportCache = null;
-
-function redactDoctorText(raw) {
-  return String(raw || '')
-    .replace(/\/Users\/[^/\s)]+/g, '~')
-    .replace(/\/home\/[^/\s)]+/g, '~')
-    .replace(/[A-Za-z]:\\Users\\[^\\\s)]+/g, '~');
-}
-
-async function triggerDoctorFix(fixAction, btnEl = null) {
-  const orig = btnEl ? btnEl.textContent : '';
-  if (btnEl) {
-    btnEl.disabled = true;
-    btnEl.textContent = '修复中…';
-  }
-  try {
-    const res = await api('/api/doctor/fix', 'POST', { action: fixAction });
-    if (res?.ok) {
-      showConsoleToast(`✅ ${res.message || '自愈操作已完成'}`);
-      await runConsoleDoctor({ manual: false });
-    } else {
-      showConsoleToast('❌ 修复失败：' + (res?.error || '未知错误'));
-    }
-  } catch (err) {
-    showConsoleToast('❌ 修复请求失败：' + (err?.message ?? err));
-  } finally {
-    if (btnEl) {
-      btnEl.disabled = false;
-      btnEl.textContent = orig;
-    }
-  }
-}
-
-async function runConsoleDoctor({ manual = false } = {}) {
-  const box = document.getElementById('doctorReportBox');
-  const scoreBanner = document.getElementById('doctorScoreBanner');
-  const btn = document.getElementById('runDoctorBtn');
-  const timeEl = document.getElementById('doctorCheckedAt');
-  if (!box) return;
-  const origLabel = btn ? btn.textContent : '立即全面体检';
-  if (btn) {
-    btn.disabled = true;
-    btn.textContent = '正在体检…';
-  }
-  if (manual) {
-    box.innerHTML = '<div class="meta">正在逐项检测本机链路、端口冲突、沙箱隔离与客户端 MCP 状态…</div>';
-  }
-  try {
-    const minSpin = manual ? new Promise((resolve) => setTimeout(resolve, 220)) : Promise.resolve();
-    const [r] = await Promise.all([api('/api/doctor'), minSpin]);
-    if (!r || !Array.isArray(r.checks)) {
-      box.innerHTML = `<div class="meta err">体检接口异常：${esc(r?.error || '未知错误')}</div>`;
-      if (manual) showConsoleToast('❌ 体检失败：' + (r?.error || '未知错误'));
-      return;
-    }
-    lastDoctorReportCache = r;
-    let okCount = 0;
-    let warnCount = 0;
-    let failCount = 0;
-    for (const c of r.checks) {
-      if (c.status === 'ok') okCount += 1;
-      else if (c.status === 'warn') warnCount += 1;
-      else failCount += 1;
-    }
-    const score = Number.isFinite(Number(r.score))
-      ? Number(r.score)
-      : Math.max(0, Math.round(((okCount + warnCount * 0.6) / Math.max(1, r.checks.length)) * 100));
-
-    if (scoreBanner) {
-      const scoreCls = failCount > 0 ? 'r' : (warnCount > 0 ? 'b' : 'g');
-      const healthLabel = failCount > 0 ? '需处理异常' : (warnCount > 0 ? '运行良好（有优化建议）' : '全链路健康');
-      const durText = Number.isFinite(Number(r.durationMs)) ? ` · 耗时 ${r.durationMs}ms` : '';
-      scoreBanner.hidden = false;
-      scoreBanner.innerHTML = `<div class="wake-monitor-top">`
-        + `<div><strong>健康度评分：<span style="font-size:16px;color:var(--accent)">${score} / 100</span></strong>`
-        + `<span class="meta" style="margin-left:8px">Node ${esc(r.nodeVersion || '')}${esc(durText)}</span></div>`
-        + `<div style="display:flex;gap:6px;flex-wrap:wrap">`
-        + `<span class="pill ${scoreCls}">${healthLabel}</span>`
-        + `<span class="pill g">${okCount} 正常</span>`
-        + (warnCount ? `<span class="pill b">${warnCount} 注意</span>` : '')
-        + (failCount ? `<span class="pill r">${failCount} 异常</span>` : '')
-        + `</div></div>`
-        + `<div class="meta" style="margin-top:4px">${esc(r.summary || `已完成 ${r.checks.length} 项环境与架构体检`)}</div>`;
-    }
-
-    box.innerHTML = r.checks.map((c, idx) => {
-      const pillCls = c.status === 'ok' ? 'g' : (c.status === 'warn' ? 'b' : 'r');
-      const pillText = c.status === 'ok' ? '正常' : (c.status === 'warn' ? '注意' : '异常');
-      const titleText = c.title || c.name || `检查项 #${idx + 1}`;
-      const summaryText = c.detail || c.summary || '';
-      const latBadge = Number.isFinite(Number(c.latencyMs)) && Number(c.latencyMs) > 0
-        ? `<span class="pill">${Number(c.latencyMs)}ms</span>`
-        : '';
-      const qa = c.quickAction && typeof c.quickAction === 'object' ? c.quickAction : null;
-      let actionHtml = '';
-      if (qa && qa.type === 'fix' && qa.fixAction) {
-        actionHtml = `<button type="button" class="small primary" data-doc-fix="${esc(qa.fixAction)}">${esc(qa.label || '一键修复')}</button>`;
-      } else if (qa && qa.type === 'jump' && qa.page) {
-        actionHtml = `<button type="button" class="small" data-doc-jump-page="${esc(qa.page)}" data-doc-jump-target="${esc(qa.target || '')}">${esc(qa.label || '前往设置')}</button>`;
-      }
-      return `<div class="wake-monitor-item">`
-        + `<div class="wake-monitor-top"><strong>${esc(titleText)}</strong><div style="display:flex;gap:6px;align-items:center">${latBadge}${actionHtml}<span class="pill ${pillCls}">${pillText}</span></div></div>`
-        + `<div class="meta">${esc(summaryText)}</div>`
-        + (c.advice ? `<div class="meta" style="color:var(--accent);margin-top:3px">建议：${esc(c.advice)}</div>` : '')
-        + `</div>`;
-    }).join('');
-
-    box.querySelectorAll('[data-doc-fix]').forEach((fixBtn) => {
-      fixBtn.addEventListener('click', () => void triggerDoctorFix(fixBtn.dataset.docFix, fixBtn));
-    });
-    box.querySelectorAll('[data-doc-jump-page]').forEach((jmpBtn) => {
-      jmpBtn.addEventListener('click', () => {
-        const page = jmpBtn.dataset.docJumpPage;
-        const target = jmpBtn.dataset.docJumpTarget;
-        if (typeof setConsolePage === 'function' && page) {
-          setConsolePage(page, { focus: true });
-        }
-        if (target) {
-          setTimeout(() => {
-            document.getElementById(target)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-          }, 80);
-        }
-      });
-    });
-
-    if (timeEl) {
-      const nowStr = new Date().toLocaleTimeString('zh-CN', { hour12: false });
-      timeEl.textContent = `更新于 ${nowStr}（${score}分 · ${okCount}/${r.checks.length} 正常）`;
-    }
-    if (typeof window.staggerRevealCards === 'function') {
-      window.staggerRevealCards(box.querySelectorAll('.wake-monitor-item'), { baseDelay: 15, stepMs: 28, maxDelay: 240 });
-    }
-    if (manual) {
-      showConsoleToast(`${failCount ? '⚠️' : '✅'} 体检完成（${score}/100）：${okCount} 正常，${warnCount} 注意，${failCount} 异常`);
-    }
-  } catch (err) {
-    box.innerHTML = `<div class="meta err">体检请求失败：${esc(err?.message ?? err)}</div>`;
-    if (manual) showConsoleToast('❌ 体检请求失败：' + (err?.message ?? err));
-  } finally {
-    if (btn) {
-      btn.disabled = false;
-      btn.textContent = origLabel || '立即全面体检';
-    }
-  }
-}
-document.getElementById('runDoctorBtn')?.addEventListener('click', () => void runConsoleDoctor({ manual: true }));
-document.getElementById('doctorAutoHealBtn')?.addEventListener('click', function () {
-  void triggerDoctorFix('auto_heal', this);
-});
-document.getElementById('doctorCopyReportBtn')?.addEventListener('click', async () => {
-  if (!lastDoctorReportCache || !Array.isArray(lastDoctorReportCache.checks)) {
-    await runConsoleDoctor({ manual: false });
-  }
-  const rep = lastDoctorReportCache;
-  if (!rep || !Array.isArray(rep.checks)) {
-    showConsoleToast('⚠️ 暂无可复制的体检报告');
-    return;
-  }
-  const lines = [
-    `### AGY哈基米 · 环境与架构体检报告 (${rep.score ?? '-'} / 100)`,
-    `- 时间：${rep.checkedAt || new Date().toISOString()} · Node ${rep.nodeVersion || ''} · 耗时 ${rep.durationMs ?? 0}ms`,
-    `- 结论：${redactDoctorText(rep.summary || '')}`,
-    '',
-    ...rep.checks.map((c) => {
-      const icon = c.status === 'ok' ? '✅' : (c.status === 'warn' ? '⚠️' : '❌');
-      const adv = c.advice ? ` （建议：${redactDoctorText(c.advice)}）` : '';
-      return `- ${icon} **${c.title || c.name}**：${redactDoctorText(c.detail || c.summary || '')}${adv}`;
-    }),
-  ];
-  if (await copyTextWithFallback(lines.join('\n'))) {
-    showConsoleToast('📋 已复制脱敏后的 Markdown 体检报告');
-  } else {
-    showConsoleToast('⚠️ 面板剪贴板受限，请重试');
-  }
-});
-void runConsoleDoctor({ manual: false });
-
-document.querySelectorAll('#obMcpAllowRulesList [data-copy-mcp-rule]').forEach((btn) => {
-  btn.addEventListener('click', async () => {
-    const rule = btn.getAttribute('data-copy-mcp-rule') || '';
-    const msgEl = document.getElementById('obCopyMcpRulesMsg');
-    const codeEl = btn.closest('.ob-copy-box')?.querySelector('.ob-mcp-rule-code');
-    if (await copyTextWithFallback(rule)) {
-      btn.textContent = '✅ 已复制';
-      if (msgEl) {
-        msgEl.textContent = `✅ 已复制 ${rule}，粘贴到 Antigravity 设置 → Permissions → MCP 添加为 Allow 即可。`;
-        msgEl.className = 'meta ok';
-      }
-      showConsoleToast(`✅ 已复制 ${rule}`);
-    } else {
-      selectElementText(codeEl);
-      if (msgEl) {
-        msgEl.textContent = `⚠️ 面板剪贴板受限，已为你自动选中 ${rule}，直接按 Ctrl+C 复制即可。`;
-        msgEl.className = 'meta err';
-      }
-      showConsoleToast(`已选中 ${rule}，请按 Ctrl+C 复制`);
-    }
-  });
-});
-
-document.getElementById('obCopyMcpRulesBtn')?.addEventListener('click', async () => {
-  const rulesText = 'agy-hakimipara_onebot/*\nagy-hakimipara_onebot-host/*\nagy-hakimipara_web-search-safe/*';
-  const msgEl = document.getElementById('obCopyMcpRulesMsg');
-  if (await copyTextWithFallback(rulesText)) {
-    if (msgEl) {
-      msgEl.textContent = '✅ 已复制全部 3 条规则！请前往 Antigravity 设置 → Permissions → MCP 中逐条添加为 Allow。';
-      msgEl.className = 'meta ok';
-    }
-    showConsoleToast('✅ 已复制 3 条客户端 MCP Allow 放行规则');
-  } else {
-    if (msgEl) {
-      msgEl.textContent = '⚠️ 面板剪贴板受限，可点击上方各行「复制」按钮选中单条规则后按 Ctrl+C 复制。';
-      msgEl.className = 'meta err';
-    }
-  }
-});
-
-document.getElementById('obMarkMcpDoneBtn')?.addEventListener('click', () => {
-  const nextDone = !isObMcpAllowDone();
-  setObMcpAllowDone(nextDone);
-  renderObMcpChecklistItem();
-  showConsoleToast(nextDone ? '✅ 已确认 MCP 放行规则（清单项已折叠）' : '已重新展开 MCP 放行规则');
-});
-
-async function saveOneBotLauncherConfig() {
-  const msgEl = document.getElementById('obLauncherMsg');
-  const body = {
-    enabled: Boolean(document.getElementById('obLauncherEnabled')?.checked),
-    autoRestart: Boolean(document.getElementById('obLauncherAutoRestart')?.checked),
-    executablePath: document.getElementById('obLauncherPath')?.value?.trim() || '',
-    args: document.getElementById('obLauncherArgs')?.value?.trim() || '',
-    cwd: document.getElementById('obLauncherCwd')?.value?.trim() || '',
-  };
-  const r = await api('/api/onebot/launcher/config', 'POST', body);
-  if (r?.ok) {
-    renderOneBotLauncher(r, { fillForm: true });
-    if (msgEl) { msgEl.textContent = '✅ 托管配置已保存'; msgEl.className = 'meta ok'; }
-    showConsoleToast('✅ 协议端后台托管配置已保存');
-    return true;
-  }
-  if (msgEl) { msgEl.textContent = '❌ ' + (r?.error || '保存失败'); msgEl.className = 'meta err'; }
-  showConsoleToast('❌ ' + (r?.error || '保存失败'));
-  return false;
-}
-
-async function runOneBotLauncherAction(action, triggerBtn) {
-  const msgEl = document.getElementById('obLauncherMsg');
-  if (triggerBtn) triggerBtn.disabled = true;
-  try {
-    if (action === 'start' || action === 'restart') {
-      await saveOneBotLauncherConfig();
-    }
-    const r = await api('/api/onebot/launcher/action', 'POST', { action });
-    if (r?.ok) {
-      renderOneBotLauncher(r, { fillForm: false });
-      const labelMap = { start: '已在后台无黑窗拉起协议端', stop: '已停止后台协议端', restart: '已重启协议端', clear_logs: '已清空接管日志' };
-      if (msgEl) { msgEl.textContent = '✅ ' + (labelMap[action] || '操作成功'); msgEl.className = 'meta ok'; }
-      showConsoleToast('✅ ' + (labelMap[action] || '操作成功'));
-    } else {
-      if (msgEl) { msgEl.textContent = '❌ ' + (r?.error || '操作失败'); msgEl.className = 'meta err'; }
-      showConsoleToast('❌ ' + (r?.error || '操作失败'));
-    }
-  } finally {
-    if (triggerBtn) triggerBtn.disabled = false;
-  }
-}
-
-document.getElementById('obLauncherSaveBtn')?.addEventListener('click', () => void saveOneBotLauncherConfig());
-document.getElementById('obLauncherStartBtn')?.addEventListener('click', function () { void runOneBotLauncherAction('start', this); });
-document.getElementById('obLauncherRestartBtn')?.addEventListener('click', function () { void runOneBotLauncherAction('restart', this); });
-document.getElementById('obLauncherStopBtn')?.addEventListener('click', function () { void runOneBotLauncherAction('stop', this); });
-document.getElementById('obLauncherRefreshBtn')?.addEventListener('click', () => void loadOneBotLauncherPanel({ fillForm: false }));
-document.getElementById('obLauncherClearLogBtn')?.addEventListener('click', function () { void runOneBotLauncherAction('clear_logs', this); });
-
-document.getElementById('obLauncherWechatBtn')?.addEventListener('click', async function () {
-  this.disabled = true;
-  const msgEl = document.getElementById('obLauncherMsg');
-  const envBox = document.getElementById('obWechatEnvBox');
-  if (msgEl) { msgEl.textContent = '正在探测本机 Node 与微信运行环境…'; msgEl.className = 'meta'; }
-  try {
-    const r = await api('/api/onebot/launcher/wechat-info');
-    if (!r?.ok) {
-      if (msgEl) { msgEl.textContent = '❌ ' + (r?.error || '获取微信桥配置失败'); msgEl.className = 'meta err'; }
-      return;
-    }
-    const setChk = (id, v) => { const el = document.getElementById(id); if (el) el.checked = Boolean(v); };
-    const setVal = (id, v) => { const el = document.getElementById(id); if (el && v !== undefined) el.value = String(v); };
-    setChk('obLauncherEnabled', true);
-    setVal('obLauncherPath', r.executablePath || '');
-    setVal('obLauncherArgs', r.args || '');
-    setVal('obLauncherCwd', r.cwd || '');
-
-    obCurrentPresetId = 'wechat-4x-local';
-    if (obCurrentMode !== 'ws-reverse' && typeof syncObModeVisibility === 'function') {
-      syncObModeVisibility('ws-reverse', { animate: true });
-    }
-    if (typeof renderObPresets === 'function') renderObPresets();
-
-    const env = r.env || {};
-    if (envBox) {
-      envBox.hidden = false;
-      const nodeBadge = `✅ Node ${esc(env.nodeVersion || '22+')}（零 Python 依赖）`;
-      const engineLabel = env.nativeEngine === 'dotnet-uia'
-        ? 'Windows .NET UIA'
-        : (env.nativeEngine === 'macos-ax' ? 'macOS 辅助功能' : '不受支持的系统');
-      const engineBadge = env.nativeReady ? `✅ 原生驱动就绪 (${engineLabel})` : `⚠️ ${engineLabel} 未就绪`;
-      const wxBadge = env.wechatRunning
-        ? (env.wechatIs4x ? `⚠️ 检测到 ${esc(env.wechatProcess || '微信 4.x')}（不兼容）` : `✅ 已运行 ${esc(env.wechatProcess || '微信 3.9')}`)
-        : '⚠️ 未检测到运行中的桌面微信（需 3.9.x）';
-      let html = `<div><b>微信桥环境检测：</b>${nodeBadge} · ${engineBadge} · ${wxBadge}</div>`;
-      html += '<div class="apple-fg-amber" style="margin-top:4px">版本与合规说明：仅支持 Windows 微信 3.9.x（及 macOS 微信）；微信 4.X 所有接入功能需注入/修改进程内存，违反腾讯用户协议，本插件不予支持。</div>';
-      if (env.wechatIs4x) {
-        html += '<div style="margin-top:4px;color:var(--err)">⚠️ 当前运行的是微信 4.X（Weixin.exe），4.X 所有接入功能需注入内存且违反腾讯用户协议，纯无障碍无法读取消息；请改用微信 3.9.x 或企业微信官方接口。</div>';
-      } else if (r.platform === 'darwin') {
-        html += '<div style="margin-top:4px;color:var(--muted)">macOS 提示：若无法读取或发送微信消息，请在「系统设置 → 隐私与安全性 → 辅助功能」中授权当前客户端/Node 进程。</div>';
-      } else if (r.platform === 'win32') {
-        html += '<div style="margin-top:4px;color:var(--ok)">开箱即用：登录微信 3.9.x 后先保存顶部「反向 WebSocket」连接，再点「▶ 后台无窗启动」（可将常用群拖成独立窗体实现不抢焦点的后台回复）。</div>';
-      } else {
-        html += '<div style="margin-top:4px;color:var(--err)">微信桌面桥接仅支持 Windows 与 macOS 桌面环境。</div>';
-      }
-      envBox.innerHTML = html;
-    }
-    if (msgEl) { msgEl.textContent = '✅ 已填入微信 3.9 原生桥启动参数（微信 4.X 需注入内存且违反腾讯用户协议，本插件不支持）'; msgEl.className = 'meta ok'; }
-    showConsoleToast('已填入微信 3.9 本地桥参数');
-  } catch (err) {
-    if (msgEl) { msgEl.textContent = '❌ ' + (err?.message ?? err); msgEl.className = 'meta err'; }
-  } finally {
-    this.disabled = false;
-  }
-});
-
-function renderWechatDualPanel(data, { fillForm = false } = {}) {
-  const cfg = data?.config || {};
-  const health = data?.health || {};
-  const st = data?.status || {};
-  const logs = Array.isArray(data?.logs) ? data.logs : [];
-
-  const connBadge = document.getElementById('wxDualConnBadge');
-  if (connBadge) {
-    if (health.connected) {
-      connBadge.textContent = `已在线 (${health.nickname || cfg.selfName || '微信'})`;
-      connBadge.className = 'pill g';
-    } else if (cfg.enabled) {
-      connBadge.textContent = '等待微信桥连入';
-      connBadge.className = 'pill y';
-    } else {
-      connBadge.textContent = '未连接';
-      connBadge.className = 'pill';
-    }
-  }
-  const wsUrlEl = document.getElementById('wxDualWsUrl');
-  const nextWsUrl = String(health.wsUrl || cfg.wsUrl || '').trim();
-  if (wsUrlEl && nextWsUrl) {
-    wsUrlEl.textContent = nextWsUrl;
-  }
-
-  const procBadge = document.getElementById('wxDualProcBadge');
-  if (procBadge) {
-    if (st.running) {
-      procBadge.textContent = `进程运行中 (PID ${st.pid || '?'})`;
-      procBadge.className = 'pill g';
-    } else if (st.lastError) {
-      procBadge.textContent = '启动异常';
-      procBadge.className = 'pill y';
-    } else {
-      procBadge.textContent = '未启动';
-      procBadge.className = 'pill';
-    }
-  }
-
-  const logBox = document.getElementById('wxDualLogs');
-  if (logBox) {
-    if (logs.length) {
-      logBox.textContent = logs.map((l) => {
-        const t = l.ts ? new Date(l.ts).toLocaleTimeString('zh-CN', { hour12: false }) : '';
-        return `[${t}][${l.stream || 'out'}] ${l.text}`;
-      }).join('\n');
-      logBox.scrollTop = logBox.scrollHeight;
-    } else {
-      logBox.textContent = '暂无微信并发通道日志（点击「▶ 一键启动微信通道」即可与 QQ 同时在线）。';
-    }
-  }
-
-  if (fillForm || !wxDualFormLoaded) {
-    wxDualFormLoaded = true;
-    const autoEl = document.getElementById('wxDualAutoStart');
-    if (autoEl) autoEl.checked = cfg.autoStart === true;
-    const nameEl = document.getElementById('wxDualSelfName');
-    if (nameEl && cfg.selfName !== undefined) nameEl.value = String(cfg.selfName || '');
-    const watchEl = document.getElementById('wxDualWatch');
-    if (watchEl && cfg.watch !== undefined) watchEl.value = String(cfg.watch || '');
-    const ownerWxEl = document.getElementById('wxDualOwnerId');
-    if (ownerWxEl && cfg.ownerWechatId !== undefined) ownerWxEl.value = String(cfg.ownerWechatId || '');
-  }
-}
-
-async function loadWechatDualPanel({ fillForm = false, probeEnv = false } = {}) {
-  try {
-    const qs = probeEnv ? '?probeEnv=1' : '';
-    const r = await api('/api/wechat/status' + qs);
-    if (r?.ok) {
-      renderWechatDualPanel(r, { fillForm });
-      if (probeEnv && r.env) {
-        const envBox = document.getElementById('wxDualEnvBox');
-        const env = r.env;
-        if (envBox) {
-          envBox.hidden = false;
-          const nodeBadge = `✅ Node ${esc(env.nodeVersion || '22+')}`;
-          const engineLabel = env.nativeEngine === 'dotnet-uia'
-            ? 'Windows .NET UIA'
-            : (env.nativeEngine === 'macos-ax' ? 'macOS 辅助功能' : '不支持的系统');
-          const engineBadge = env.nativeReady ? `✅ 原生驱动就绪 (${engineLabel})` : `⚠️ ${engineLabel} 未就绪`;
-          const wxBadge = env.wechatRunning
-            ? (env.wechatIs4x ? `⚠️ 检测到 ${esc(env.wechatProcess || '微信 4.x')}（不兼容）` : `✅ 已运行 ${esc(env.wechatProcess || '微信 3.9')}`)
-            : '⚠️ 未检测到运行中的桌面微信（需 3.9.x）';
-          envBox.innerHTML = `<div><b>微信并发通道检测：</b>${nodeBadge} · ${engineBadge} · ${wxBadge} · 独立网关 <code>${esc(r.health?.wsUrl || '')}</code></div>`;
-        }
-      }
-    }
-  } catch {}
-}
-
-async function saveWechatDualConfig({ silent = false } = {}) {
-  const msgEl = document.getElementById('wxDualMsg');
-  if (msgEl && !silent) { msgEl.textContent = '保存中…'; msgEl.className = 'meta'; }
-  const payload = {
-    enabled: true,
-    autoStart: Boolean(document.getElementById('wxDualAutoStart')?.checked),
-    selfName: document.getElementById('wxDualSelfName')?.value?.trim() || '微信哈基米',
-    ownerWechatId: document.getElementById('wxDualOwnerId')?.value?.trim() || '',
-    watch: document.getElementById('wxDualWatch')?.value?.trim() || '',
-  };
-  const r = await api('/api/wechat/config', 'POST', { config: payload });
-  if (r?.ok) {
-    renderWechatDualPanel(r, { fillForm: true });
-    if (msgEl && !silent) {
-      msgEl.textContent = '✅ 微信并发通道配置已保存（不覆盖 QQ 配置）';
-      msgEl.className = 'meta ok';
-    }
-    if (!silent) showConsoleToast('已保存微信并发通道配置');
-    return true;
-  }
-  if (msgEl) {
-    msgEl.textContent = '❌ ' + (r?.error || '保存失败');
-    msgEl.className = 'meta err';
-  }
-  return false;
-}
-
-async function runWechatDualAction(action, triggerBtn) {
-  const msgEl = document.getElementById('wxDualMsg');
-  if (triggerBtn) triggerBtn.disabled = true;
-  if (msgEl) {
-    const labelMap = { start: '正在启动微信并发通道…', stop: '正在停止微信并发通道…', restart: '正在重启微信并发通道…', clear_logs: '清理日志中…' };
-    msgEl.textContent = labelMap[action] || '执行中…';
-    msgEl.className = 'meta';
-  }
-  try {
-    if (action === 'start' || action === 'restart') {
-      await saveWechatDualConfig({ silent: true });
-    }
-    const r = await api('/api/wechat/action', 'POST', { action });
-    if (r?.ok) {
-      renderWechatDualPanel(r, { fillForm: false });
-      const textMap = {
-        start: '✅ 微信并发通道已在后台启动，可与 QQ 同时在线收发',
-        stop: '⏹ 已停止微信并发通道（QQ 不受影响）',
-        restart: '🔄 已重启微信并发通道',
-        clear_logs: '🧹 已清空微信通道日志',
-      };
-      if (msgEl) { msgEl.textContent = textMap[action] || '✅ 已完成'; msgEl.className = 'meta ok'; }
-      setTimeout(() => void loadWechatDualPanel({ fillForm: false }), 1500);
-    } else if (msgEl) {
-      msgEl.textContent = '❌ ' + (r?.error || '操作失败');
-      msgEl.className = 'meta err';
-    }
-  } finally {
-    if (triggerBtn) triggerBtn.disabled = false;
-  }
-}
-
-document.getElementById('wxDualSaveBtn')?.addEventListener('click', () => void saveWechatDualConfig());
-document.getElementById('wxDualStartBtn')?.addEventListener('click', function () { void runWechatDualAction('start', this); });
-document.getElementById('wxDualRestartBtn')?.addEventListener('click', function () { void runWechatDualAction('restart', this); });
-document.getElementById('wxDualStopBtn')?.addEventListener('click', function () { void runWechatDualAction('stop', this); });
-document.getElementById('wxDualRefreshBtn')?.addEventListener('click', () => void loadWechatDualPanel({ fillForm: false }));
-document.getElementById('wxDualClearLogBtn')?.addEventListener('click', function () { void runWechatDualAction('clear_logs', this); });
-document.getElementById('wxDualCopyWsBtn')?.addEventListener('click', async () => {
-  const urlText = (document.getElementById('wxDualWsUrl')?.textContent || '').trim();
-  if (!urlText) return;
-  const ok = await copyTextWithFallback(urlText);
-  if (ok) {
-    showConsoleToast(`✅ 已复制微信反向 WS 接入地址：${urlText}`);
-  } else {
-    showConsoleToast('⚠️ 自动复制失败，请手动选中上方地址复制');
-  }
-});
-document.getElementById('wxDualCheckEnvBtn')?.addEventListener('click', async function () {
-  this.disabled = true;
-  const msgEl = document.getElementById('wxDualMsg');
-  if (msgEl) { msgEl.textContent = '正在检测本机微信环境…'; msgEl.className = 'meta'; }
-  try {
-    await loadWechatDualPanel({ fillForm: false, probeEnv: true });
-    if (msgEl) { msgEl.textContent = '✅ 已完成本机微信并发环境检测'; msgEl.className = 'meta ok'; }
-  } finally {
-    this.disabled = false;
-  }
-});
-

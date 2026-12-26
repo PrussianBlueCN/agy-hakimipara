@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { installSplitSourceTestShim } from './helpers/split-source-test-shim.mjs';
+installSplitSourceTestShim(path.resolve(import.meta.dirname, '..'));
 import test from 'node:test';
 import { createSocialV2CoreRoutes } from '../src/routes/social-v2-core.js';
 import { resolveMatchingSocialPreset } from '../src/routes/social-v2-route-helpers.js';
@@ -249,16 +251,15 @@ test('Bug 4 & Bug 5: 全站 .has-lg-thumb 定位与层级统一 + 省电/磨砂�
     ':is(.lg-seg-pills, .lg-tag-seg, .wp-kind-tabs, .market-module-chips, .v2-hub-tabs, .v2-op-tabs, .cc-fit-tabs, .cc-tier-seg).has-lg-thumb',
     'section#section-engine.card',
     'section#section-observability.card',
-    '#section-engine button.ms-effort-pill',
     '.ms-scope-name',
     '#section-observability .ov-ch-list',
   ]) {
     assert.ok(gdCss.includes(sel), `google-dark.css 缺少统一规则: ${sel}`);
   }
 
-  // 模型卡顶部与思考强度档位响应式三列过渡
+  // 模型卡顶部省略号与单行对齐网格（窄屏自动回退自适应防截断）
   assert.match(lgCss, /\.ms-tier-hint\s*\{[^}]*text-overflow:\s*ellipsis/);
-  assert.match(lgCss, /@container main-canvas \(max-width:\s*1060px\)\s*\{\s*\.ms-model-rows,\s*\.ms-model-grid\s*\{\s*grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\)\s*!important;\s*\}/);
+  assert.match(lgCss, /\.ms-vendor-group-grid\s*\{\s*display:\s*grid;\s*grid-template-columns:\s*repeat\(var\(--ms-grid-cols,\s*6\),\s*minmax\(0,\s*1fr\)\)/);
 });
 
 test('Bug 6: 桌宠右键大小菜单对齐控制台 5 档 (XS/S/M/L/XL) 且 interop-weaver 自动前向编织上游 3 档代码', () => {
@@ -278,8 +279,8 @@ test('Bug 6: 桌宠右键大小菜单对齐控制台 5 档 (XS/S/M/L/XL) 且 int
 });
 
 test('Bonus Bugs 7/8/9/11/12: 启动 ReferenceError 修复、省电模式自动保存解封、SVG 命名空间、音视频 _s0_t0 缓存清理与上游 deepseek 默认昵称清理', () => {
-  // Bug 7: persona.js 未定义 stickerMgrLastData 防护
-  const personaSrc = fs.readFileSync(path.join(ROOT, 'public', 'views', 'persona.js'), 'utf8');
+  // Bug 7: persona-companion-and-pet.js 未定义 stickerMgrLastData 防护
+  const personaSrc = fs.readFileSync(path.join(ROOT, 'public', 'views', 'persona-companion-and-pet.js'), 'utf8');
   assert.match(personaSrc, /typeof stickerMgrLastData !== 'undefined' && Boolean\(stickerMgrLastData\)/);
 
   // Bugs 8 & 11: liquid-glass-enhancers.js 省电/磨砂模式不再屏蔽自动保存与轻提示 + createElementNS + [data-view]
@@ -311,7 +312,7 @@ test('Bonus Bugs 7/8/9/11/12: 启动 ReferenceError 修复、省电模式自动�
     assert.equal(fs.existsSync(fLegacy), false);
     assert.equal(fs.existsSync(fKeep), true, '非媒体缓存文件不应被误删');
   } finally {
-    fs.rmSync(tmpCache, { recursive: true, force: true });
+    fs.rmSync(tmpCache, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
   }
 
   // Bug 12: 清理上游 qq-bridge 遗留默认昵称 selfNickname = 'deepseek'

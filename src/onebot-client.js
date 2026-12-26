@@ -29,7 +29,7 @@ const NATIVE_BOOT_FETCH = globalThis.fetch;
 const ONEBOT_HTTP_KEEPALIVE_AGENT = new http.Agent({ keepAlive: true, maxSockets: 32, keepAliveMsecs: 15_000 });
 const ONEBOT_HTTPS_KEEPALIVE_AGENT = new https.Agent({ keepAlive: true, maxSockets: 32, keepAliveMsecs: 15_000 });
 
-function postOneBotJsonKeepAlive(targetUrl, bodyStr, headers, timeoutMs) {
+export function postOneBotJsonKeepAlive(targetUrl, bodyStr, headers, timeoutMs, { requestFn = null } = {}) {
   return new Promise((resolve, reject) => {
     let parsedUrl;
     try {
@@ -38,36 +38,58 @@ function postOneBotJsonKeepAlive(targetUrl, bodyStr, headers, timeoutMs) {
       reject(err);
       return;
     }
+    let settled = false;
+    let response = null;
+    let timer = null;
+    const finish = (err, value) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (err) reject(err);
+      else resolve(value);
+    };
     const isHttps = parsedUrl.protocol === 'https:';
     const transport = isHttps ? https : http;
-    const req = transport.request(parsedUrl, {
+    const doRequest = typeof requestFn === 'function' ? requestFn : transport.request.bind(transport);
+    const req = doRequest(parsedUrl, {
       method: 'POST',
-      agent: isHttps ? ONEBOT_HTTPS_KEEPALIVE_AGENT : ONEBOT_HTTP_KEEPALIVE_AGENT,
+      agent: requestFn ? false : (isHttps ? ONEBOT_HTTPS_KEEPALIVE_AGENT : ONEBOT_HTTP_KEEPALIVE_AGENT),
       headers: {
         ...headers,
         'content-length': Buffer.byteLength(bodyStr),
       },
     }, (res) => {
+      response = res;
       const chunks = [];
-      res.on('data', (c) => chunks.push(c));
+      res.on('data', (c) => {
+        if (!settled) chunks.push(c);
+      });
+      res.on('error', (err) => finish(err));
+      res.on('aborted', () => finish(new Error('OneBot HTTP 响应中途断开 (aborted)')));
+      res.on('close', () => {
+        if (!res.complete) finish(new Error('OneBot HTTP 响应连接中途断开'));
+      });
       res.on('end', () => {
+        if (settled) return;
         const rawText = Buffer.concat(chunks).toString('utf8');
-        resolve({
+        finish(null, {
           ok: res.statusCode >= 200 && res.statusCode < 300,
           status: res.statusCode || 0,
           json: async () => JSON.parse(rawText),
         });
       });
     });
-    const timer = setTimeout(() => {
-      req.destroy(new Error(`OneBot HTTP 请求超时 (${timeoutMs}ms)`));
+    timer = setTimeout(() => {
+      const err = new Error(`OneBot HTTP 请求超时 (${timeoutMs}ms)`);
+      finish(err);
+      req.destroy(err);
+      response?.destroy();
     }, timeoutMs);
     timer.unref?.();
-    req.on('error', (err) => {
-      clearTimeout(timer);
-      reject(err);
+    req.on('error', (err) => finish(err));
+    req.on('close', () => {
+      if (!response && !settled) finish(new Error('OneBot HTTP 请求连接提前关闭'));
     });
-    req.on('close', () => clearTimeout(timer));
     req.end(bodyStr);
   });
 }
@@ -1041,6 +1063,15 @@ export class OneBotClient extends EventEmitter {
         socket.write('HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\nUnauthorized OneBot Token\r\n');
         socket.destroy();
         this._emitError(new Error('反向 WebSocket 连入被拒绝：Access Token 不匹配 (401)'));
+        return true;
+      }
+    } else {
+      const peerAddr = String(req?.socket?.remoteAddress || '').trim().toLowerCase();
+      const isLoopbackPeer = !peerAddr || peerAddr === '127.0.0.1' || peerAddr === '::1' || peerAddr === '::ffff:127.0.0.1';
+      if (!isLoopbackPeer && this.allowUnauthenticatedRemoteReverseWs !== true) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\nReverse OneBot WS requires accessToken for non-loopback peers\r\n');
+        socket.destroy();
+        this._emitError(new Error(`反向 WebSocket 安全拦截：未配置 Access Token 时拒绝非本机回环连入 (${peerAddr})`));
         return true;
       }
     }

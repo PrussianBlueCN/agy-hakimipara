@@ -20,7 +20,21 @@ function formatObsUptime(sec) {
 function renderObservabilityCard(obs) {
   if (!obs || typeof obs !== 'object') return;
   const upEl = document.getElementById('obsUptimeText');
-  if (upEl) upEl.textContent = formatObsUptime(obs.uptimeSec);
+  if (upEl) {
+    const qb = obs.quotaBrake;
+    const baseText = formatObsUptime(obs.uptimeSec);
+    upEl.textContent = (qb && qb.active)
+      ? `${baseText} · ⚠️ 额度保护降档中`
+      : baseText;
+    if (qb && qb.active && qb.reason) upEl.title = `额度自动刹车生效：${qb.reason}`;
+    else if (qb?.status === 'unknown') {
+      upEl.textContent = baseText + ' · 订阅额度未知';
+      upEl.title = '未读到有效的订阅余量，暂不限制群聊插话。';
+    } else if (qb?.status === 'partial' || qb?.status === 'healthy') {
+      const format = n => Number.isFinite(n) ? Number(n.toFixed(1)) + '%' : '未知';
+      upEl.title = '订阅剩余额度 · 5 小时 ' + format(qb.fiveHourPct) + ' · 每周 ' + format(qb.weeklyPct);
+    } else upEl.removeAttribute?.('title');
+  }
   const t = obs.turns || {};
   const lat = obs.latency || {};
   const mem = obs.memory || {};
@@ -172,6 +186,14 @@ function renderClientLsSpeedupPanel(cls, socialV2Cfg) {
     setChip('ovChainSummary', total
       ? '全链路耗时 · 首泡确认 P50 / P95 为 ' + total.p50 + ' / ' + total.p95 + ' ms · ' + total.n + ' 条'
       : '全链路耗时 · 暂无完整回执');
+    const trend = perf?.replyTrend;
+    const compare = key => {
+      const diff = Math.round(trend.recent[key] - trend.previous[key]);
+      return trend.previous[key] + ' → ' + trend.recent[key] + ' ms（' + (diff > 0 ? '+' : '') + diff + '）';
+    };
+    setChip('ovReplyTrend', trend
+      ? '首条确认 · 前 20 条 → 最近 20 条 · P50 ' + compare('p50') + ' · P95 ' + compare('p95')
+      : '累计 40 条有完整时间记录的成功回复后显示耗时趋势。');
     setChip('ovChainCounts', [
       ['回合', perf?.n], ['失败', c.failed], ['缺回执', c.missingReceipt], ['静默', c.silent],
       ['预热复用', c.prewarmReused], ['查询向量命中', c.embedCacheHit], ['合并请求', c.embedJoined],
@@ -393,6 +415,32 @@ function ensureClientLsSpeedupEventsBound() {
       if (mcpBtn) mcpBtn.disabled = false;
     }
   };
+  const runClsCleanupArchived = async () => {
+    const drawer = document.getElementById('ovClientLsSpeedupDrawer');
+    if (drawer && !drawer.open) drawer.open = true;
+    const resEl = document.getElementById('ovClsBenchResult');
+    const cleanBtn = document.getElementById('btnOvClsCleanupArchived');
+    if (cleanBtn) cleanBtn.disabled = true;
+    if (resEl) {
+      resEl.hidden = false;
+      resEl.textContent = '正在按白名单登记表核验并清理已废弃归档的猫猫历史会话（绝不触碰活跃会话与个人项目对话）…';
+    }
+    try {
+      const out = await api('/api/system/cleanup-archived-sessions', 'POST', {});
+      if (!out || out.ok === false) {
+        throw new Error(out?.error || '清理接口未返回成功结果');
+      }
+      const msg = `✅ 已清理 ${out.deleted || 0} 条已归档闲置猫猫会话（扫描登记表 ${out.scanned || 0} 条 · 保护活跃会话 ${out.skippedActive || 0} 条${out.prunedStale ? ` · 移除失效登记 ${out.prunedStale} 条` : ''}）`;
+      if (resEl) resEl.textContent = msg;
+      showConsoleToast(msg);
+    } catch (err) {
+      const errText = err?.message || String(err);
+      if (resEl) resEl.textContent = `❌ 清理旧归档会话失败：${errText}`;
+      showConsoleToast(`清理失败：${errText}`);
+    } finally {
+      if (cleanBtn) cleanBtn.disabled = false;
+    }
+  };
   document.addEventListener('click', (ev) => {
     if (ev.target?.closest?.('#btnOvClsPing')) {
       ev.preventDefault();
@@ -400,6 +448,9 @@ function ensureClientLsSpeedupEventsBound() {
     } else if (ev.target?.closest?.('#btnOvClsRefreshMcp')) {
       ev.preventDefault();
       runClsBench(true);
+    } else if (ev.target?.closest?.('#btnOvClsCleanupArchived')) {
+      ev.preventDefault();
+      runClsCleanupArchived();
     }
   });
 }
@@ -535,13 +586,6 @@ function detectOverviewPresetLabel(c) {
   return '日常均衡';
 }
 
-function setOvFlag(id, label, isOn) {
-  const el = document.getElementById(id);
-  if (!el) return;
-  el.classList.toggle('is-on', Boolean(isOn));
-  el.title = `${label}：${isOn ? '已开启' : '已关闭'}`;
-}
-
 function renderOverviewPresetTile(cfg, paused, extra = {}) {
   const nameEl = document.getElementById('ovPresetName');
   const dotEl = document.getElementById('ovPresetDot');
@@ -583,13 +627,6 @@ function renderOverviewPresetTile(cfg, paused, extra = {}) {
     toolsEl.textContent = total > 0 ? `工具 ${onCount}/${total}` : '工具 —';
     toolsEl.title = total > 0 ? `已开启 ${onCount} / ${total} 个工具` : '';
   }
-
-  setOvFlag('ovFlagSticker', '表情包', stkOn);
-  setOvFlag('ovFlagKaomoji', '颜文字', kmOn);
-  setOvFlag('ovFlagTts', '语音', ttsOn);
-  setOvFlag('ovFlagProactive', '主动冒泡', paOn);
-  setOvFlag('ovFlagSlang', '黑话学习', slangOn);
-  setOvFlag('ovFlagWait', '5分蹲守', waitOn);
 
   const capPairs = [
     ['表情包', stkOn],
@@ -766,6 +803,10 @@ function renderOverviewChannelsTile(status, douyinData, ncmData) {
     }
   }
   setOvChannelRowState('ovChWechatChip', 'ovChWechatDot', 'ovChWechatDetail', '微信', wcText, wcTone, wcTip);
+  const navWx = document.getElementById('navWechatBadge');
+  if (navWx) {
+    navWx.textContent = wc.enabled ? (wc.connected ? '已连' : '待连') : '未连';
+  }
 
   let ncmText = '未登录';
   let ncmTip = '未扫码登录';
@@ -808,8 +849,165 @@ function renderOverviewChannelsTile(status, douyinData, ncmData) {
   if (sumEl) sumEl.textContent = activeCount > 0 ? `${activeCount} / 4 活跃` : '均空闲';
 }
 
+function setOvCapSwitch(id, checked) {
+  const el = document.getElementById(id);
+  if (!el || el.__ovSaving) return;
+  const next = Boolean(checked);
+  if (el.checked !== next) {
+    el.checked = next;
+    el.setAttribute('aria-checked', String(next));
+    window.__lgToggleEngine?.syncInput?.(el);
+  }
+}
+
+function renderOverviewCapabilitiesCard(cfg, slangCfg) {
+  if (!document.getElementById('ovCapabilitiesGrid')) return;
+  const c = (cfg && typeof cfg === 'object') ? cfg : {};
+  const sc = (slangCfg && typeof slangCfg === 'object') ? slangCfg : {};
+  const stkOn = c.sticker?.enabled !== false;
+  const stkPct = Math.round(Math.min(1, Math.max(0, Number(c.sticker?.sendProbability ?? 1))) * 100);
+  setOvCapSwitch('ovCapToggleSticker', stkOn);
+  const stkSub = document.getElementById('ovCapSubSticker');
+  if (stkSub) stkSub.textContent = stkOn ? `已开启 · 频率 ${stkPct}%` : '已关闭';
+
+  const kmOn = c.kaomoji?.enabled === true;
+  const kmPct = Math.round(Math.min(1, Math.max(0, Number(c.kaomoji?.sendProbability ?? 0.3))) * 100);
+  setOvCapSwitch('ovCapToggleKaomoji', kmOn);
+  const kmSub = document.getElementById('ovCapSubKaomoji');
+  if (kmSub) kmSub.textContent = kmOn ? `已开启 · 频率 ${kmPct}%` : '已关闭';
+
+  const ttsOn = c.voice?.tts?.enabled === true;
+  const ttsEngine = String(c.voice?.tts?.engine || 'edge');
+  const ttsAuto = Boolean(
+    c.voice?.tts?.spontaneousSpeak === true
+    || (Number(c.smartChime?.privateAutoVoiceProb) || 0) > 0
+    || (Number(c.smartChime?.groupAutoVoiceProb) || 0) > 0,
+  );
+  setOvCapSwitch('ovCapToggleTts', ttsOn);
+  const ttsSub = document.getElementById('ovCapSubTts');
+  if (ttsSub) ttsSub.textContent = ttsOn ? `已开启 · ${ttsEngine}${ttsAuto ? ' · 自主开口' : ''}` : '已关闭';
+
+  const paOn = c.proactive?.enabled === true;
+  const paMin = Math.max(1, Math.round((Number(c.proactive?.checkIntervalMinMs) || 1800000) / 60000));
+  const paMax = Math.max(paMin, Math.round((Number(c.proactive?.checkIntervalMaxMs) || 5400000) / 60000));
+  setOvCapSwitch('ovCapToggleProactive', paOn);
+  const paSub = document.getElementById('ovCapSubProactive');
+  if (paSub) paSub.textContent = paOn ? `已开启 · 每 ${paMin}~${paMax} 分` : '已关闭';
+
+  const slangOn = Boolean(sc.enabled !== false && (sc.autoExtract || sc.autoResearch));
+  setOvCapSwitch('ovCapToggleSlang', slangOn);
+  const slangSub = document.getElementById('ovCapSubSlang');
+  if (slangSub) slangSub.textContent = slangOn ? '已开启 · 自动学习群聊黑话' : '已关闭';
+
+  const ownerPaOn = c.proactive?.ownerPrivateEnabled === true;
+  setOvCapSwitch('ovCapToggleProactiveOwner', ownerPaOn);
+  const ownerPaSub = document.getElementById('ovCapSubProactiveOwner');
+  if (ownerPaSub) ownerPaSub.textContent = ownerPaOn ? '已开启 · 主人私聊冷场搭话' : '已关闭';
+
+  const fcOn = c.factCheck?.enabled === true;
+  setOvCapSwitch('ovCapToggleFactCheck', fcOn);
+  const fcSub = document.getElementById('ovCapSubFactCheck');
+  if (fcSub) fcSub.textContent = fcOn ? '已开启 · 联网核验辟谣' : '已关闭';
+
+  const burstOn = c.send?.burstEnabled === true;
+  setOvCapSwitch('ovCapToggleBurst', burstOn);
+  const burstSub = document.getElementById('ovCapSubBurst');
+  if (burstSub) burstSub.textContent = burstOn ? '已开启 · 拟人分条发送' : '已关闭';
+}
+
+(function bindOverviewCapabilitiesToggles() {
+  const specs = [
+    { id: 'ovCapToggleSticker', label: '表情包', syncEl: 'v2StickerEnabled', makeBody: (on) => ({ sticker: { enabled: on }, activePreset: '' }) },
+    { id: 'ovCapToggleKaomoji', label: '颜文字', syncEl: 'kaomojiEnabled', makeBody: (on) => ({ kaomoji: { enabled: on }, activePreset: '' }) },
+    { id: 'ovCapToggleTts', label: '语音合成', syncEl: 'v2TtsEnabled', makeBody: (on) => (on ? { voice: { enabled: true, tts: { enabled: true } }, tools: { sendVoice: true }, activePreset: '' } : { voice: { tts: { enabled: false } }, activePreset: '' }) },
+    { id: 'ovCapToggleProactive', label: '群聊冒泡', syncEl: 'v2ProactiveEnabled', makeBody: (on) => ({ proactive: { enabled: on }, activePreset: '' }) },
+    { id: 'ovCapToggleProactiveOwner', label: '私聊主动搭话', syncEl: 'v2ProactiveOwnerPrivate', makeBody: (on) => ({ proactive: { ownerPrivateEnabled: on }, activePreset: '' }) },
+    { id: 'ovCapToggleFactCheck', label: '基米求真', syncEl: 'v2FcEnabled', makeBody: (on) => ({ factCheck: { enabled: on }, activePreset: '' }) },
+    { id: 'ovCapToggleBurst', label: '多条连发', syncEl: 'v2BurstEnabled', makeBody: (on) => ({ send: { burstEnabled: on }, activePreset: '' }) },
+  ];
+  for (const s of specs) {
+    const el = document.getElementById(s.id);
+    if (!el || el.__ovBound) continue;
+    el.__ovBound = true;
+    el.addEventListener('change', async function () {
+      const on = Boolean(this.checked);
+      this.__ovSaving = true;
+      this.disabled = true;
+      try {
+        const r = await api('/api/socialV2/config', 'POST', s.makeBody(on));
+        if (!r || !r.ok) throw new Error(r?.error || '保存失败');
+        if (r.config) __ovLastSocialV2Config = r.config;
+        const formEl = document.getElementById(s.syncEl);
+        if (formEl) formEl.checked = on;
+        if (s.id === 'ovCapToggleTts' && on) {
+          for (const sel of ['#v2TtsAllowSpeakTool', '#v2Tools [data-v2-tool="sendVoice"]']) {
+            const auxEl = document.querySelector(sel);
+            if (auxEl) { auxEl.checked = true; window.__lgToggleEngine?.syncInput?.(auxEl); }
+          }
+        }
+        renderOverviewPresetTile(__ovLastSocialV2Config, Boolean(lastKnownStatus?.socialV2Paused), {
+          slang: __ovLastSocialV2Slang,
+          wakeHourly: __ovLastWakeHourly,
+        });
+        renderOverviewCapabilitiesCard(__ovLastSocialV2Config, __ovLastSocialV2Slang);
+        if (typeof renderV2FeatureHub === 'function') renderV2FeatureHub();
+        if (typeof showConsoleToast === 'function') {
+          showConsoleToast(`${on ? '✅ 已开启' : '⏸ 已关闭'}「${s.label}」`);
+        }
+      } catch (err) {
+        this.checked = !on;
+        this.setAttribute('aria-checked', String(!on));
+        window.__lgToggleEngine?.syncInput?.(this);
+        if (typeof showConsoleToast === 'function') {
+          showConsoleToast('❌ 切换失败：' + (err?.message ?? err));
+        }
+      } finally {
+        this.__ovSaving = false;
+        this.disabled = false;
+      }
+    });
+  }
+  const slangEl = document.getElementById('ovCapToggleSlang');
+  if (slangEl && !slangEl.__ovBound) {
+    slangEl.__ovBound = true;
+    slangEl.addEventListener('change', async function () {
+      const on = Boolean(this.checked);
+      this.__ovSaving = true;
+      this.disabled = true;
+      try {
+        const r = await api('/api/slang/config', 'POST', { enabled: on, autoExtract: on, autoResearch: on });
+        if (!r || !r.ok) throw new Error(r?.error || '保存失败');
+        __ovLastSocialV2Slang = { ...(__ovLastSocialV2Slang || {}), ...(r.config || { enabled: on, autoExtract: on, autoResearch: on }) };
+        for (const [fid, val] of [['slangEnabled', on], ['slangAutoExtract', on], ['slangAutoResearch', on]]) {
+          const fe = document.getElementById(fid);
+          if (fe) fe.checked = val;
+        }
+        if (typeof window.syncV2HubSlangCfg === 'function') window.syncV2HubSlangCfg(__ovLastSocialV2Slang);
+        renderOverviewPresetTile(__ovLastSocialV2Config, Boolean(lastKnownStatus?.socialV2Paused), {
+          slang: __ovLastSocialV2Slang,
+          wakeHourly: __ovLastWakeHourly,
+        });
+        renderOverviewCapabilitiesCard(__ovLastSocialV2Config, __ovLastSocialV2Slang);
+        if (typeof showConsoleToast === 'function') {
+          showConsoleToast(`${on ? '✅ 已开启' : '⏸ 已关闭'}「黑话学习」`);
+        }
+      } catch (err) {
+        this.checked = !on;
+        this.setAttribute('aria-checked', String(!on));
+        window.__lgToggleEngine?.syncInput?.(this);
+        if (typeof showConsoleToast === 'function') {
+          showConsoleToast('❌ 切换失败：' + (err?.message ?? err));
+        }
+      } finally {
+        this.__ovSaving = false;
+        this.disabled = false;
+      }
+    });
+  }
+})();
+
 async function refreshOverviewExtras(status, { force = false } = {}) {
-  const hasTiles = document.getElementById('ovPresetTile') || document.getElementById('ovChannelsTile') || document.getElementById('ovMemoryTile');
+  const hasTiles = document.getElementById('ovPresetTile') || document.getElementById('ovChannelsTile') || document.getElementById('ovMemoryTile') || document.getElementById('ovCapabilitiesGrid');
   if (!hasTiles) return;
   const paused = Boolean(status?.socialV2Paused);
   if (__ovLastSocialV2Config) {
@@ -817,6 +1015,7 @@ async function refreshOverviewExtras(status, { force = false } = {}) {
       slang: __ovLastSocialV2Slang,
       wakeHourly: __ovLastWakeHourly,
     });
+    renderOverviewCapabilitiesCard(__ovLastSocialV2Config, __ovLastSocialV2Slang);
   }
   renderOverviewMemoryTile(__ovLastMemOverview);
   renderOverviewChannelsTile(status, __ovLastDouyinStatus, __ovLastNcmStatus);
@@ -841,6 +1040,7 @@ async function refreshOverviewExtras(status, { force = false } = {}) {
         slang: __ovLastSocialV2Slang,
         wakeHourly: __ovLastWakeHourly,
       });
+      renderOverviewCapabilitiesCard(__ovLastSocialV2Config, __ovLastSocialV2Slang);
       renderClientLsSpeedupPanel(lastKnownStatus?.observability?.clientLsSpeedup || null, __ovLastSocialV2Config);
     }
     if (dySettled.status === 'fulfilled' && dySettled.value?.ok) {
@@ -908,6 +1108,7 @@ const OV_LIVE_TOOL_LABELS = Object.freeze({
   qq_send_self_image: '发自拍',
   qq_send_generated_image: '生成图片',
   qq_send_web_image: '搜图发送',
+  qq_extract_and_send_video: '提取视频',
   qq_codex_generate_image: '绘图',
   qq_set_wake_config: '调整潜水',
   qq_social_state: '查看群态',
@@ -940,6 +1141,7 @@ const OV_LIVE_REPLY_TOOLS = new Set([
   'qq_send_self_image',
   'qq_send_generated_image',
   'qq_send_web_image',
+  'qq_extract_and_send_video',
 ]);
 
 function normalizeOvLiveToolName(toolName) {
@@ -1242,6 +1444,7 @@ if (typeof window !== 'undefined' && window.HakimiViews && typeof window.HakimiV
       renderClientLsSpeedupPanel,
       renderFfmpegCapabilityStatus,
       renderOverviewPresetTile,
+      renderOverviewCapabilitiesCard,
       renderOverviewMemoryTile,
       renderOverviewChannelsTile,
       refreshOverviewExtras,

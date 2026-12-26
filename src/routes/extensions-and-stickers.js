@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import {
-  computeImageDHashAsync,
+  computeImageDHashDetailedAsync,
   findDuplicateStickers,
   importStickerBatchAsync,
   runStickerBatchAutoTag,
@@ -35,6 +35,12 @@ import {
 } from '../ref-image-lib.js';
 import { checkCodexLogin } from '../codex-imagegen.js';
 import { generateStudioImage } from '../studio-image.js';
+import { syncQqFileBridgeMcpRegistration } from '../mcp-qq-file-bridge-shim.mjs';
+import {
+  EXT_SCHEDULER_ID_RE,
+  MAX_SCHEDULED_EXTENSIONS,
+  normalizeSchedulerSettings,
+} from '../extensions/scheduled-text-policy.js';
 
 import { sendImageFile, sendChunkableImageJson, JSON_IMAGE_INLINE_MAX_BYTES } from './image-response.js';
 export { sendChunkableImageJson, JSON_IMAGE_INLINE_MAX_BYTES, JSON_IMAGE_CHUNK_BYTES } from './image-response.js';
@@ -166,6 +172,34 @@ export function createExtensionsAndStickersRoutes(ctx) {
     return false;
   }
 
+  function readSchedulerSnapshot() {
+    return {
+      ...normalizeSchedulerSettings(cfg?.extensions?.scheduler),
+      maxAllowed: MAX_SCHEDULED_EXTENSIONS,
+    };
+  }
+
+  function persistSchedulerSettings(nextInput) {
+    const nextScheduler = normalizeSchedulerSettings(nextInput);
+    if (ROOT && typeof readConfigObject === 'function' && typeof atomicWriteJson === 'function') {
+      const configFile = path.join(ROOT, 'config.json');
+      const disk = readConfigObject(configFile);
+      const nextDisk = {
+        ...disk,
+        extensions: {
+          ...(disk.extensions && typeof disk.extensions === 'object' ? disk.extensions : {}),
+          scheduler: nextScheduler,
+        },
+      };
+      atomicWriteJson(configFile, nextDisk);
+    }
+    if (cfg && typeof cfg === 'object') {
+      if (!cfg.extensions || typeof cfg.extensions !== 'object') cfg.extensions = {};
+      cfg.extensions.scheduler = nextScheduler;
+    }
+    return { ...nextScheduler, maxAllowed: MAX_SCHEDULED_EXTENSIONS };
+  }
+
   function persistDisabledPacks(nextList) {
     const clean = normalizeDisabledPacks(nextList);
     if (ROOT && typeof readConfigObject === 'function' && typeof atomicWriteJson === 'function') {
@@ -238,11 +272,95 @@ export function createExtensionsAndStickersRoutes(ctx) {
           ok: true,
           extensions: extensionManager.list(),
           stats: extensionManager.getStats(),
+          scheduler: readSchedulerSnapshot(),
         });
         return true;
       }
+      if (req.method === 'GET' && url.pathname === '/api/extensions/scheduler') {
+        sendJson({
+          ok: true,
+          scheduler: readSchedulerSnapshot(),
+        });
+        return true;
+      }
+      if (req.method === 'POST' && url.pathname === '/api/extensions/scheduler') {
+        const body = await readBody();
+        const cur = normalizeSchedulerSettings(cfg?.extensions?.scheduler);
+        if (typeof body?.id === 'string' && body.id.trim() !== '') {
+          const id = body.id.trim();
+          if (!EXT_SCHEDULER_ID_RE.test(id)) {
+            sendJson({ ok: false, error: '扩展 id 格式无效' }, 400);
+            return true;
+          }
+          const allowed = body?.allowed === true;
+          let nextAllowed = cur.allowedExtensions;
+          let nextEnabled = cur.enabled;
+          if (allowed) {
+            const installed = extensionManager.list().some((e) => e && e.id === id);
+            if (!installed) {
+              sendJson({ ok: false, error: '扩展不存在或未安装' }, 404);
+              return true;
+            }
+            if (!cur.allowedExtensions.includes(id) && cur.allowedExtensions.length >= MAX_SCHEDULED_EXTENSIONS) {
+              sendJson({ ok: false, error: `定时调度白名单最多允许 ${MAX_SCHEDULED_EXTENSIONS} 个扩展` }, 400);
+              return true;
+            }
+            nextAllowed = [...new Set([...cur.allowedExtensions, id])];
+            nextEnabled = body?.enabled === false ? false : true;
+          } else {
+            nextAllowed = cur.allowedExtensions.filter((x) => x !== id);
+            nextEnabled = typeof body?.enabled === 'boolean' ? body.enabled : cur.enabled;
+          }
+          const scheduler = persistSchedulerSettings({ enabled: nextEnabled, allowedExtensions: nextAllowed });
+          log(`控制台：已${allowed ? '授权' : '取消'}扩展 ${id} 后台定时调度 (总开关=${scheduler.enabled ? '开' : '关'})`);
+          sendJson({ ok: true, scheduler, extensions: extensionManager.list(), stats: extensionManager.getStats() });
+          return true;
+        }
+        const hasEnabled = typeof body?.enabled === 'boolean';
+        const hasList = Array.isArray(body?.allowedExtensions);
+        if (!hasEnabled && !hasList) {
+          sendJson({ ok: false, error: '请提供 enabled 或 allowedExtensions 参数' }, 400);
+          return true;
+        }
+        let nextAllowed = cur.allowedExtensions;
+        if (hasList) {
+          const seen = new Set();
+          for (const rawId of body.allowedExtensions) {
+            if (typeof rawId !== 'string' || !EXT_SCHEDULER_ID_RE.test(rawId.trim())) {
+              sendJson({ ok: false, error: `无效的扩展 id：${String(rawId)}` }, 400);
+              return true;
+            }
+            seen.add(rawId.trim());
+          }
+          if (seen.size > MAX_SCHEDULED_EXTENSIONS) {
+            sendJson({ ok: false, error: `定时调度白名单最多允许 ${MAX_SCHEDULED_EXTENSIONS} 个扩展` }, 400);
+            return true;
+          }
+          nextAllowed = [...seen];
+        }
+        const nextEnabled = hasEnabled ? body.enabled : cur.enabled;
+        const scheduler = persistSchedulerSettings({ enabled: nextEnabled, allowedExtensions: nextAllowed });
+        log(`控制台：已更新扩展定时调度设置 (总开关=${scheduler.enabled ? '开' : '关'}，白名单 ${scheduler.allowedExtensions.length} 个)`);
+        sendJson({ ok: true, scheduler, extensions: extensionManager.list(), stats: extensionManager.getStats() });
+        return true;
+      }
+      const maybeSyncQqFileBridgeMcp = (targetId = '') => {
+        if (targetId && targetId !== 'qq-file-bridge') return;
+        try {
+          const syncRes = syncQqFileBridgeMcpRegistration({ dataDir: ROOT, log });
+          if (syncRes.updatedPaths.length > 0 && typeof ctx?.discoverClientLanguageServer === 'function' && typeof ctx?.callClientLsRpc === 'function') {
+            Promise.resolve(ctx.discoverClientLanguageServer({ force: false })).then(async (ep) => {
+              if (!ep) return;
+              for (const srvName of ['qq-file-bridge', 'agy-hakimipara_qq-file-bridge']) {
+                await ctx.callClientLsRpc(ep, 'exa.language_server_pb.LanguageServerService/RefreshMcpServers', { serverName: srvName }, 3500).catch(() => {});
+              }
+            }).catch(() => {});
+          }
+        } catch {}
+      };
       if (req.method === 'POST' && url.pathname === '/api/extensions/reload') {
         const list = await extensionManager.reload();
+        maybeSyncQqFileBridgeMcp();
         log(`控制台：已热重载扩展目录 (${list.length} 个插件)`);
         sendJson({ ok: true, extensions: list, stats: extensionManager.getStats() });
         return true;
@@ -256,6 +374,7 @@ export function createExtensionsAndStickersRoutes(ctx) {
           sendJson(res, 404);
           return true;
         }
+        maybeSyncQqFileBridgeMcp(id);
         log(`控制台：扩展 ${id} 已${enabled ? '启用' : '停用'}`);
         sendJson({ ok: true, ...res, extensions: extensionManager.list(), stats: extensionManager.getStats() });
         return true;
@@ -313,6 +432,9 @@ export function createExtensionsAndStickersRoutes(ctx) {
           sessionKey: String(body?.sessionKey || 'console:test').trim() || 'console:test',
           userId: '0',
           senderName: '控制台测试',
+          senderCard: '',
+          senderNickname: '控制台测试',
+          mentions: [],
         });
         sendJson({ ...res, extensions: extensionManager.list(), stats: extensionManager.getStats() }, res.ok ? 200 : (res.status || 400));
         return true;
@@ -379,6 +501,7 @@ export function createExtensionsAndStickersRoutes(ctx) {
           const id = String(body?.id ?? '').trim();
           const confirmCapabilities = body?.confirmCapabilities === true;
           const res = await extensionMarket.install(id, { confirmCapabilities, approvalId: body?.approvalId });
+          if (res?.ok) maybeSyncQqFileBridgeMcp(id);
           sendJson(
             { ...res, extensions: extensionManager.list(), stats: extensionManager.getStats() },
             res.ok || res.needConfirm ? 200 : (res.status || 400),
@@ -387,6 +510,7 @@ export function createExtensionsAndStickersRoutes(ctx) {
         }
         if (req.method === 'POST' && url.pathname === '/api/extensions/market/update-all') {
           const res = await extensionMarket.updateAll();
+          if (res?.ok) maybeSyncQqFileBridgeMcp();
           sendJson(
             { ...res, extensions: extensionManager.list(), stats: extensionManager.getStats() },
             res.ok ? 200 : (res.status || 500),
@@ -399,6 +523,7 @@ export function createExtensionsAndStickersRoutes(ctx) {
           const purge = body?.purge === true;
           const allowLocal = body?.allowLocal === true;
           const res = await extensionMarket.remove(id, { purge, allowLocal });
+          if (res?.ok) maybeSyncQqFileBridgeMcp(id);
           sendJson(
             { ...res, extensions: extensionManager.list(), stats: extensionManager.getStats() },
             res.ok ? 200 : (res.status || 400),
@@ -416,6 +541,7 @@ export function createExtensionsAndStickersRoutes(ctx) {
                 fileName: body?.fileName,
                 files: body?.files,
                 localPath: body?.localPath,
+                remoteUrl: body?.remoteUrl,
                 overrideId: body?.overrideId,
                 overrideName: body?.overrideName,
                 overrideModule: body?.overrideModule,
@@ -427,6 +553,7 @@ export function createExtensionsAndStickersRoutes(ctx) {
                 overwrite: body?.overwrite === true,
               },
             );
+            if (res?.ok) maybeSyncQqFileBridgeMcp(res.id || '');
             sendJson(
               { ...res, extensions: extensionManager.list(), stats: extensionManager.getStats() },
               res.ok || res.needConfirm || res.needOverwrite ? 200 : (res.status || 400),
@@ -462,12 +589,15 @@ export function createExtensionsAndStickersRoutes(ctx) {
         }
         if (req.method === 'POST' && url.pathname === '/api/extensions/market/publish-inspect') {
           try {
-            const body = await readBody();
+            const body = typeof req?.on === 'function'
+              ? await readJsonBodyWithLimit(req, 30 * 1024 * 1024, 45_000)
+              : await readBody();
             const id = String(body?.id || '').trim();
             const res = await extensionMarket.inspectForPublish(id, {
               patch: body?.patch || null,
               autoFix: body?.autoFix === true,
               persistChanges: body?.persistChanges === true,
+              rawInput: body?.rawInput || null,
             });
             sendJson({
               ok: true,
@@ -492,12 +622,15 @@ export function createExtensionsAndStickersRoutes(ctx) {
         }
         if (req.method === 'POST' && url.pathname === '/api/extensions/market/export') {
           try {
-            const body = await readBody();
+            const body = typeof req?.on === 'function'
+              ? await readJsonBodyWithLimit(req, 30 * 1024 * 1024, 45_000)
+              : await readBody();
             const id = String(body?.id || '').trim();
             const res = await extensionMarket.exportZipPackage(id, {
               patch: body?.patch || null,
               autoFix: body?.autoFix !== false,
               persistChanges: body?.persistChanges === true,
+              rawInput: body?.rawInput || null,
             });
             sendJson(res);
           } catch (err) {
@@ -507,7 +640,9 @@ export function createExtensionsAndStickersRoutes(ctx) {
         }
         if (req.method === 'POST' && url.pathname === '/api/extensions/market/publish-github') {
           try {
-            const body = await readBody();
+            const body = typeof req?.on === 'function'
+              ? await readJsonBodyWithLimit(req, 30 * 1024 * 1024, 45_000)
+              : await readBody();
             const id = String(body?.id || '').trim();
             const res = await extensionMarket.publishToGithub(id, {
               mode: body?.mode === 'direct' ? 'direct' : 'pr',
@@ -518,6 +653,8 @@ export function createExtensionsAndStickersRoutes(ctx) {
               repo: body?.repo || '',
               branch: body?.branch || '',
               allowSameVersionOverwrite: body?.allowSameVersionOverwrite === true,
+              rawInput: body?.rawInput || null,
+              sourceOnlyPr: typeof body?.sourceOnlyPr === 'boolean' ? body.sourceOnlyPr : 'auto',
             });
             sendJson(
               { ...res, extensions: extensionManager.list(), stats: extensionManager.getStats() },
@@ -586,16 +723,37 @@ export function createExtensionsAndStickersRoutes(ctx) {
         let hashedCount = 0;
         if (typeof readStickerImageBuffer === 'function') {
           for (const e of entries) {
-            if (e.dhash && e.md5) continue;
+            const trustedPixelHash = Boolean(e.dhash && (Number(e.dhashVer) >= 2 || /\.(?:png|gif|bmp)(?:\?|#|$)/i.test(`${e.url || ''} ${e.id || ''}`)));
+            if (e.md5 && trustedPixelHash) continue;
             if (hashedCount >= 120) break;
             try {
               const media = await readStickerImageBuffer(e);
               if (media?.buffer && Buffer.isBuffer(media.buffer)) {
                 if (!e.md5) e.md5 = crypto.createHash('md5').update(media.buffer).digest('hex').toUpperCase();
-                if (!e.dhash) e.dhash = await computeImageDHashAsync(media.buffer);
+                if (!trustedPixelHash) {
+                  const dh = await computeImageDHashDetailedAsync(media.buffer);
+                  if (dh.hash) {
+                    e.dhash = dh.hash;
+                    if (dh.pixelDecoded) e.dhashVer = 2;
+                  }
+                }
                 hashedCount += 1;
               }
             } catch {}
+          }
+          if (hashedCount > 0 && dryRun && ctx.stickerStoreWritable !== false && typeof commitStickerEntries === 'function') {
+            const backfilledById = new Map(entries.map((x) => [x.id, { md5: x.md5, dhash: x.dhash, dhashVer: x.dhashVer }]));
+            const latestForSave = (typeof getStickerEntries === 'function' ? [...getStickerEntries()] : [...entries]).map((item) => {
+              const h = item ? backfilledById.get(item.id) : null;
+              if (!h) return item;
+              return {
+                ...item,
+                ...(h.md5 && !item.md5 ? { md5: h.md5 } : {}),
+                ...(h.dhash ? { dhash: h.dhash } : {}),
+                ...(h.dhashVer ? { dhashVer: h.dhashVer } : {}),
+              };
+            });
+            try { commitStickerEntries(latestForSave); } catch {}
           }
         }
         const report = findDuplicateStickers(entries, { maxDistance });
@@ -611,14 +769,14 @@ export function createExtensionsAndStickersRoutes(ctx) {
             for (const d of g.duplicates) dupIds.add(d.id);
           }
           // 耗时异步拉图后重新基于最新 getStickerEntries() 合并哈希与去重变更，避免覆盖期间新改动
-          const hashById = new Map(entries.map((x) => [x.id, { md5: x.md5, dhash: x.dhash }]));
+          const hashById = new Map(entries.map((x) => [x.id, { md5: x.md5, dhash: x.dhash, dhashVer: x.dhashVer }]));
           const latest = typeof getStickerEntries === 'function' ? [...getStickerEntries()] : [...entries];
           const nextEntries = [];
           const filesToRemoveAfterCommit = [];
           for (const e of latest) {
             if (!e) continue;
             const h = hashById.get(e.id);
-            const enriched = h ? { ...e, ...(h.md5 && !e.md5 ? { md5: h.md5 } : {}), ...(h.dhash && !e.dhash ? { dhash: h.dhash } : {}) } : e;
+            const enriched = h ? { ...e, ...(h.md5 && !e.md5 ? { md5: h.md5 } : {}), ...(h.dhash ? { dhash: h.dhash } : {}), ...(h.dhashVer ? { dhashVer: h.dhashVer } : {}) } : e;
             if (dupIds.has(enriched.id)) {
               const origin = classifyStickerOrigin(enriched);
               if (origin === 'builtin' || origin === 'qq') {

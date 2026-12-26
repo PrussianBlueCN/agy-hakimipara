@@ -49,8 +49,14 @@
   var MCP_THUMB_CONCURRENCY = 3;
   var slideshowTimer = 0;
   var currentSlideIdx = 0;
+  var activeSlideshowRunner = null;
+  var currentSlideObjectUrl = '';
+  var degradedVideoPreview = false;
   var prismPollTimer = 0;
   var lastRenderedSig = '';
+  var activeWebItemId = '';
+  var activeWebAssetCache = new Map();
+  var activeWebAssetInFlight = new Map();
 
   function isMcpRpcEnv() {
     return Boolean(window.__CAT_MCP_APP__ || (window.__CAT_SIDECAR__ && window.__CAT_SIDECAR__.mcpApp));
@@ -173,6 +179,67 @@
     return { ok: true, objectUrl: objUrl, mimeType: mime, mediaKind: meta.mediaKind };
   }
 
+  async function fetchWebBundleForEnv(itemId, myGen) {
+    var baseApi = '/api/ui-prefs/wallpaper/web-bundle?id=' + encodeURIComponent(itemId);
+    if (!isMcpRpcEnv()) {
+      return await api(baseApi);
+    }
+    var meta = await api(baseApi + '&chunked=1');
+    if (myGen !== stageRenderGen) return { ok: false, aborted: true };
+    if (!meta || !meta.ok) return meta || { ok: false, error: 'Web 壁纸元数据读取失败' };
+    if (typeof meta.html === 'string') return meta;
+    var total = Math.max(1, Number(meta.totalChunks) || 1);
+    var parts = new Array(total);
+    var totalByteLen = 0;
+    for (var idx = 0; idx < total; idx += 1) {
+      if (myGen !== stageRenderGen) return { ok: false, aborted: true };
+      var cr = await api(baseApi + '&chunked=1&chunk=' + idx);
+      if (myGen !== stageRenderGen) return { ok: false, aborted: true };
+      if (!cr || !cr.ok || typeof cr.data !== 'string') {
+        return cr || { ok: false, error: 'Web 壁纸分块拉取失败' };
+      }
+      var bytes = base64ToUint8Array(cr.data);
+      parts[idx] = bytes;
+      totalByteLen += bytes.length;
+    }
+    var merged = new Uint8Array(totalByteLen);
+    var offset = 0;
+    for (var j = 0; j < parts.length; j += 1) {
+      merged.set(parts[j], offset);
+      offset += parts[j].length;
+    }
+    var html = '';
+    if (typeof TextDecoder === 'function') {
+      html = new TextDecoder('utf-8').decode(merged);
+    } else {
+      var blob = new Blob([merged], { type: 'text/html;charset=utf-8' });
+      html = await blob.text();
+    }
+    return { ok: true, id: meta.id || itemId, title: meta.title || '', html: html };
+  }
+
+  async function applyDegradedPreviewFallback(activeItem, els, myGen, msg) {
+    if (activeItem && activeItem.hasPreview) {
+      var fallbackImg = await resolveMediaSrcForEnv(activeItem.id, 'preview');
+      if (myGen !== stageRenderGen) {
+        revokeOrphanObjectUrl(fallbackImg);
+        return;
+      }
+      if (fallbackImg && fallbackImg.ok) {
+        degradedVideoPreview = true;
+        if (quickMuteBtn) quickMuteBtn.hidden = true;
+        els.img.src = fallbackImg.url || fallbackImg.objectUrl;
+        els.img.hidden = false;
+        els.video.hidden = true;
+        els.web.hidden = true;
+        root.dataset.hasCustomBg = '1';
+      }
+    }
+    if (msg && typeof showConsoleToast === 'function') {
+      showConsoleToast('ℹ️ ' + msg);
+    }
+  }
+
   async function resolveMediaSrcForEnv(itemId, slot, slideIndex, trackOnStage) {
     if (!isMcpRpcEnv()) {
       return { ok: true, url: buildDirectMediaUrl(itemId, slot, slideIndex) };
@@ -232,12 +299,19 @@
     }
   }
 
-  function teardownDynamicMediaOnly() {
+  function teardownDynamicMediaOnly(options) {
+    var clearImg = Boolean(options && options.clearImg);
     stopSlideshowTimer();
+    activeSlideshowRunner = null;
+    currentSlideObjectUrl = '';
+    degradedVideoPreview = false;
     revokeStageObjectUrls();
     delete root.dataset.prismPassthrough;
     delete root.dataset.wpWebInteractive;
     lastRenderedSig = '';
+    activeWebItemId = '';
+    activeWebAssetCache.clear();
+    activeWebAssetInFlight.clear();
     var els = ensureStageElements();
     if (!els) return;
     if (els.video) {
@@ -247,12 +321,41 @@
       els.video.hidden = true;
     }
     if (els.web) {
+      els.web.onload = null;
       els.web.removeAttribute('srcdoc');
+      els.web.removeAttribute('src');
       els.web.hidden = true;
     }
     if (els.img) {
+      if (clearImg) els.img.removeAttribute('src');
       els.img.hidden = false;
     }
+  }
+
+  function revokeOrphanObjectUrl(res) {
+    var u = res && res.objectUrl;
+    if (!u || typeof u !== 'string' || u.indexOf('blob:') !== 0) return;
+    var idx = activeObjectUrls.indexOf(u);
+    if (idx >= 0) activeObjectUrls.splice(idx, 1);
+    try { URL.revokeObjectURL(u); } catch (e) {}
+  }
+
+  function applyLiveWebControls(wp) {
+    var web = document.getElementById('customBgWebFrame');
+    if (!web || web.hidden || !web.contentWindow) return;
+    var muted = wp.muted !== false;
+    var vol = Number.isFinite(Number(wp.volume)) ? Math.max(0, Math.min(1, Number(wp.volume))) : 0.4;
+    var paused = Boolean(document.hidden && wp.pauseOnHidden !== false);
+    try {
+      web.contentWindow.postMessage({ type: 'hakimi-wp-control', muted: muted, volume: vol, paused: paused }, '*');
+    } catch (e) {}
+  }
+
+  function setImgSrcIfChanged(imgEl, nextSrc) {
+    if (!imgEl || !nextSrc) return;
+    if (imgEl.dataset.wpSrc === nextSrc && imgEl.getAttribute('src')) return;
+    imgEl.dataset.wpSrc = nextSrc;
+    imgEl.src = nextSrc;
   }
 
   function updatePopoverPreviewForWallpaper(activeItem, wp) {
@@ -269,11 +372,11 @@
       }
       if (activeItem.hasPreview && bgPreviewImg && bgPreviewWrap && bgEmptyWrap) {
         if (!isMcpRpcEnv()) {
-          bgPreviewImg.src = buildDirectMediaUrl(activeItem.id, 'preview');
+          setImgSrcIfChanged(bgPreviewImg, buildDirectMediaUrl(activeItem.id, 'preview'));
           bgPreviewWrap.hidden = false;
           bgEmptyWrap.hidden = true;
         } else if (thumbObjectUrlMap.has(activeItem.id)) {
-          bgPreviewImg.src = thumbObjectUrlMap.get(activeItem.id);
+          setImgSrcIfChanged(bgPreviewImg, thumbObjectUrlMap.get(activeItem.id));
           bgPreviewWrap.hidden = false;
           bgEmptyWrap.hidden = true;
         } else {
@@ -281,7 +384,7 @@
             var u = r && r.ok ? (r.url || r.dataUrl || r.objectUrl) : '';
             if (u) {
               rememberThumbObjectUrl(activeItem.id, u);
-              bgPreviewImg.src = u;
+              setImgSrcIfChanged(bgPreviewImg, u);
               bgPreviewWrap.hidden = false;
               bgEmptyWrap.hidden = true;
             }
@@ -364,12 +467,18 @@
       wp.mode,
       activeItem.id,
       mediaKind,
-      wp.slideIntervalSec || 30,
-      wp.interactiveWeb ? '1' : '0',
     ].join('|');
 
     if (nextSig === lastRenderedSig) {
-      applyLiveVideoControls(wp);
+      if (mediaKind === 'web') {
+        if (wp.interactiveWeb === true) root.dataset.wpWebInteractive = '1';
+        else delete root.dataset.wpWebInteractive;
+        applyLiveWebControls(wp);
+      } else if (mediaKind === 'video') {
+        applyLiveVideoControls(wp);
+      } else if (mediaKind === 'slideshow' && activeSlideshowRunner) {
+        activeSlideshowRunner.reschedule(wp);
+      }
       return;
     }
 
@@ -383,49 +492,86 @@
     updatePopoverPreviewForWallpaper(activeItem, wp);
 
     if (mediaKind === 'web') {
-      var bundleRes = await api('/api/ui-prefs/wallpaper/web-bundle?id=' + encodeURIComponent(activeItem.id));
-      if (myGen !== stageRenderGen) return;
+      // 浏览器与 Sidecar 优先走能力隔离静态站点（完整保留所有相对/动态 JS 资源与 Range 流），MCP 内嵌环境回退分块 srcdoc + 按需资源代理
+      if (!isMcpRpcEnv()) {
+        try {
+          var entryRes = await api('/api/ui-prefs/wallpaper/web-entry?id=' + encodeURIComponent(activeItem.id));
+          if (myGen !== stageRenderGen) return;
+          if (entryRes && entryRes.ok && entryRes.entryUrl) {
+            activeWebItemId = activeItem.id;
+            els.img.removeAttribute('src');
+            els.img.hidden = true;
+            els.video.hidden = true;
+            delete root.dataset.lgWebglWp;
+            els.web.onload = function () {
+              if (myGen !== stageRenderGen) return;
+              applyLiveWebControls((currentStatus && currentStatus.wallpaper) || wp);
+            };
+            els.web.removeAttribute('srcdoc');
+            els.web.src = entryRes.entryUrl;
+            els.web.hidden = false;
+            if (wp.interactiveWeb === true) root.dataset.wpWebInteractive = '1';
+            else delete root.dataset.wpWebInteractive;
+            root.dataset.hasCustomBg = '1';
+            if (typeof window.__lgSyncWallpaperSurface === 'function') window.__lgSyncWallpaperSurface();
+            return;
+          }
+        } catch (e) {}
+        if (myGen !== stageRenderGen) return;
+      }
+
+      var bundleRes = await fetchWebBundleForEnv(activeItem.id, myGen);
+      if (myGen !== stageRenderGen || (bundleRes && bundleRes.aborted)) return;
       if (!bundleRes || !bundleRes.ok || !bundleRes.html) {
+        if (bundleRes && bundleRes.tooLargeForMcp) {
+          await applyDegradedPreviewFallback(activeItem, els, myGen, bundleRes.error);
+          return;
+        }
         if (typeof showConsoleToast === 'function') {
           showConsoleToast('❌ ' + ((bundleRes && bundleRes.error) || 'Web 壁纸加载失败'));
         }
         return;
       }
+      activeWebItemId = activeItem.id;
+      els.img.removeAttribute('src');
       els.img.hidden = true;
       els.video.hidden = true;
+      delete root.dataset.lgWebglWp;
+      els.web.onload = function () {
+        if (myGen !== stageRenderGen) return;
+        applyLiveWebControls((currentStatus && currentStatus.wallpaper) || wp);
+      };
+      els.web.removeAttribute('src');
       els.web.srcdoc = bundleRes.html;
       els.web.hidden = false;
       if (wp.interactiveWeb === true) root.dataset.wpWebInteractive = '1';
       else delete root.dataset.wpWebInteractive;
       root.dataset.hasCustomBg = '1';
+      if (typeof window.__lgSyncWallpaperSurface === 'function') window.__lgSyncWallpaperSurface();
       return;
     }
 
     if (mediaKind === 'video') {
       var vidRes = await resolveMediaSrcForEnv(activeItem.id, 'primary');
-      if (myGen !== stageRenderGen) return;
+      if (myGen !== stageRenderGen) {
+        revokeOrphanObjectUrl(vidRes);
+        return;
+      }
       if (!vidRes || !vidRes.ok) {
         if (vidRes && vidRes.meta && vidRes.meta.tooLargeForMcp && activeItem.hasPreview) {
-          var fallbackImg = await resolveMediaSrcForEnv(activeItem.id, 'preview');
-          if (myGen !== stageRenderGen) return;
-          if (fallbackImg && fallbackImg.ok) {
-            els.img.src = fallbackImg.url || fallbackImg.objectUrl;
-            els.img.hidden = false;
-            els.video.hidden = true;
-            root.dataset.hasCustomBg = '1';
-          }
-          if (typeof showConsoleToast === 'function') {
-            showConsoleToast('ℹ️ ' + vidRes.meta.error);
-          }
+          await applyDegradedPreviewFallback(activeItem, els, myGen, vidRes.meta.error);
           return;
         }
         return;
       }
+      els.img.removeAttribute('src');
       els.img.hidden = true;
       els.web.hidden = true;
+      delete root.dataset.lgWebglWp;
       els.video.src = vidRes.url || vidRes.objectUrl;
       els.video.hidden = false;
       root.dataset.hasCustomBg = '1';
+      if (typeof window.__lgSyncWallpaperSurface === 'function') window.__lgSyncWallpaperSurface();
       applyLiveVideoControls(wp);
       return;
     }
@@ -436,28 +582,52 @@
       async function showSlide(idx) {
         try {
           var slRes = await resolveMediaSrcForEnv(activeItem.id, 'slide', idx);
-          if (myGen !== stageRenderGen || !slRes || !slRes.ok) return;
+          if (myGen !== stageRenderGen || !slRes || !slRes.ok) {
+            revokeOrphanObjectUrl(slRes);
+            return;
+          }
+          var prevSlideObj = currentSlideObjectUrl;
+          currentSlideObjectUrl = (slRes.objectUrl && slRes.objectUrl.indexOf('blob:') === 0) ? slRes.objectUrl : '';
           els.video.hidden = true;
           els.web.hidden = true;
           els.img.hidden = false;
           els.img.src = slRes.url || slRes.objectUrl;
           root.dataset.hasCustomBg = '1';
+          if (prevSlideObj && prevSlideObj !== currentSlideObjectUrl) {
+            revokeOrphanObjectUrl({ objectUrl: prevSlideObj });
+          }
         } catch (e) {}
       }
+      function armSlideshowInterval(curWp) {
+        stopSlideshowTimer();
+        if (totalSlides <= 1) return;
+        var intervalSec = Math.max(5, Number(curWp && curWp.slideIntervalSec) || Number(activeItem.slideIntervalSec) || 30);
+        slideshowTimer = setInterval(function () {
+          var latestWp = (currentStatus && currentStatus.wallpaper) || curWp || {};
+          if (document.hidden && latestWp.pauseOnHidden !== false) return;
+          currentSlideIdx = (currentSlideIdx + 1) % totalSlides;
+          void showSlide(currentSlideIdx);
+        }, intervalSec * 1000);
+      }
+      activeSlideshowRunner = { reschedule: armSlideshowInterval };
       await showSlide(0);
       if (myGen !== stageRenderGen || totalSlides <= 1) return;
-      var intervalSec = Math.max(5, Number(wp.slideIntervalSec) || Number(activeItem.slideIntervalSec) || 30);
-      slideshowTimer = setInterval(function () {
-        if (document.hidden && wp.pauseOnHidden !== false) return;
-        currentSlideIdx = (currentSlideIdx + 1) % totalSlides;
-        void showSlide(currentSlideIdx);
-      }, intervalSec * 1000);
+      armSlideshowInterval(wp);
       return;
     }
 
     // image 或静态纹理型 scene
     var imgRes = await resolveMediaSrcForEnv(activeItem.id, 'primary');
-    if (myGen !== stageRenderGen || !imgRes || !imgRes.ok) return;
+    if (myGen !== stageRenderGen) {
+      revokeOrphanObjectUrl(imgRes);
+      return;
+    }
+    if (!imgRes || !imgRes.ok) {
+      if (imgRes && imgRes.meta && imgRes.meta.tooLargeForMcp && activeItem.hasPreview) {
+        await applyDegradedPreviewFallback(activeItem, els, myGen, imgRes.meta.error);
+      }
+      return;
+    }
     els.video.hidden = true;
     els.web.hidden = true;
     els.img.hidden = false;
@@ -530,7 +700,8 @@
             : (wp.mode === 'prism_sync' ? '宿主 Prism 壁纸透出中' : '动态壁纸');
         }
         if (quickMuteBtn) {
-          var showAudio = statusObj.resolvedMediaKind === 'video';
+          var showAudio = (statusObj.resolvedMediaKind === 'video' && !degradedVideoPreview)
+            || statusObj.resolvedMediaKind === 'web';
           quickMuteBtn.hidden = !showAudio;
           quickMuteBtn.textContent = wp.muted !== false ? '静音中' : '有声';
         }
@@ -541,6 +712,7 @@
     if (volumeRange) {
       var pct = Math.round((Number.isFinite(Number(wp.volume)) ? Number(wp.volume) : 0.4) * 100);
       volumeRange.value = String(pct);
+      if (typeof setLgSliderPct === 'function') setLgSliderPct(volumeRange);
       if (volumeVal) volumeVal.textContent = pct + '%';
     }
     if (pauseHiddenChk) pauseHiddenChk.checked = wp.pauseOnHidden !== false;
@@ -680,14 +852,77 @@
     });
   }
 
-  function renderGalleryGrid() {
+  var lastRenderedGallerySig = '';
+
+  function getSelectedGalleryId() {
+    var wp = (currentStatus && currentStatus.wallpaper) || {};
+    return wp.mode === 'item'
+      ? (wp.itemId || '')
+      : (wp.mode === 'prism_sync' && currentStatus && currentStatus.activeItem ? (currentStatus.activeItem.id || '') : '');
+  }
+
+  function computeGalleryItemsSig(items) {
+    if (!Array.isArray(items) || !items.length) return '';
+    return items.map(function (it) {
+      return [
+        it.id || '',
+        it.title || '',
+        it.kind || '',
+        it.source || '',
+        it.fileSize || 0,
+        it.slideCount || 0,
+        it.hasPreview ? 1 : 0,
+      ].join('\u001f');
+    }).join('\n');
+  }
+
+  function syncGallerySelectionUi() {
     if (!galleryGrid) return;
+    var selectedId = getSelectedGalleryId();
+    var prismActiveId = (currentStatus && currentStatus.prism && currentStatus.prism.activeWallpaperId) || '';
+    var itemById = new Map();
+    for (var i = 0; i < libraryItems.length; i += 1) {
+      itemById.set(libraryItems[i].id, libraryItems[i]);
+    }
+    var cards = galleryGrid.querySelectorAll('.wp-card[data-wp-id]');
+    for (var c = 0; c < cards.length; c += 1) {
+      var card = cards[c];
+      var cid = card.dataset.wpId || '';
+      card.classList.toggle('is-selected', Boolean(selectedId && cid === selectedId));
+      var badges = card.querySelector('.wp-card-badges');
+      if (badges) {
+        var it = itemById.get(cid);
+        var isPrismNow = Boolean(
+          (prismActiveId && cid === prismActiveId)
+          || (!prismActiveId && it && it.isPrismActive)
+        );
+        var pBadge = badges.querySelector('.wp-card-badge.is-prism');
+        if (isPrismNow && !pBadge) {
+          pBadge = document.createElement('span');
+          pBadge.className = 'wp-card-badge is-prism';
+          pBadge.textContent = 'Prism 当前';
+          badges.appendChild(pBadge);
+        } else if (!isPrismNow && pBadge) {
+          pBadge.remove();
+        }
+      }
+    }
+  }
+
+  function renderGalleryGrid(forceRebuild) {
+    if (!galleryGrid) return;
+    var nextSig = computeGalleryItemsSig(libraryItems);
+    if (!forceRebuild && nextSig === lastRenderedGallerySig && galleryGrid.children.length === libraryItems.length) {
+      if (galleryEmpty) galleryEmpty.hidden = libraryItems.length > 0;
+      syncGallerySelectionUi();
+      return;
+    }
+    var gridWrap = galleryGrid.parentElement;
+    var prevScrollTop = gridWrap ? gridWrap.scrollTop : 0;
+    lastRenderedGallerySig = nextSig;
     mcpThumbQueue.length = 0;
     galleryGrid.innerHTML = '';
-    var wp = (currentStatus && currentStatus.wallpaper) || {};
-    var selectedId = wp.mode === 'item'
-      ? wp.itemId
-      : (wp.mode === 'prism_sync' && currentStatus && currentStatus.activeItem ? currentStatus.activeItem.id : '');
+    var selectedId = getSelectedGalleryId();
 
     if (!libraryItems.length) {
       if (galleryEmpty) galleryEmpty.hidden = false;
@@ -698,6 +933,7 @@
     libraryItems.forEach(function (item) {
       var card = document.createElement('button');
       card.type = 'button';
+      card.dataset.wpId = item.id;
       card.className = 'wp-card' + (item.id === selectedId ? ' is-selected' : '');
       card.addEventListener('click', function () {
         void applyWallpaperPatch({ mode: 'item', itemId: item.id }, '已应用壁纸：' + item.title);
@@ -756,6 +992,9 @@
         attachThumbPreview(pendingImg, item);
       }
     });
+    if (gridWrap && prevScrollTop > 0) {
+      gridWrap.scrollTop = prevScrollTop;
+    }
     pumpMcpThumbQueue();
   }
 
@@ -770,7 +1009,7 @@
       if (!res || !res.ok) return;
       libraryItems = Array.isArray(res.items) ? res.items : [];
       renderFolderChips(res.customFolders || []);
-      renderGalleryGrid();
+      renderGalleryGrid(Boolean(forceRefresh));
     } catch (e) {}
   }
 
@@ -780,7 +1019,7 @@
       var st = await api('/api/ui-prefs/wallpaper/status' + (forceScan ? '?refresh=1' : ''));
       if (st && st.ok) {
         await renderStageFromStatus(st);
-        if (modal && !modal.hidden) renderGalleryGrid();
+        if (modal && !modal.hidden) syncGallerySelectionUi();
       }
     } catch (e) {}
   }
@@ -796,7 +1035,7 @@
         return;
       }
       await renderStageFromStatus(res);
-      if (modal && !modal.hidden) renderGalleryGrid();
+      if (modal && !modal.hidden) syncGallerySelectionUi();
       if (toastMsg && typeof showConsoleToast === 'function') {
         showConsoleToast(toastMsg);
       }
@@ -855,6 +1094,8 @@
       }
     }
     modal.hidden = false;
+    if (typeof upgradeLgGlassSliders === 'function') upgradeLgGlassSliders(modal);
+    if (volumeRange && typeof setLgSliderPct === 'function') setLgSliderPct(volumeRange);
     if (kindTabs && kindTabs.__lgSeg && typeof kindTabs.__lgSeg.sync === 'function') {
       requestAnimationFrame(function () { kindTabs.__lgSeg.sync({ immediate: true }); });
     }
@@ -893,10 +1134,19 @@
     prismSyncBtn.addEventListener('click', function () {
       var curMode = currentStatus && currentStatus.wallpaper && currentStatus.wallpaper.mode;
       var nextMode = curMode === 'prism_sync' ? 'none' : 'prism_sync';
+      if (nextMode === 'none') {
+        stageRenderGen += 1;
+        teardownDynamicMediaOnly({ clearImg: true });
+        delete root.dataset.hasCustomBg;
+      }
       void applyWallpaperPatch(
         { mode: nextMode },
         nextMode === 'prism_sync' ? '✨ 已开启跟随 agy-wallpaper-prism 当前壁纸' : '已取消跟随 Prism 壁纸'
-      );
+      ).then(function () {
+        if (nextMode === 'none' && typeof window.__catRestoreStaticCustomBg === 'function') {
+          void window.__catRestoreStaticCustomBg();
+        }
+      });
     });
   }
   if (modalPrismSyncBtn) {
@@ -917,9 +1167,14 @@
   }
   if (clearActiveBtn) {
     clearActiveBtn.addEventListener('click', function () {
-      teardownDynamicMediaOnly();
+      stageRenderGen += 1;
+      teardownDynamicMediaOnly({ clearImg: true });
       delete root.dataset.hasCustomBg;
-      void applyWallpaperPatch({ mode: 'none', itemId: '' }, '已停用动态壁纸');
+      void applyWallpaperPatch({ mode: 'none', itemId: '' }, '已停用动态壁纸').then(function () {
+        if (typeof window.__catRestoreStaticCustomBg === 'function') {
+          void window.__catRestoreStaticCustomBg();
+        }
+      });
     });
   }
   if (rescanBtn) {
@@ -970,9 +1225,19 @@
   if (volumeRange) {
     volumeRange.addEventListener('input', function () {
       var pct = Math.max(0, Math.min(100, Number(volumeRange.value) || 0));
+      if (typeof setLgSliderPct === 'function') setLgSliderPct(volumeRange);
       if (volumeVal) volumeVal.textContent = pct + '%';
+      var vol = pct / 100;
       var vid = document.getElementById('customBgVideo');
-      if (vid) vid.volume = pct / 100;
+      if (vid) {
+        vid.volume = vol;
+        if (pct > 0 && vid.muted) {
+          vid.muted = false;
+          if (modalMuteChk) modalMuteChk.checked = false;
+        }
+      }
+      var curWp = (currentStatus && currentStatus.wallpaper) || {};
+      applyLiveWebControls({ ...curWp, volume: vol, muted: pct > 0 ? false : (curWp.muted !== false) });
     });
     volumeRange.addEventListener('change', function () {
       var pct = Math.max(0, Math.min(100, Number(volumeRange.value) || 0));
@@ -999,7 +1264,62 @@
     var wp = currentStatus && currentStatus.wallpaper;
     if (wp && (wp.mode === 'item' || wp.mode === 'prism_sync')) {
       applyLiveVideoControls(wp);
+      applyLiveWebControls(wp);
     }
+  });
+
+  // MCP srcdoc 沙盒内动态拼接相对资源（如轮播图/音画图）按需代理
+  window.addEventListener('message', function (ev) {
+    var d = ev && ev.data;
+    if (!d || d.type !== 'hakimi-wp-asset-req') return;
+    var web = document.getElementById('customBgWebFrame');
+    if (!web || web.hidden || !web.contentWindow || ev.source !== web.contentWindow) return;
+    var reqId = String(d.reqId || '');
+    var relPath = String(d.path || '').trim();
+    var itemId = activeWebItemId;
+    var reply = function (payload) {
+      try {
+        if (ev.source && typeof ev.source.postMessage === 'function') {
+          ev.source.postMessage(Object.assign({ type: 'hakimi-wp-asset-res', reqId: reqId }, payload), '*');
+        }
+      } catch (e) {}
+    };
+    if (!reqId || !relPath || !itemId || typeof api !== 'function') {
+      reply({ ok: false });
+      return;
+    }
+    var cacheKey = itemId + '\u001f' + relPath.toLowerCase();
+    if (activeWebAssetCache.has(cacheKey)) {
+      reply({ ok: true, url: activeWebAssetCache.get(cacheKey) });
+      return;
+    }
+    var pending = activeWebAssetInFlight.get(cacheKey);
+    if (!pending) {
+      var assetUrl = '/api/ui-prefs/wallpaper/web-asset?id=' + encodeURIComponent(itemId) + '&path=' + encodeURIComponent(relPath);
+      pending = fetchMcpChunkedBlobUrl(assetUrl, true, true)
+        .then(function (r) {
+          var u = r && r.ok ? (r.url || r.dataUrl || r.objectUrl) : '';
+          if (u && activeWebItemId === itemId) {
+            activeWebAssetCache.set(cacheKey, u);
+            while (activeWebAssetCache.size > 64) {
+              var oldest = activeWebAssetCache.keys().next().value;
+              if (oldest === undefined) break;
+              activeWebAssetCache.delete(oldest);
+            }
+          }
+          return u || '';
+        })
+        .catch(function () { return ''; })
+        .finally(function () { activeWebAssetInFlight.delete(cacheKey); });
+      activeWebAssetInFlight.set(cacheKey, pending);
+    }
+    pending.then(function (resolvedUrl) {
+      if (activeWebItemId !== itemId) {
+        reply({ ok: false });
+        return;
+      }
+      reply(resolvedUrl ? { ok: true, url: resolvedUrl } : { ok: false });
+    });
   });
 
   // 打开主题弹窗时刷新一次探测状态（以便刚启动 Prism 后立即看到联动条）

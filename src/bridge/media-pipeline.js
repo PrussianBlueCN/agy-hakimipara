@@ -1,10 +1,46 @@
 /**
  * QQ 媒体（图片 / 表情 / 音视频）抓取、校验与模型归一化管线 (src/bridge/media-pipeline.js)
  */
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { safeFetchBuffer, looksLikeImageBuffer } from '../safe-fetch.js';
 import { normalizeImageForModel } from '../media-normalize.js';
+import { detectAudioFormat } from '../native-media.js';
+import { resolveFfmpeg, syncLiveFfmpegPathFromDisk } from '../voice-core.js';
+
+/**
+ * Antigravity 客户端 MCP 工具内联返回总原始字节安全预算（120 KB raw ≈ 160 KB base64）：
+ * 留足 JSON 包裹与 selfReferenceImage 余量，防止多图消息超过客户端 ~200 KB 内联阈值被转存至工作区外临时文件。
+ */
+export const DEFAULT_INLINE_MCP_TOTAL_BYTES = 120 * 1024;
+
+export function computeAdaptiveInlineMediaLimits({
+  visualCount = 1,
+  remainingCount = 1,
+  remainingTotalBytes = 0,
+  baseLimits = {},
+} = {}) {
+  const count = Math.max(1, Math.round(Number(visualCount) || 1));
+  const remCnt = Math.max(1, Math.round(Number(remainingCount) || 1));
+  const totalBudget = Number(remainingTotalBytes) > 0 ? Math.round(Number(remainingTotalBytes)) : 0;
+  if (!totalBudget) return {};
+  const baseEdge = Number(baseLimits.maxLongEdge) > 0 ? Number(baseLimits.maxLongEdge) : 1280;
+  const baseBytes = Number(baseLimits.maxModelBytes) > 0 ? Number(baseLimits.maxModelBytes) : 1024 * 1024;
+  if (count <= 1) {
+    return {
+      maxModelBytes: Math.min(baseBytes, Math.max(24 * 1024, totalBudget)),
+      maxLongEdge: Math.min(baseEdge, 1152),
+    };
+  }
+  const perItemBytes = Math.max(18 * 1024, Math.floor(totalBudget / remCnt));
+  const edgeCap = count === 2 ? 800 : (count === 3 ? 640 : 512);
+  return {
+    maxModelBytes: Math.min(baseBytes, perItemBytes),
+    maxLongEdge: Math.min(baseEdge, edgeCap),
+    gifTile: count >= 3 ? 140 : 176,
+  };
+}
 
 export function mimeFromBuffer(buf) {
   if (!buf || buf.length < 12) return 'image/jpeg';
@@ -96,6 +132,16 @@ export function isProbablySafeImageFileRef(file) {
   return /^[\w.+=@-]+$/.test(s);
 }
 
+export function isSafeOneBotAvRpcRef(file) {
+  const s = String(file ?? '').trim();
+  if (!s || s.length > 512) return false;
+  if (/[\u0000-\u001f\u007f]/.test(s)) return false;
+  if (s.includes('\\') || s.includes('..')) return false;
+  if (/^[a-zA-Z]:/.test(s)) return false;
+  if (/^(file|https?|base64|data):/i.test(s)) return false;
+  return /^\/?[\w.{}+=@-]+$/.test(s);
+}
+
 export function emojiCdnCandidates(emojiId) {
   const id = String(emojiId ?? '').trim();
   if (!/^[0-9a-f]{16,64}$/i.test(id)) return [];
@@ -117,6 +163,7 @@ export function isSafeLocalMediaPath(_filePath) {
  */
 export function createMediaPipeline(ctx) {
   const {
+    rootDir = '',
     getCfg,
     getCurrentMode,
     getBot,
@@ -128,25 +175,33 @@ export function createMediaPipeline(ctx) {
     log = () => {},
   } = ctx;
 
-  const cfgInit = getCfg();
-  const MAX_MEDIA_BYTES = (() => {
-    const n = Number(cfgInit.socialV2?.media?.maxBytes);
+  const cfgInit = typeof getCfg === 'function' ? (getCfg() || {}) : {};
+  const readLiveMediaCfg = () => ((typeof getCfg === 'function' ? getCfg() : null) || cfgInit || {})?.socialV2?.media || {};
+  const getMaxMediaBytes = () => {
+    const n = Number(readLiveMediaCfg().maxBytes);
     return Number.isFinite(n) && n > 0 ? Math.min(20 * 1024 * 1024, Math.max(256 * 1024, Math.round(n))) : 8 * 1024 * 1024;
-  })();
-  const MAX_MEDIA_COUNT = (() => {
-    const n = Number(cfgInit.socialV2?.media?.maxCount);
+  };
+  const getMaxMediaCount = () => {
+    const n = Number(readLiveMediaCfg().maxCount);
     return Number.isFinite(n) && n > 0 ? Math.min(8, Math.max(1, Math.round(n))) : 5;
-  })();
+  };
   const MEDIA_FETCH_ALLOW_PORTS = [80, 443, 8080, 8443];
-  const MAX_MEDIA_PIXELS = (() => {
-    const n = Number(cfgInit.socialV2?.media?.maxPixels);
+  const getMaxMediaPixels = () => {
+    const n = Number(readLiveMediaCfg().maxPixels);
     return Number.isFinite(n) && n > 0 ? Math.min(64_000_000, Math.max(1_000_000, Math.round(n))) : 64_000_000;
-  })();
+  };
   const MAX_MEDIA_STORE_PER_KEY = 500;
   const MAX_AV_FETCH_BYTES = 50 * 1024 * 1024;
 
-  const modelMediaLimits = (() => {
-    const m = cfgInit.socialV2?.media ?? {};
+  function getModelMediaLimits() {
+    const liveCfg = (typeof getCfg === 'function' ? getCfg() : null) || cfgInit || {};
+    const liveFfmpegPath = syncLiveFfmpegPathFromDisk(liveCfg, rootDir);
+    const extraRoot = String(liveCfg.wechat?.whaleWebhook?.managedLauncher?.installDir || '').trim();
+    const resolvedFfmpeg = resolveFfmpeg({
+      ffmpegPath: process.env.FFMPEG_PATH || liveFfmpegPath || null,
+      extraRoots: extraRoot ? [extraRoot] : [],
+    });
+    const m = liveCfg.socialV2?.media ?? {};
     return {
       enabled: m.normalize !== false,
       maxModelBytes: m.maxModelBytes,
@@ -154,12 +209,16 @@ export function createMediaPipeline(ctx) {
       gifFrames: m.gifFrames,
       gifTile: m.gifTile,
       timeoutMs: m.normalizeTimeoutMs,
-      ffmpegPath: process.env.FFMPEG_PATH || cfgInit.socialV2?.voice?.ffmpegPath || null,
+      ffmpegPath: resolvedFfmpeg || null,
     };
-  })();
+  }
 
-  async function toModelMedia(buffer, mimeType, label = '图片') {
-    const out = await normalizeImageForModel(buffer, mimeType, { ...modelMediaLimits, label });
+  async function toModelMedia(buffer, mimeType, label = '图片', limitOverrides = null) {
+    const baseLimits = getModelMediaLimits();
+    const effLimits = limitOverrides && typeof limitOverrides === 'object'
+      ? { ...baseLimits, ...limitOverrides, label }
+      : { ...baseLimits, label };
+    const out = await normalizeImageForModel(buffer, mimeType, effLimits);
     if (!out.ok) {
       log(`[media] ${label} 不提供：${out.error}`);
       return out;
@@ -175,7 +234,7 @@ export function createMediaPipeline(ctx) {
       return null;
     }
     const dims = getImageDimensions(buf);
-    if (dims && dims.width * dims.height > MAX_MEDIA_PIXELS) {
+    if (dims && dims.width * dims.height > getMaxMediaPixels()) {
       log(`${label}像素超限，已跳过（${dims.width}x${dims.height}）`);
       return null;
     }
@@ -194,7 +253,8 @@ export function createMediaPipeline(ctx) {
       setFail('对应平台 OneBot 通道未连接');
       return null;
     }
-    const limitBytes = Math.min(25 * 1024 * 1024, Math.max(MAX_MEDIA_BYTES, Number(opts?.maxBytes) || MAX_MEDIA_BYTES));
+    const curMaxBytes = getMaxMediaBytes();
+    const limitBytes = Math.min(25 * 1024 * 1024, Math.max(curMaxBytes, Number(opts?.maxBytes) || curMaxBytes));
     const emojiId = String(media.emojiId || emojiIdFromFileName(media.file) || '');
     const isSticker = media.kind === 'sticker' || !!emojiId || String(media.subType || '') === '1';
     const label = isSticker ? '表情' : '图片';
@@ -277,7 +337,21 @@ export function createMediaPipeline(ctx) {
     return null;
   }
 
-  async function fetchOneBotAvBuffer(media, { messageId = '', sessionKey = '' } = {}) {
+  async function fetchOneBotAvBuffer(media, { messageId = '', sessionKey = '', maxBytes = 0, timeoutMs = 0, signal = null } = {}) {
+    if (signal?.aborted) return { error: '请求已取消', aborted: true };
+    const rawCap = Number(maxBytes) > 0
+      ? Math.min(128 * 1024 * 1024, Math.max(MAX_AV_FETCH_BYTES, Math.round(Number(maxBytes))))
+      : MAX_AV_FETCH_BYTES;
+    const defaultAvTimeoutMs = rawCap > 20 * 1024 * 1024 ? 45_000 : 20_000;
+    const avTimeoutMs = Number(timeoutMs) > 0
+      ? Math.min(90_000, Math.max(1_500, Math.round(Number(timeoutMs))))
+      : defaultAvTimeoutMs;
+    const avFetchOpts = {
+      allowPorts: MEDIA_FETCH_ALLOW_PORTS,
+      requireImage: false,
+      timeoutMs: avTimeoutMs,
+      ...(signal ? { signal } : {}),
+    };
     const bot = typeof getBotForMedia === 'function' ? getBotForMedia(media, { messageId, sessionKey }) : getBot();
     if (typeof getBotForMedia === 'function' && !bot) {
       return { error: '媒体所属通道与当前会话平台不匹配，已拒绝跨平台读取' };
@@ -294,75 +368,138 @@ export function createMediaPipeline(ctx) {
       if (!p || p.startsWith('base64://') || /^https?:\/\//i.test(p)) return null;
       if (fs.existsSync(p) && isSafeLocalMediaPath(p)) {
         const st = fs.statSync(p);
-        if (st.isFile() && st.size > 0 && st.size <= MAX_AV_FETCH_BYTES) {
+        if (st.isFile() && st.size > 0 && st.size <= rawCap) {
           return { buffer: fs.readFileSync(p) };
         }
       }
       return null;
     };
 
-    const tryFileOrBase64FromObj = async (obj) => {
+    const isAudio = media?.kind === 'audio';
+    const isUndecodedSilk = (buf) => isAudio && Buffer.isBuffer(buf) && detectAudioFormat(buf) === '.silk';
+    let silkFallback = null;
+    const acceptAvCandidate = (res) => {
+      if (!res?.buffer?.length) return null;
+      if (isUndecodedSilk(res.buffer)) {
+        if (!silkFallback) silkFallback = res;
+        return null;
+      }
+      return res;
+    };
+
+    const tryFileOrBase64FromRpcObj = async (obj) => {
       if (!obj || typeof obj !== 'object') return null;
       const b64 = base64FromMaybe(obj.base64) || base64FromMaybe(obj.data);
-      if (b64 && b64.length * 3 / 4 <= MAX_AV_FETCH_BYTES) {
+      if (b64 && b64.length * 3 / 4 <= rawCap) {
         return { buffer: Buffer.from(b64, 'base64') };
       }
       const localDirect = tryReadLocal(obj.file) || tryReadLocal(obj.path);
       if (localDirect) return localDirect;
-      if (obj.url) pushUrl(obj.url);
-      for (const u of urls) {
+      const objUrl = String(obj.url ?? '').trim();
+      if (/^https?:\/\//i.test(objUrl) && !signal?.aborted) {
         try {
-          const fetched = await safeFetchBuffer(u, MAX_AV_FETCH_BYTES, { allowPorts: MEDIA_FETCH_ALLOW_PORTS, requireImage: false });
+          const fetched = await safeFetchBuffer(objUrl, rawCap, avFetchOpts);
           if (fetched?.buffer?.length) return { buffer: fetched.buffer };
         } catch {}
       }
       return null;
     };
 
-    const directLocal = tryReadLocal(media?.file) || tryReadLocal(media?.url);
-    if (directLocal) return directLocal;
+    const inlineB64 = base64FromMaybe(media?.base64);
+    if (inlineB64 && inlineB64.length * 3 / 4 <= rawCap) {
+      const acceptedInline = acceptAvCandidate({ buffer: Buffer.from(inlineB64, 'base64') });
+      if (acceptedInline) return acceptedInline;
+    }
+
+    const directLocal = tryReadLocal(media?.resolvedFile) || tryReadLocal(media?.file) || tryReadLocal(media?.url);
+    const acceptedLocal = acceptAvCandidate(directLocal);
+    if (acceptedLocal) return acceptedLocal;
+
+    const toSafeRpcRefs = (...vals) => {
+      const out = [];
+      for (const v of vals) {
+        const raw = String(v ?? '').trim();
+        if (!raw) continue;
+        if (isSafeOneBotAvRpcRef(raw) && !out.includes(raw)) out.push(raw);
+        if (!/^(file|https?|base64|data):/i.test(raw)) {
+          const base = path.win32.basename(raw.replace(/\\/g, '/'));
+          if (base && base !== raw && isSafeOneBotAvRpcRef(base) && !out.includes(base)) out.push(base);
+        }
+      }
+      return out;
+    };
+
+    const rawFileId = String(media?.fileId ?? '').trim();
+    const safeFileId = isSafeOneBotAvRpcRef(rawFileId) ? rawFileId : '';
+    const rpcCandidates = toSafeRpcRefs(media?.file, media?.fileId);
+
+    // Issue #192：语音消息优先调用 OneBot get_record(out_format='mp3') 获取网关已转码音频，
+    // 避免优先直连腾讯 multimedia.nt.qq.com.cn 原始下载链接拿到未解码 #!SILK_V3 流提前返回。
+    if (isAudio && bot && rpcCandidates.length) {
+      for (const candidate of rpcCandidates) {
+        if (signal?.aborted) return { error: '请求已取消', aborted: true };
+        try {
+          const rec = await bot.call('get_record', { file: candidate, out_format: 'mp3' }, { timeoutMs: Math.min(12000, avTimeoutMs) });
+          const accepted = acceptAvCandidate(await tryFileOrBase64FromRpcObj(rec));
+          if (accepted) return accepted;
+        } catch {}
+      }
+    }
 
     for (const u of urls) {
+      if (signal?.aborted) return { error: '请求已取消', aborted: true };
       try {
-        const fetched = await safeFetchBuffer(u, MAX_AV_FETCH_BYTES, { allowPorts: MEDIA_FETCH_ALLOW_PORTS, requireImage: false });
-        if (fetched?.buffer?.length) return { buffer: fetched.buffer };
+        const fetched = await safeFetchBuffer(u, rawCap, avFetchOpts);
+        const accepted = acceptAvCandidate(fetched?.buffer?.length ? { buffer: fetched.buffer } : null);
+        if (accepted) return accepted;
       } catch {}
     }
 
-    const fileRef = String(media?.file || media?.fileId || '').trim();
-    if (bot && fileRef && isProbablySafeImageFileRef(fileRef)) {
-      if (media?.kind === 'audio') {
+    if (bot && rpcCandidates.length) {
+      for (const candidate of rpcCandidates) {
+        if (signal?.aborted) return { error: '请求已取消', aborted: true };
         try {
-          const rec = await bot.call('get_record', { file: fileRef, out_format: 'mp3' }, { timeoutMs: 12000 });
-          const res = await tryFileOrBase64FromObj(rec);
-          if (res) return res;
+          const gf = await bot.call('get_file', {
+            file: candidate,
+            ...(safeFileId ? { file_id: safeFileId } : {}),
+          }, { timeoutMs: Math.min(15000, avTimeoutMs) });
+          const accepted = acceptAvCandidate(await tryFileOrBase64FromRpcObj(gf));
+          if (accepted) return accepted;
         } catch {}
       }
-      try {
-        const gf = await bot.call('get_file', { file: fileRef, ...(media?.fileId ? { file_id: String(media.fileId) } : {}) }, { timeoutMs: 15000 });
-        const res = await tryFileOrBase64FromObj(gf);
-        if (res) return res;
-      } catch {}
     }
 
     const numMid = Number(messageId);
-    if (bot && Number.isSafeInteger(numMid)) {
+    if (bot && Number.isSafeInteger(numMid) && !signal?.aborted) {
       try {
         const rawMsg = await bot.getMessage(numMid);
         const extracted = extractMediaFromSegments(rawMsg?.message ?? []).filter((m) => m.kind === media?.kind);
         for (const item of extracted) {
-          const loc = tryReadLocal(item.file) || tryReadLocal(item.url);
+          if (signal?.aborted) return { error: '请求已取消', aborted: true };
+          const loc = acceptAvCandidate(tryReadLocal(item.file) || tryReadLocal(item.url));
           if (loc) return loc;
-          if (item.url && /^https?:\/\//i.test(item.url)) {
+          if (isAudio) {
+            for (const itemRef of toSafeRpcRefs(item.file, item.fileId)) {
+              if (rpcCandidates.includes(itemRef) || signal?.aborted) continue;
+              try {
+                const rec = await bot.call('get_record', { file: itemRef, out_format: 'mp3' }, { timeoutMs: Math.min(12000, avTimeoutMs) });
+                const accepted = acceptAvCandidate(await tryFileOrBase64FromRpcObj(rec));
+                if (accepted) return accepted;
+              } catch {}
+            }
+          }
+          if (item.url && /^https?:\/\//i.test(item.url) && !signal?.aborted) {
             try {
-              const fetched = await safeFetchBuffer(item.url, MAX_AV_FETCH_BYTES, { allowPorts: MEDIA_FETCH_ALLOW_PORTS, requireImage: false });
-              if (fetched?.buffer?.length) return { buffer: fetched.buffer };
+              const fetched = await safeFetchBuffer(item.url, rawCap, avFetchOpts);
+              const accepted = acceptAvCandidate(fetched?.buffer?.length ? { buffer: fetched.buffer } : null);
+              if (accepted) return accepted;
             } catch {}
           }
         }
       } catch {}
     }
 
+    if (silkFallback) return silkFallback;
     return { error: 'OneBot 网关未提供可读取的音视频下载链接或本地文件' };
   }
 
@@ -377,7 +514,7 @@ export function createMediaPipeline(ctx) {
         const desc = face.q_des || (Array.isArray(face.emoji_name_alias) && face.emoji_name_alias[0]) || '';
         if (face.url) {
           try {
-            const fetched = await safeFetchBuffer(String(face.url), MAX_MEDIA_BYTES, { allowPorts: MEDIA_FETCH_ALLOW_PORTS });
+            const fetched = await safeFetchBuffer(String(face.url), getMaxMediaBytes(), { allowPorts: MEDIA_FETCH_ALLOW_PORTS });
             const accepted = acceptImageBuffer(fetched.buffer, '表情图片');
             if (accepted) return { ...accepted, mimeType: accepted.mimeType || mimeFromUrl(face.url), text: desc ? `[表情:${desc}]` : '' };
           } catch (error) {
@@ -396,10 +533,12 @@ export function createMediaPipeline(ctx) {
     const parts = [];
     let index = 0;
     let totalBytes = 0;
+    const maxMediaCount = getMaxMediaCount();
+    const maxMediaBytes = getMaxMediaBytes();
     for (const media of Array.isArray(mediaList) ? mediaList : []) {
       index += 1;
-      if (index > MAX_MEDIA_COUNT) {
-        parts.push({ type: 'text', text: `[图片/表情 ${index}（超过单条上限 ${MAX_MEDIA_COUNT}，已跳过）]` });
+      if (index > maxMediaCount) {
+        parts.push({ type: 'text', text: `[图片/表情 ${index}（超过单条上限 ${maxMediaCount}，已跳过）]` });
         continue;
       }
       if (!media || typeof media !== 'object') continue;
@@ -408,7 +547,7 @@ export function createMediaPipeline(ctx) {
         const face = await fetchFaceMedia(media, opts);
         const prep = face.buffer ? await toModelMedia(face.buffer, face.mimeType, `表情#${media.faceId ?? index}`) : null;
         if (prep?.ok) {
-          if (totalBytes + prep.buffer.length > MAX_MEDIA_BYTES) {
+          if (totalBytes + prep.buffer.length > maxMediaBytes) {
             parts.push({ type: 'text', text: `[表情${index}（图片总大小超限，已跳过）]` });
             continue;
           }
@@ -429,7 +568,7 @@ export function createMediaPipeline(ctx) {
         const label = sticker ? (summary ? `[表情${summary}]` : `[表情${index}]`) : `[图片${index}]`;
         const prep = img?.buffer ? await toModelMedia(img.buffer, img.mimeType, `${label}`) : null;
         if (prep?.ok) {
-          if (totalBytes + prep.buffer.length > MAX_MEDIA_BYTES) {
+          if (totalBytes + prep.buffer.length > maxMediaBytes) {
             parts.push({ type: 'text', text: `${label}（图片总大小超限，已跳过）` });
             continue;
           }
@@ -452,6 +591,17 @@ export function createMediaPipeline(ctx) {
     let index = 0;
     let totalBytes = 0;
     const list = Array.isArray(mediaList) ? mediaList : [];
+    const maxMediaCount = getMaxMediaCount();
+    const maxMediaBytes = getMaxMediaBytes();
+    const inlineTotalCap = Number(opts?.maxTotalModelBytes) > 0
+      ? Math.min(maxMediaBytes, Math.round(Number(opts.maxTotalModelBytes)))
+      : 0;
+    const effectiveTotalCap = inlineTotalCap > 0 ? inlineTotalCap : maxMediaBytes;
+    const visualTotal = list
+      .slice(0, maxMediaCount)
+      .filter((m) => m && typeof m === 'object' && m.kind !== 'video' && m.kind !== 'audio')
+      .length;
+    let visualProcessed = 0;
     // Overlap only downloads. Ordered conversion and admission preserve the
     // original byte budget, callback order and partial results on timeout.
     function download(media) {
@@ -463,43 +613,64 @@ export function createMediaPipeline(ctx) {
     let pending = null;
     for (const media of list) {
       index += 1;
-      if (index > MAX_MEDIA_COUNT) {
-        out.push({ index, kind: media?.kind === 'face' ? 'face' : (media?.kind === 'sticker' ? 'sticker' : 'image'), text: `（超过单条上限 ${MAX_MEDIA_COUNT}，已跳过）` });
+      const displayIndex = Number.isInteger(Number(media?._displayIndex)) && Number(media._displayIndex) > 0
+        ? Number(media._displayIndex)
+        : index;
+      if (index > maxMediaCount) {
+        out.push({ index: displayIndex, kind: media?.kind === 'face' ? 'face' : (media?.kind === 'sticker' ? 'sticker' : 'image'), text: `（超过单条上限 ${maxMediaCount}，已跳过）` });
         continue;
       }
       if (!media || typeof media !== 'object') continue;
       if (media.kind === 'video' || media.kind === 'audio') continue;
+      const remainingCount = Math.max(1, visualTotal - visualProcessed);
+      visualProcessed += 1;
+      const sliceOpts = {
+        ...(opts?.sliceIndex !== undefined && opts?.sliceIndex !== null ? { sliceIndex: opts.sliceIndex } : {}),
+        ...(opts?.autoSliceLongImage === true ? { autoSliceLongImage: true } : {}),
+      };
+      const baseAdaptive = inlineTotalCap > 0
+        ? computeAdaptiveInlineMediaLimits({
+            visualCount: visualTotal,
+            remainingCount,
+            remainingTotalBytes: Math.max(18 * 1024, inlineTotalCap - totalBytes),
+            baseLimits: getModelMediaLimits(),
+          })
+        : {};
+      const adaptiveLimits = (inlineTotalCap > 0 || Object.keys(sliceOpts).length > 0)
+        ? { ...baseAdaptive, ...sliceOpts }
+        : null;
       const current = pending || download(media);
-      pending = current && index < MAX_MEDIA_COUNT ? download(list[index]) : null;
+      pending = current && index < maxMediaCount ? download(list[index]) : null;
       const before = out.length;
       if (media.kind === 'face') {
         const face = await fetchFaceMedia(media, opts);
-        const prep = face.buffer ? await toModelMedia(face.buffer, face.mimeType, `表情#${media.faceId ?? index}`) : null;
+        const prep = face.buffer ? await toModelMedia(face.buffer, face.mimeType, `表情#${media.faceId ?? displayIndex}`, adaptiveLimits) : null;
         if (prep?.ok) {
-          if (totalBytes + prep.buffer.length > MAX_MEDIA_BYTES) {
-            out.push({ index, kind: 'face', faceId: media.faceId ? String(media.faceId) : undefined, text: '（图片总大小超限，已跳过）' });
+          if (totalBytes + prep.buffer.length > effectiveTotalCap) {
+            out.push({ index: displayIndex, kind: 'face', faceId: media.faceId ? String(media.faceId) : undefined, text: `（图片总大小超限，已跳过；可传 imageIndex=${displayIndex} 单独查看）` });
             continue;
           }
           totalBytes += prep.buffer.length;
           out.push({
-            index,
+            index: displayIndex,
             kind: 'face',
             faceId: media.faceId ? String(media.faceId) : undefined,
             mimeType: prep.mimeType,
             data: prep.buffer.toString('base64'),
+            sha8: createHash('sha256').update(prep.buffer).digest('hex').slice(0, 8),
             text: [face.text || '', prep.note ? `（${prep.note}）` : ''].filter(Boolean).join(' '),
           });
         } else if (prep && !prep.ok) {
-          out.push({ index, kind: 'face', faceId: media.faceId ? String(media.faceId) : undefined, text: `（获取失败：${prep.error}）` });
+          out.push({ index: displayIndex, kind: 'face', faceId: media.faceId ? String(media.faceId) : undefined, text: `（获取失败：${prep.error}）` });
         } else {
-          out.push({ index, kind: 'face', faceId: media.faceId ? String(media.faceId) : undefined, text: face.text || `[表情#${media.faceId}]` });
+          out.push({ index: displayIndex, kind: 'face', faceId: media.faceId ? String(media.faceId) : undefined, text: face.text || `[表情#${media.faceId}]` });
         }
       } else {
         const { img, failInfo } = await current;
         const kind = media.kind === 'sticker' ? 'sticker' : 'image';
         const noun = kind === 'sticker' ? '表情' : '图片';
         const base = {
-          index,
+          index: displayIndex,
           kind,
           ...(media.file ? { file: String(media.file) } : {}),
           ...(media.url ? { url: String(media.url) } : {}),
@@ -507,10 +678,10 @@ export function createMediaPipeline(ctx) {
           ...(media.summary ? { summary: String(media.summary) } : {}),
           ...(media.subType ? { subType: String(media.subType) } : {}),
         };
-        const prep = img?.buffer ? await toModelMedia(img.buffer, img.mimeType, `${noun}${index}`) : null;
+        const prep = img?.buffer ? await toModelMedia(img.buffer, img.mimeType, `${noun}${displayIndex}`, adaptiveLimits) : null;
         if (prep?.ok) {
-          if (totalBytes + prep.buffer.length > MAX_MEDIA_BYTES) {
-            out.push({ ...base, text: `（${noun}总大小超限，已跳过）` });
+          if (totalBytes + prep.buffer.length > effectiveTotalCap) {
+            out.push({ ...base, text: `（${noun}总大小超限，已跳过；可传 imageIndex=${displayIndex} 单独查看）` });
             continue;
           }
           totalBytes += prep.buffer.length;
@@ -519,6 +690,21 @@ export function createMediaPipeline(ctx) {
             mimeType: prep.mimeType,
             data: prep.buffer.toString('base64'),
             text: prep.note ? `（${prep.note}）` : '',
+            ...(prep.isLongImage === true
+              ? {
+                  isLongImage: true,
+                  originalSize: prep.originalSize,
+                  aspectRatio: prep.aspectRatio,
+                  sliceAxis: prep.sliceAxis,
+                  sliceCount: prep.sliceCount,
+                  sliceOverlapPx: prep.sliceOverlapPx,
+                  ...(prep.sliceIndex ? { sliceIndex: prep.sliceIndex } : {}),
+                  ...(prep.sliceRange ? { sliceRange: prep.sliceRange } : {}),
+                  ...(typeof prep.hasMoreSlices === 'boolean' ? { hasMoreSlices: prep.hasMoreSlices } : {}),
+                  ...(prep.nextSliceIndex != null ? { nextSliceIndex: prep.nextSliceIndex } : {}),
+                  ...(prep.autoSlicedFirstPage ? { autoSlicedFirstPage: true } : {}),
+                }
+              : (prep.isLongImage === false ? { isLongImage: false, originalSize: prep.originalSize, sliceCount: 1, sliceIndex: 1 } : {})),
           });
         } else if (prep && !prep.ok) {
           out.push({ ...base, text: `（${noun}获取失败：${prep.error}）` });
@@ -553,21 +739,31 @@ export function createMediaPipeline(ctx) {
         }
       } catch {}
     }
-    const byRef = getMessageMediaStore().get(key);
-    if (byRef) {
-      const hit = byRef.get(refStr);
-      if (Array.isArray(hit)) return hit;
-      for (const [storedRef, media] of byRef) {
-        if (String(storedRef) === refStr && Array.isArray(media)) return media;
+    const store = getMessageMediaStore();
+    const keyStr = String(key ?? '').trim();
+    const candidates = [keyStr];
+    if (keyStr.startsWith('qq:')) {
+      candidates.push(keyStr.slice(3));
+    } else if (keyStr && !keyStr.startsWith('wechat:')) {
+      candidates.push(`qq:${keyStr}`);
+    }
+    for (const candKey of candidates) {
+      const byRef = store.get(candKey);
+      if (byRef) {
+        const hit = byRef.get(refStr);
+        if (Array.isArray(hit)) return hit;
+        for (const [storedRef, media] of byRef) {
+          if (String(storedRef) === refStr && Array.isArray(media)) return media;
+        }
       }
     }
     return [];
   }
 
   return {
-    MAX_MEDIA_COUNT,
-    MAX_MEDIA_BYTES,
-    MAX_MEDIA_PIXELS,
+    get MAX_MEDIA_COUNT() { return getMaxMediaCount(); },
+    get MAX_MEDIA_BYTES() { return getMaxMediaBytes(); },
+    get MAX_MEDIA_PIXELS() { return getMaxMediaPixels(); },
     MAX_MEDIA_STORE_PER_KEY,
     MEDIA_FETCH_ALLOW_PORTS,
     toModelMedia,

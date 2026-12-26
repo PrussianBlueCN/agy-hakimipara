@@ -51,9 +51,118 @@ export function createBilibiliRoutes(ctx) {
         sendJson({ ok: false, error: '该 B 站管理接口仅控制台管理员可用' }, 403);
         return true;
       }
+      const ownerGuards = () => ({
+        ownerQQ: cfg?.ownerQQ ?? '',
+        ownerWechat: typeof ctx.resolveOwnerWechatUid === 'function' ? (ctx.resolveOwnerWechatUid() || '') : '',
+      });
+      if (req.method === 'GET' && url.pathname === '/api/bili/admin/joined-groups') {
+        try {
+          const groups = [];
+          const seen = new Set();
+          const pushGroup = (platformRaw, gidRaw, nameRaw) => {
+            const plat = String(platformRaw || '').toLowerCase() === 'wechat' ? 'wechat' : 'qq';
+            const gid = String(gidRaw ?? '').replace(/^(?:(?:qq|wechat):)?(?:group:)?/i, '').trim();
+            if (!/^[1-9]\d{0,19}$/.test(gid)) return;
+            const k = `${plat}:${gid}`;
+            if (seen.has(k)) return;
+            seen.add(k);
+            const cleanName = String(nameRaw ?? '').replace(/^\[微信\]\s*/, '').trim();
+            const platLabel = plat === 'wechat' ? '微信群' : 'QQ群';
+            groups.push({
+              platform: plat,
+              groupId: gid,
+              groupName: cleanName || gid,
+              sessionKey: plat === 'wechat' ? `wechat:group:${gid}` : `group:${gid}`,
+              label: cleanName && cleanName !== gid ? `${platLabel} · ${cleanName} (${gid})` : `${platLabel} · ${gid}`,
+            });
+          };
+          const cachedContacts = typeof ctx.getMemContactsCached === 'function' ? await ctx.getMemContactsCached() : null;
+          for (const g of (Array.isArray(cachedContacts?.groups) ? cachedContacts.groups : [])) {
+            pushGroup(g.platform || 'qq', g.group_id ?? g.id, g.group_name ?? g.name);
+          }
+          for (const g of (ctx.whaleWechatAdapter?.listGroups?.() || [])) {
+            pushGroup('wechat', g.group_id ?? g.id, g.group_name ?? g.name);
+          }
+          for (const c of (typeof getBiliShareCandidates === 'function' ? getBiliShareCandidates() : [])) {
+            if (c?.kind === 'group') pushGroup(c.platform || 'qq', c.id, c.displayName);
+          }
+          for (const p of (ctx.sqliteMemory?.listProfiles?.({ limit: 250 }) || [])) {
+            const rawGid = String(p?.groupId || '').trim();
+            if (!rawGid || rawGid === 'private' || rawGid.endsWith(':private')) continue;
+            pushGroup(rawGid.startsWith('wechat:') ? 'wechat' : 'qq', rawGid, '');
+          }
+          sendJson({ ok: true, groups });
+        } catch (err) {
+          sendJson({ ok: false, error: err?.message ?? String(err) }, 500, { safeError: true });
+        }
+        return true;
+      }
+      if (req.method === 'GET' && url.pathname === '/api/bili/admin/group-members') {
+        const plat = String(url.searchParams.get('platform') || 'qq').trim().toLowerCase() === 'wechat' ? 'wechat' : 'qq';
+        const gid = String(url.searchParams.get('groupId') || '').replace(/^(?:(?:qq|wechat):)?(?:group:)?/i, '').trim();
+        if (!/^[1-9]\d{0,19}$/.test(gid)) {
+          sendJson({ ok: false, error: '无效的群号 groupId' }, 400);
+          return true;
+        }
+        try {
+          const { ownerQQ, ownerWechat } = ownerGuards();
+          const byUid = new Map();
+          const putMember = (uidRaw, nickRaw, cardRaw = '', affinity = null) => {
+            const uid = String(uidRaw ?? '').trim();
+            if (!uid) return;
+            if (plat === 'qq' && (!/^[1-9]\d{0,19}$/.test(uid) || (ownerQQ && uid === String(ownerQQ).trim()))) return;
+            if (plat === 'wechat' && ownerWechat && uid === String(ownerWechat).trim()) return;
+            const prev = byUid.get(uid) || { userId: uid, nickname: '', card: '', affinity: null };
+            const nick = String(nickRaw ?? '').trim().slice(0, 40);
+            const card = String(cardRaw ?? '').trim().slice(0, 40);
+            if (nick && !prev.nickname) prev.nickname = nick;
+            if (card) prev.card = card;
+            if (affinity !== null && affinity !== undefined) prev.affinity = Number(affinity);
+            byUid.set(uid, prev);
+          };
+          const targetBot = plat === 'wechat'
+            ? (ctx.getBotForKey?.(`wechat:group:${gid}`) || null)
+            : ctx.bot;
+          if (targetBot && (typeof targetBot.request === 'function' || typeof targetBot.requestViaHttp === 'function')) {
+            try {
+              let resp;
+              try {
+                resp = await targetBot.request('get_group_member_list', { group_id: Number(gid) });
+              } catch {
+                if (typeof targetBot.requestViaHttp === 'function') {
+                  resp = await targetBot.requestViaHttp('get_group_member_list', { group_id: Number(gid) });
+                }
+              }
+              const payload = resp && typeof resp === 'object' && resp.data !== undefined ? resp.data : resp;
+              const rawArr = Array.isArray(payload) ? payload : (Array.isArray(payload?.data) ? payload.data : []);
+              for (const m of rawArr.slice(0, 600)) {
+                putMember(m?.user_id, m?.nickname, m?.card);
+              }
+            } catch {}
+          }
+          const profGid = plat === 'wechat' ? `wechat:${gid}` : gid;
+          for (const p of (ctx.sqliteMemory?.listProfiles?.({ groupId: profGid, limit: 300 }) || [])) {
+            if (p?.isOwnerMerged) continue;
+            putMember(p?.userId, p?.nickname, '', p?.affinity);
+          }
+          const members = [...byUid.values()].map((m) => {
+            const display = m.card || m.nickname || m.userId;
+            const affTag = Number.isFinite(m.affinity) ? ` · 好感 ${m.affinity}` : '';
+            return {
+              ...m,
+              displayName: display,
+              label: display !== m.userId ? `${display} (${m.userId})${affTag}` : `${m.userId}${affTag}`,
+            };
+          });
+          sendJson({ ok: true, platform: plat, groupId: gid, members });
+        } catch (err) {
+          sendJson({ ok: false, error: err?.message ?? String(err) }, 500, { safeError: true });
+        }
+        return true;
+      }
       if (req.method === 'GET' && url.pathname === '/api/bili/admin/status') {
         try {
-          const bCfg = normalizeBiliConfig(cfg.bilibili);
+          const bCfg = normalizeBiliConfig(cfg.bilibili, ownerGuards());
           const verifyOnline = url.searchParams.get('verify') === '1';
           const status = await biliClient.getStatus({
             verifyOnline,
@@ -82,24 +191,33 @@ export function createBilibiliRoutes(ctx) {
         const shareRawInput = incoming?.roamShareTargets !== undefined
           ? incoming.roamShareTargets
           : incoming?.roamShareTarget;
-        const prevBili = normalizeBiliConfig(cfg.bilibili);
-        const nextBili = normalizeBiliConfig({ ...cfg.bilibili, ...incoming });
+        const guards = ownerGuards();
+        const prevBili = normalizeBiliConfig(cfg.bilibili, guards);
+        const nextBili = normalizeBiliConfig({ ...cfg.bilibili, ...incoming }, guards);
         const configFile = path.join(ROOT, 'config.json');
         const file = readConfigObject(configFile);
         file.bilibili = nextBili;
         atomicWriteJson(configFile, file);
         cfg.bilibili = nextBili;
         scheduleBiliWatch();
-        if (prevBili.enabled !== nextBili.enabled || Boolean(prevBili.ownerMid) !== Boolean(nextBili.ownerMid)) {
-          triggerBiliMcpRefresh();
-        }
-        log(`控制台：已保存 B 站接入配置 (enabled=${nextBili.enabled}, ownerMid=${nextBili.ownerMid || '未设'}, allowDm=${nextBili.allowSendDm}, allowComment=${nextBili.allowPublicComment}, shareTargets=${nextBili.roamShareTargets.join('|') || '默认B站私信'})`);
+        triggerBiliMcpRefresh();
+        log(`控制台：已保存 B 站接入配置 (enabled=${nextBili.enabled}, ownerMid=${nextBili.ownerMid || '未设'}, allowDm=${nextBili.allowSendDm}, allowComment=${nextBili.allowPublicComment}, digestForward=${nextBili.digestForwardEnabled}, shareTargets=${nextBili.roamShareTargets.join('|') || '默认B站私信'})`);
         const status = await biliClient.getStatus({
           verifyOnline: Boolean(nextBili.ownerMid),
           ownerMid: nextBili.ownerMid,
           dailyCommentLimit: nextBili.dailyCommentLimit,
         });
         const warnParts = [];
+        if (Array.isArray(incoming?.memberBindings)) {
+          const droppedOwner = incoming.memberBindings.some((b) => {
+            const m = String(b?.mid ?? '').trim();
+            const u = String(b?.userId ?? '').trim();
+            return (nextBili.ownerMid && m === nextBili.ownerMid) || (guards.ownerQQ && u === String(guards.ownerQQ).trim());
+          });
+          if (droppedOwner) {
+            warnParts.push('已自动忽略与主人 B 站 UID 或主人 QQ 号冲突的群友绑定条目（主人身份请直接在上方 ownerMid 填写）');
+          }
+        }
         if (status.loggedIn && nextBili.ownerMid && status.account?.mid === nextBili.ownerMid) {
           warnParts.push('你填写的主人 UID 与当前扫码登录的 B 站账号相同（B站不支持自己给自己发私信；如需私信互动请用猫猫小号扫码并在此填写你的大号 UID，仅在群聊看片则无需填主人 UID）。');
         }
@@ -242,15 +360,34 @@ export function createBilibiliRoutes(ctx) {
       };
 
       const ownerOrConsoleKinds = new Set(['console', 'desktop-owner', 'qq-owner', 'bili-owner-dm']);
+      const formatBiliTokenError = () => {
+        const providedTok = req.headers['x-agent-token'] !== undefined ? String(req.headers['x-agent-token'] || '').trim() : '';
+        if (!providedTok) {
+          return '缺少必填参数 token（请在参数中传入当前唤醒提示里的会话令牌 token，无需传 key；agent token 无效或未授权）';
+        }
+        return 'agent token 无效或未授权（传入的 token 已失效或与当前会话不匹配，无需传 key）';
+      };
       const rejectIfBiliDisabledOrInvalid = () => {
         const caller = resolveBiliCaller();
         if (!caller?.valid) {
-          sendJson({ ok: false, error: 'agent token 无效或未授权' }, 403);
+          sendJson({ ok: false, code: req.headers['x-agent-token'] ? 'invalid_agent_token' : 'missing_agent_token', error: formatBiliTokenError() }, 403);
           return null;
         }
         const roamCaller = caller.kind === 'bili-roam' || caller.kind === 'bili-roam-comment';
         if (caller.kind !== 'console' && !bCfg.enabled && !(bCfg.roamEnabled && roamCaller)) {
           sendJson({ ok: false, error: 'B 站联动功能未启用' }, 403);
+          return null;
+        }
+        return caller;
+      };
+      const rejectIfReadOnlyBiliToolDisabledOrInvalid = (toolFlag) => {
+        const caller = resolveBiliCaller();
+        if (!caller?.valid) {
+          sendJson({ ok: false, code: req.headers['x-agent-token'] ? 'invalid_agent_token' : 'missing_agent_token', error: formatBiliTokenError() }, 403);
+          return null;
+        }
+        if (caller.kind !== 'console' && toolFlag && cfg.socialV2?.tools?.[toolFlag] === false) {
+          sendJson({ ok: false, error: `只读 B 站工具 (${toolFlag}) 已在控制台禁用` }, 403);
           return null;
         }
         return caller;
@@ -291,13 +428,39 @@ export function createBilibiliRoutes(ctx) {
         });
         return true;
       }
+      if (req.method === 'GET' && ['/api/bili/agent/dynamics', '/api/bili/agent/dynamic-comments'].includes(url.pathname)) {
+        if (!rejectIfReadOnlyBiliToolDisabledOrInvalid('biliReadVideo')) return true;
+        if (!bCfg.enabled) {
+          sendJson({ ok: false, error: 'B 站联动未启用' }, 403);
+          return true;
+        }
+        const q = url.searchParams;
+        const options = { limit: q.get('limit'), cacheImages: q.get('cacheImages') === '1' };
+        try {
+          const result = url.pathname.endsWith('/dynamics')
+            ? await biliClient.getUserDynamics(q.get('mid'), options)
+            : await biliClient.readComments(q.get('commentType'), q.get('commentOid'), {
+              ...options, query: q.get('query'), picturesOnly: q.get('picturesOnly') === '1',
+            });
+          sendJson({ ok: true, ...result });
+        } catch {
+          sendJson({ ok: false, error: '动态或评论读取失败，请检查 UID、评论类型和 ID' }, 400);
+        }
+        return true;
+      }
       if (req.method === 'GET' && url.pathname === '/api/bili/agent/video') {
-        const caller = rejectIfBiliDisabledOrInvalid();
+        const caller = rejectIfReadOnlyBiliToolDisabledOrInvalid('biliReadVideo');
         if (!caller) return true;
         try {
-          const target = String(url.searchParams.get('target') || '').trim();
+          const target = String(
+            url.searchParams.get('target')
+            || url.searchParams.get('bvid')
+            || url.searchParams.get('url')
+            || ''
+          ).trim();
           const page = Number(url.searchParams.get('page')) || 0;
-          const visual = String(url.searchParams.get('visual') || 'auto').trim();
+          const visual = String(url.searchParams.get('visual') || 'native').trim();
+          const forceRewatch = url.searchParams.get('forceRewatch') === '1' || url.searchParams.get('forceRewatch') === 'true';
           const includeSubtitles = url.searchParams.get('subtitles') !== '0';
           const includeComments = url.searchParams.get('comments') !== '0';
           const maxSubtitleLines = Number(url.searchParams.get('maxSubLines')) || 120;
@@ -305,10 +468,16 @@ export function createBilibiliRoutes(ctx) {
           const resVideo = await biliClient.readVideo(target, {
             page,
             visual,
+            forceRewatch,
+            isOwner: ownerOrConsoleKinds.has(caller.kind),
+            sessionKey: caller.key || caller.kind || '',
             includeSubtitles,
             includeComments,
             maxSubtitleLines,
             maxComments,
+            commentQuery: url.searchParams.get('commentQuery'),
+            picturesOnly: url.searchParams.get('picturesOnly') === '1',
+            cacheImages: url.searchParams.get('cacheImages') === '1',
           });
           sendJson(resVideo);
         } catch (err) {
@@ -316,11 +485,37 @@ export function createBilibiliRoutes(ctx) {
         }
         return true;
       }
-      if (req.method === 'GET' && url.pathname === '/api/bili/agent/search') {
-        const caller = rejectIfBiliDisabledOrInvalid();
+      if (req.method === 'POST' && url.pathname === '/api/bili/agent/video-note') {
+        const caller = rejectIfReadOnlyBiliToolDisabledOrInvalid('biliReadVideo');
         if (!caller) return true;
         try {
-          const kw = String(url.searchParams.get('keyword') || '').trim();
+          const body = await readBody();
+          const target = String(body?.target || body?.bvid || body?.url || '').trim();
+          const page = Number(body?.page) || 0;
+          const note = String(body?.note || body?.watchNote || body?.saveNote || '').trim();
+          const title = String(body?.title || '').trim();
+          const saved = await biliClient.saveVideoWatchNote(target, {
+            page,
+            note,
+            title,
+            sessionKey: caller.key || caller.kind || '',
+          });
+          sendJson(saved);
+        } catch (err) {
+          sendJson({ ok: false, error: err?.message ?? String(err) }, 400, { safeError: true });
+        }
+        return true;
+      }
+      if (req.method === 'GET' && url.pathname === '/api/bili/agent/search') {
+        const caller = rejectIfReadOnlyBiliToolDisabledOrInvalid('biliSearchVideos');
+        if (!caller) return true;
+        try {
+          const kw = String(
+            url.searchParams.get('keyword')
+            || url.searchParams.get('query')
+            || url.searchParams.get('q')
+            || ''
+          ).trim();
           const page = Number(url.searchParams.get('page')) || 1;
           const limit = Number(url.searchParams.get('limit')) || 10;
           const resSearch = await biliClient.searchVideos(kw, { page, limit });
@@ -371,6 +566,10 @@ export function createBilibiliRoutes(ctx) {
           }
           const limit = Number(url.searchParams.get('limit')) || 20;
           const resHist = await biliClient.getDmHistory(talkerMid, { limit });
+          await biliClient.cacheDmPictures?.(resHist.messages || []);
+          if (resHist.messages?.some(m => m.localImagePath)) {
+            resHist.imageHint = '用 read_file(Path=localImagePath) 查看缓存的私信图片';
+          }
           sendJson(resHist);
         } catch (err) {
           sendJson({ ok: false, error: err?.message ?? String(err) }, 400, { safeError: true });
@@ -379,6 +578,13 @@ export function createBilibiliRoutes(ctx) {
       }
       if (req.method === 'POST' && url.pathname === '/api/bili/agent/send-dm') {
         const caller = resolveBiliCaller(bCfg);
+        const externalReply = req.headers['x-hakimi-external-turn'] === '1';
+        if (externalReply && (!caller?.valid
+            || !['bili-owner-dm', 'bili-friend-dm'].includes(caller.kind)
+            || !caller.mid || !bCfg.enabled || !bCfg.listenDm)) {
+          sendJson({ ok: false, error: '备用模型只可回复已授权的当前 B 站私信' }, 403);
+          return true;
+        }
         const ownerOrRoamKinds = new Set(['console', 'desktop-owner', 'qq-owner', 'bili-owner-dm', 'bili-roam']);
         const isOwnerOrRoam = caller?.valid && ownerOrRoamKinds.has(caller.kind);
         const isFriendDmCaller = caller?.valid && caller.kind === 'bili-friend-dm' && Boolean(caller.mid);
@@ -394,6 +600,10 @@ export function createBilibiliRoutes(ctx) {
           }
           const body = await readBody();
           const rawToMid = String(body?.toMid || '').trim();
+          if (externalReply && (rawToMid !== caller.mid || body?.stickerId)) {
+            sendJson({ ok: false, error: '备用模型仅可向当前私信对象发送文本' }, 403);
+            return true;
+          }
           if (isFriendDmCaller && rawToMid && rawToMid !== caller.mid) {
             sendJson({ ok: false, error: `权限拒绝：好友私信会话 (UID:${caller.mid}) 仅可回复当前好友，禁止发往其他 UID` }, 403);
             return true;
@@ -406,6 +616,10 @@ export function createBilibiliRoutes(ctx) {
             ? caller.mid
             : (isOwnerInboxCaller ? String(bCfg.ownerMid).trim() : (rawToMid || String(bCfg.ownerMid || '').trim()));
           const textMsg = String(body?.text || '').trim();
+          if (externalReply && (!textMsg || textMsg.length > 500)) {
+            sendJson({ ok: false, error: '备用模型私信正文必须为 1–500 字' }, 400);
+            return true;
+          }
           if (textMsg) {
             const hasLiveTok = Boolean(hasKnownTokenFragment(textMsg));
             const dmGuard = evaluateReplyGuard(textMsg, { shouldAudit: true, hasKnownTokenFragment });
@@ -418,7 +632,7 @@ export function createBilibiliRoutes(ctx) {
             }
           }
           const stickerId = String(body?.stickerId ?? '').trim();
-          const stickerPath = stickerId ? resolveBiliStickerFilePath(stickerId) : '';
+          const stickerPath = stickerId ? await resolveBiliStickerFilePath(stickerId) : '';
           if (stickerId && !stickerPath) {
             sendJson({ ok: false, error: `未找到表情包 ID: ${stickerId}` }, 400, { safeError: true });
             return true;
@@ -490,7 +704,7 @@ export function createBilibiliRoutes(ctx) {
             }
           }
           const stickerId = String(body?.stickerId ?? '').trim();
-          const stickerPath = stickerId ? resolveBiliStickerFilePath(stickerId) : '';
+          const stickerPath = stickerId ? await resolveBiliStickerFilePath(stickerId) : '';
           if (stickerId && !stickerPath) {
             sendJson({ ok: false, error: `未找到表情包 ID: ${stickerId}` }, 400, { safeError: true });
             return true;

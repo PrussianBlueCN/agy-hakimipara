@@ -21,7 +21,9 @@
 // - key 永远不写日志、不进错误信息、不进返回结果。
 // - 响应体有大小上限；请求有总超时；查询词在 MCP 层已清洗。
 // - Bing 走 safe-fetch（SSRF 防护 + 多地址故障切换）。
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import { buildMemeCascadePlan } from './meme-suspect.js';
 import os from 'node:os';
 import path from 'node:path';
 import https from 'node:https';
@@ -319,7 +321,7 @@ export async function deepseekSearch(query, config = defaultConfig) {
       'anthropic-version': DEFAULT_API_VERSION,
       'content-type': 'application/json',
       accept: 'application/json',
-      'user-agent': 'agy-hakimi-web-search/4.0.3'
+      'user-agent': 'agy-hakimi-web-search/4.8.1'
     },
     body,
     timeoutMs: config.timeoutMs || DEFAULT_TIMEOUT_MS
@@ -429,6 +431,18 @@ export async function bingSearch(query, config = defaultConfig) {
   html.searchParams.set('cc', 'CN');
   const res = await safeFetch(html.toString(), 512000);
   if (res.statusCode < 200 || res.statusCode >= 300) throw new Error(`Bing 搜索 HTTP ${res.statusCode}`);
+  return parseBingHtml(res.body, maxResults);
+}
+
+async function bingHtmlDirectSearch(query, { maxResults = 8, fetchImpl = safeFetch } = {}) {
+  const base = ['https:', '', ['cn', 'bing', 'com'].join('.'), 'search'].join('/');
+  const html = new URL(base);
+  html.searchParams.set('q', query);
+  html.searchParams.set('count', String(Math.min(20, Math.max(6, maxResults))));
+  html.searchParams.set('setlang', 'zh-hans');
+  html.searchParams.set('cc', 'CN');
+  const res = await fetchImpl(html.toString(), 512000);
+  if (!res || res.statusCode < 200 || res.statusCode >= 300) return [];
   return parseBingHtml(res.body, maxResults);
 }
 
@@ -603,6 +617,317 @@ export async function webImageSearch(query, { maxResults = 6, fetchImpl = safeFe
   imageSearchCache.set(cacheKey, { at: Date.now(), value });
   if (imageSearchCache.size > CACHE_MAX_ENTRIES) {
     for (const k of [...imageSearchCache.keys()].slice(0, imageSearchCache.size - CACHE_MAX_ENTRIES)) imageSearchCache.delete(k);
+  }
+  return value;
+}
+
+const memeLookupCache = new Map();
+
+export function clearMemeLookupCache() {
+  memeLookupCache.clear();
+}
+
+/**
+ * 清洗待联网查梗/快查的查询词：剔除 CQ 码、B站/QQ 装扮表情标签（如 `[夏川玥玥收藏集_晕了]`、`[妮莉安表情包_哭哭]`）与控制字符。
+ */
+export function sanitizeMemeLookupTerm(rawQuery) {
+  let q = String(rawQuery ?? '')
+    .replace(/\[CQ:[^\]]*\]/gi, ' ')
+    .replace(/\[[^\[\]\n]{1,24}(?:收藏集|表情包|装扮|动态表情)_[^\[\]\n]{1,16}\]/g, ' ')
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (q.length > 80) q = q.slice(0, 80).trim();
+  return q;
+}
+
+async function fetchZhWikiSearchSnippets(term, { limit = 2, fetchImpl = safeFetch } = {}) {
+  const clean = String(term ?? '').trim();
+  if (!clean) return [];
+  try {
+    const u = new URL('https://zh.wikipedia.org/w/api.php');
+    u.searchParams.set('action', 'query');
+    u.searchParams.set('list', 'search');
+    u.searchParams.set('srsearch', clean);
+    u.searchParams.set('utf8', '1');
+    u.searchParams.set('format', 'json');
+    u.searchParams.set('srlimit', String(Math.max(1, Math.min(4, limit))));
+    const res = await fetchImpl(u.toString(), 196000, { allowPorts: [80, 443] });
+    if (!res || res.statusCode < 200 || res.statusCode >= 300) return [];
+    const parsed = JSON.parse(String(res.body || '{}'));
+    const hits = Array.isArray(parsed?.query?.search) ? parsed.query.search : [];
+    const out = [];
+    for (const item of hits) {
+      const title = decodeEntities(item?.title || '').slice(0, 120);
+      const snippet = decodeEntities(item?.snippet || '').slice(0, 320);
+      if (!title && !snippet) continue;
+      out.push({
+        title: title ? `维基百科：${title}` : '维基百科词条',
+        url: `https://zh.wikipedia.org/wiki/${encodeURIComponent(String(item?.title || clean).replace(/\s+/g, '_'))}`,
+        ...(snippet ? { snippet } : {}),
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+const MEME_QUERY_INTENT_RE = /(?:什么梗|啥梗|啥意思|什么意思|出自|出处|来源|黑话|空耳|谐音|百科|表情包)/i;
+const MEME_SUFFIX_TOKEN_RE = /^(?:是什么梗|啥梗|什么梗|是什么意思|啥意思|什么意思|意思|出自哪里|出自哪|出自|出处|来源|百科|黑话|是什么|啥)$/i;
+const DEFAULT_PERSONA_FILLERS = new Set(['哈基米', '基米', '猫猫', '小猫', '本猫', '本喵']);
+const DICT_NOISE_HOST_TEST_RE = /(?:^|\.)(?:zdic|5156edu|guoxuedashi|cidianwang|hydcd|dict|xingzuo|qiming)\./i;
+const BAIDU_HANYU_HOST_RE = /^hanyu\.baidu\./i;
+const SINGLE_CHAR_OR_SURNAME_NOISE_RE = /(?:[“"「『]?[\u4e00-\u9fa5][”"」』]?字的(?:解释|意思|读音|拼音|笔画|部首|五笔|释义)|新华字典|康熙字典|说文解字|汉典|汉字释义|组词造句|基本字义|百家姓|[\u4e00-\u9fa5]姓(?:起源|来源|氏族|历史|宗祠|起名|的名人))/i;
+const MEME_SIGNAL_RE = /(?:梗|表情包|嗷呜|二次元|空耳|谐音|黑话|弹幕|鬼畜|名场面|切片|直播|台词|圣经|定型文|接梗|玩梗|破防|红温|抽象|整活|无畏契约|瓦罗兰特|出自|出处|什么意思|网络用语|流行语|B站|哔哩哔哩|贴吧|萌娘|小鸡词典|小红书|抖音|知乎)/i;
+const HIGH_SIGNAL_MEME_HOST_RE = /(?:^|\.)(?:bilibili|moegirl|jikipedia|zhihu|xiaohongshu|douyin|acfun|nga|weibo)\.|^tieba\.baidu\./i;
+
+/**
+ * 构造防拆词、去自称污染的查梗检索词：
+ * - 例如模型误输出 `"老吴 哈基米 是什么梗"` 时，自动剥离独立空格混入的机器人自称 `"哈基米"`，提取核心词 `"老吴"` 加双引号防单字拆分；
+ * - 若用户本来就搜 `"哈基米"` 或 `"哈基米叮咚鸡南北绿豆"`（无其他独立候选词），完整保留不误剥离。
+ */
+export function buildMemeSearchQuery(rawCleanTerm, { mode = 'slang', selfNames = [] } = {}) {
+  const cleanTerm = sanitizeMemeLookupTerm(rawCleanTerm);
+  if (!cleanTerm) return { searchQuery: '', coreTerm: '', isMemeQuery: false };
+  const normMode = mode === 'web' ? 'web' : 'slang';
+  const isMemeQuery = normMode === 'slang' || MEME_QUERY_INTENT_RE.test(cleanTerm);
+  if (!isMemeQuery) {
+    return { searchQuery: cleanTerm, coreTerm: cleanTerm, isMemeQuery: false };
+  }
+
+  const fillerSet = new Set(DEFAULT_PERSONA_FILLERS);
+  for (const name of (Array.isArray(selfNames) ? selfNames : [])) {
+    const n = String(name || '').trim().toLowerCase();
+    if (n.length >= 2) fillerSet.add(n);
+  }
+
+  const rawTokens = cleanTerm
+    .split(/\s+/)
+    .map((t) => t.trim())
+    .filter(Boolean);
+  const contentTokens = rawTokens.filter((t) => !MEME_SUFFIX_TOKEN_RE.test(t.replace(/[?？!！。，,~～]+$/g, '')));
+  const strippedTrailing = contentTokens.map((t) => (
+    t.length > 3 ? t.replace(/(?:是什么梗|啥梗|是什么意思|啥意思|什么意思)[?？!！]*$/i, '').trim() : t
+  )).filter(Boolean);
+
+  const nonFiller = strippedTrailing.filter((t) => !fillerSet.has(t.replace(/^["'“”「」]+|["'“”「」]+$/g, '').toLowerCase()));
+  const chosenTokens = nonFiller.length > 0 ? nonFiller : (strippedTrailing.length > 0 ? strippedTrailing : rawTokens);
+  let rawCore = chosenTokens.join(' ').replace(/^["'“”「」]+|["'“”「」]+$/g, '').trim() || cleanTerm;
+  const parenAbbrevM = /^([\u4e00-\u9fa5]{2,12})\s*[(（]\s*[A-Za-z][A-Za-z0-9]{2,10}\s*[)）]$/.exec(rawCore);
+  if (parenAbbrevM) {
+    rawCore = parenAbbrevM[1];
+  }
+
+  const shouldQuoteCore = !rawCore.includes(' ') && !rawCore.includes('"') && rawCore.length >= 2 && rawCore.length <= 7;
+  const formattedCore = shouldQuoteCore ? `"${rawCore}"` : rawCore;
+  const searchQuery = shouldQuoteCore
+    ? `${formattedCore} 是什么梗 表情包 意思`
+    : (MEME_QUERY_INTENT_RE.test(rawCore) ? rawCore : `${formattedCore} 是什么梗 意思`);
+
+  return {
+    searchQuery,
+    coreTerm: rawCore,
+    isMemeQuery: true,
+  };
+}
+
+/**
+ * 过滤单字字典释义、百家姓起名网等与网络热梗无关的 SEO 噪音，并按核心词完整命中与社区信源重排。
+ */
+export function filterAndRankMemeSearchResults(items, { coreTerm = '', isMemeQuery = true } = {}) {
+  const list = Array.isArray(items) ? items : [];
+  const bareCore = String(coreTerm || '').replace(/^["'“”「」]+|["'“”「」]+$/g, '').trim();
+  if (!isMemeQuery || !bareCore) return list;
+  const lowerCore = bareCore.toLowerCase();
+
+  const scored = [];
+  for (let idx = 0; idx < list.length; idx += 1) {
+    const item = list[idx];
+    if (!item || typeof item !== 'object') continue;
+    const title = String(item.title ?? '').trim();
+    const snippet = String(item.snippet ?? item.description ?? '').trim();
+    const combined = `${title} ${snippet}`;
+    if (!combined.trim()) continue;
+
+    let hostname = '';
+    if (item.url) {
+      try { hostname = new URL(String(item.url)).hostname.toLowerCase(); } catch {}
+    }
+    const isDictHost = Boolean(hostname && (DICT_NOISE_HOST_TEST_RE.test(hostname) || BAIDU_HANYU_HOST_RE.test(hostname)));
+    const isCharOrSurnameDef = SINGLE_CHAR_OR_SURNAME_NOISE_RE.test(combined);
+    const hasMemeSignal = MEME_SIGNAL_RE.test(combined);
+    const hasFullCore = bareCore.length >= 2 ? combined.toLowerCase().includes(lowerCore) : true;
+
+    if (isDictHost && !hasMemeSignal) continue;
+    if (isCharOrSurnameDef && (!hasFullCore || !hasMemeSignal)) continue;
+
+    let score = 0;
+    if (hasFullCore) score += 4;
+    else score -= 3;
+    if (hasMemeSignal) score += 3;
+    if (hostname && HIGH_SIGNAL_MEME_HOST_RE.test(hostname)) score += 2;
+    scored.push({ item, score, idx });
+  }
+
+  scored.sort((a, b) => (b.score - a.score) || (a.idx - b.idx));
+  return scored.map((x) => x.item);
+}
+
+/**
+ * 面向宿主 `<lookup type="web|slang" .../>` 与控制台「联网查梗直入库」的极速联网检索（默认 5.5s 超时保护 + 5 分钟 LRU 缓存）。
+ */
+export async function lookupMemeOnline(query, {
+  mode = 'slang',
+  maxResults = 4,
+  root = process.cwd(),
+  selfNames = [],
+  searchFn = null,
+  fetchImpl = safeFetch,
+  timeoutMs = 5500,
+} = {}) {
+  const cleanTerm = sanitizeMemeLookupTerm(query);
+  if (!cleanTerm) {
+    return { ok: false, query: '', searchQuery: '', provider: 'none', results: [], error: '查询词为空' };
+  }
+  const normMode = mode === 'web' ? 'web' : 'slang';
+  const limit = Math.max(1, Math.min(8, Math.round(Number(maxResults) || 4)));
+  const { searchQuery, coreTerm, isMemeQuery } = buildMemeSearchQuery(cleanTerm, { mode: normMode, selfNames });
+  const cacheHash = crypto.createHash('sha1').update(`${normMode}|${searchQuery}|${limit}`).digest('hex').slice(0, 20);
+  if (!searchFn) {
+    const cached = memeLookupCache.get(cacheHash);
+    if (cached && Date.now() - cached.at < CACHE_TTL_MS) return cached.value;
+  }
+
+  const fetchCount = isMemeQuery ? Math.min(12, Math.max(limit + 4, limit * 2)) : limit;
+  const effTimeout = Math.max(800, Math.min(15000, Math.round(Number(timeoutMs) || 5500)));
+  const execOneQuery = (qStr, cTerm, tierName = 'full_meme') => (typeof searchFn === 'function'
+    ? Promise.resolve(searchFn(qStr, { root, maxResults: limit, mode: normMode, rawTerm: cleanTerm, coreTerm: cTerm, tier: tierName }))
+    : webSearch(qStr, {
+        root,
+        config: {
+          maxResults: fetchCount,
+          timeoutMs: Math.max(5000, effTimeout),
+        },
+      }));
+
+  const runWithDeadline = (promise, fallbackVal) => Promise.race([
+    promise,
+    new Promise((resolve) => {
+      const t = setTimeout(() => resolve(fallbackVal), effTimeout);
+      t.unref?.();
+    }),
+  ]);
+
+  let primaryError = '';
+  const [webOut, wikiHits] = await Promise.all([
+    runWithDeadline(
+      execOneQuery(searchQuery, coreTerm, 'full_meme').catch((err) => {
+        primaryError = String(err?.message ?? err ?? '联网检索失败').slice(0, 180);
+        return null;
+      }),
+      null,
+    ),
+    (!searchFn && isMemeQuery)
+      ? runWithDeadline(fetchZhWikiSearchSnippets(coreTerm || cleanTerm, { limit: 2, fetchImpl }), [])
+      : Promise.resolve([]),
+  ]);
+
+  const toRawList = (out) => (Array.isArray(out) ? out : (Array.isArray(out?.results) ? out.results : []));
+  const hasRelevantTermHit = (items, term) => {
+    const cleanT = String(term || '').replace(/^["'“”「」]+|["'“”「」]+$/g, '').trim().toLowerCase();
+    if (!cleanT) return items.length > 0;
+    return items.some((it) => {
+      const combined = `${it?.title ?? ''} ${it?.snippet ?? it?.description ?? ''}`.toLowerCase();
+      return combined.includes(cleanT);
+    });
+  };
+  let matchedTier = 'full_meme';
+  let effectiveSearchQuery = searchQuery;
+  const tier1Filtered = filterAndRankMemeSearchResults(
+    [...toRawList(webOut), ...(Array.isArray(wikiHits) ? wikiHits : [])],
+    { coreTerm, isMemeQuery },
+  );
+  let rankedCandidates = (!isMemeQuery || hasRelevantTermHit(tier1Filtered, coreTerm)) ? tier1Filtered : [];
+
+  // 分级降级查梗：Tier 1 ("完整原话" + 是什么梗) 无有效核心命中 -> Tier 2 (缩写或原话本身) -> Tier 3 (人名/实体名)
+  if (isMemeQuery && rankedCandidates.length === 0 && coreTerm) {
+    const plan = buildMemeCascadePlan(cleanTerm, { selfNames });
+    const mainTerm = plan.localQueries?.[0] || plan.corePhrase || coreTerm;
+    const tier2Steps = [];
+    if (plan.abbrevHint && plan.abbrevHint.toLowerCase() !== mainTerm.toLowerCase()) {
+      tier2Steps.push({ q: `"${plan.abbrevHint}" 是什么梗 意思`, term: plan.abbrevHint });
+    }
+    tier2Steps.push({ q: mainTerm, term: mainTerm });
+    for (const step of tier2Steps) {
+      if (step.q === searchQuery) continue;
+      const t2Out = await runWithDeadline(execOneQuery(step.q, step.term, 'raw_or_abbrev').catch(() => null), null);
+      const t2Ranked = filterAndRankMemeSearchResults(toRawList(t2Out), { coreTerm: step.term, isMemeQuery: true });
+      if (hasRelevantTermHit(t2Ranked, step.term)) {
+        rankedCandidates = t2Ranked;
+        matchedTier = 'raw_or_abbrev';
+        effectiveSearchQuery = step.q;
+        break;
+      }
+    }
+    if (!searchFn && rankedCandidates.length === 0) {
+      const htmlRescueHits = await runWithDeadline(
+        bingHtmlDirectSearch(`"${coreTerm}" 是什么梗 表情包 二次元`, { maxResults: fetchCount, fetchImpl }).catch(() => []),
+        [],
+      );
+      if (Array.isArray(htmlRescueHits) && htmlRescueHits.length > 0) {
+        rankedCandidates = filterAndRankMemeSearchResults(htmlRescueHits, { coreTerm, isMemeQuery });
+        if (rankedCandidates.length > 0) matchedTier = 'full_meme';
+      }
+    }
+    if (rankedCandidates.length === 0 && plan.entityHint && plan.entityHint.toLowerCase() !== coreTerm.toLowerCase()) {
+      const t3Out = await runWithDeadline(execOneQuery(plan.entityHint, plan.entityHint, 'entity_only').catch(() => null), null);
+      const t3Items = toRawList(t3Out);
+      if (t3Items.length > 0) {
+        rankedCandidates = filterAndRankMemeSearchResults(t3Items, { coreTerm: plan.entityHint, isMemeQuery: false });
+        matchedTier = 'entity_only';
+        effectiveSearchQuery = plan.entityHint;
+      }
+    }
+  }
+  if (rankedCandidates.length === 0) matchedTier = 'none';
+
+  const seen = new Set();
+  const mergedResults = [];
+  for (const item of rankedCandidates) {
+    if (!item || typeof item !== 'object') continue;
+    const title = String(item.title ?? '').replace(/\s+/g, ' ').trim().slice(0, 160);
+    const snippet = String(item.snippet ?? item.description ?? '').replace(/\s+/g, ' ').trim().slice(0, 360);
+    const url = normalizeSearchUrl(item.url) || '';
+    const dedupeKey = url || `${title}|${snippet.slice(0, 60)}`;
+    if (!dedupeKey || seen.has(dedupeKey) || (!title && !snippet)) continue;
+    seen.add(dedupeKey);
+    mergedResults.push({
+      title: title || cleanTerm,
+      ...(url ? { url } : {}),
+      ...(snippet ? { snippet } : {}),
+    });
+    if (mergedResults.length >= limit) break;
+  }
+
+  const value = {
+    ok: mergedResults.length > 0,
+    query: cleanTerm,
+    searchQuery,
+    effectiveSearchQuery,
+    matchedTier,
+    provider: webOut?.provider || (wikiHits?.length ? 'zh-wikipedia' : 'web'),
+    results: mergedResults,
+    ...(!mergedResults.length && primaryError ? { error: primaryError } : {}),
+  };
+
+  if (!searchFn && mergedResults.length > 0) {
+    memeLookupCache.set(cacheHash, { at: Date.now(), value });
+    if (memeLookupCache.size > CACHE_MAX_ENTRIES) {
+      for (const k of [...memeLookupCache.keys()].slice(0, memeLookupCache.size - CACHE_MAX_ENTRIES)) {
+        memeLookupCache.delete(k);
+      }
+    }
   }
   return value;
 }

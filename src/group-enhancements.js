@@ -9,6 +9,9 @@
 
 import { SENSITIVE_RE } from './sensitive.js';
 import { proxyAwareFetch } from './system-proxy.js';
+import { stickerForScope } from './sticker-lib.js';
+import { parsePlatformKey } from './platform-key.js';
+import { supportsDynamicTtsInstructions } from './tts-engine.js';
 
 const PLACEHOLDER_NO_REPEAT_RE = /\[(?:CQ:|图片|视频|语音|合并转发|转发消息|动画表情|表情|文件|引用|卡片|分享|红包|位置|音乐|Markdown|未知)/i;
 
@@ -18,6 +21,7 @@ export const DEFAULT_REPEAT_CHAIN_CONFIG = Object.freeze({
   minDistinctUsers: 2, // 至少来自 2 位不同群友，防止单人刷屏诱导
   cooldownMs: 180000,  // 同群复读冷却 3 分钟
   maxChars: 40,        // 仅对 2~40 字短句生效
+  allowInAtOnly: false, // 仅@唤醒群（含微信「群聊需@」）是否仍允许 0-Token 跟风复读
 });
 
 export const DEFAULT_LONG_FORWARD_CONFIG = Object.freeze({
@@ -38,7 +42,8 @@ export function normalizeRepeatChainConfig(raw = {}) {
     threshold: clamp(src.threshold, DEFAULT_REPEAT_CHAIN_CONFIG.threshold, 2, 10),
     minDistinctUsers: clamp(src.minDistinctUsers, DEFAULT_REPEAT_CHAIN_CONFIG.minDistinctUsers, 1, 5),
     cooldownMs: clamp(src.cooldownMs, DEFAULT_REPEAT_CHAIN_CONFIG.cooldownMs, 10000, 3600000),
-    maxChars: clamp(src.maxChars, DEFAULT_REPEAT_CHAIN_CONFIG.maxChars, 10, 120),
+    maxChars: clamp(src.maxChars, DEFAULT_REPEAT_CHAIN_CONFIG.maxChars, 10, 400),
+    allowInAtOnly: src.allowInAtOnly === true,
   };
 }
 
@@ -356,7 +361,15 @@ export const DEFAULT_SMART_CHIME_CONFIG = Object.freeze({
   burstMaxReplies: 10,
   burstWindowSec: 120,
   noOwnerStreakBrake: 6,
+  noOwnerBrakeWindowSec: 3600,
+  // Keep the group-wide probability boost opt-in. Directed follow-ups use
+  // their own per-speaker window in wake-scheduler-runtime.js.
+  followUpWindowSec: 0,
+  followUpCooldownSec: 4,
+  followUpBoostProb: 0.75,
+  followUpRelevanceDiscount: 0.5,
   autoVoiceMaxChars: 60,
+  autoVoiceTimeoutMs: 4800,
   nightQuietStartHour: 1,
   nightQuietEndHour: 8,
 });
@@ -401,7 +414,13 @@ export function normalizeSmartChimeConfig(raw = {}, base = DEFAULT_SMART_CHIME_C
     burstMaxReplies: clampIntSC(r.burstMaxReplies ?? b.burstMaxReplies, 0, 200, DEFAULT_SMART_CHIME_CONFIG.burstMaxReplies),
     burstWindowSec: clampIntSC(r.burstWindowSec ?? b.burstWindowSec, 10, 3600, DEFAULT_SMART_CHIME_CONFIG.burstWindowSec),
     noOwnerStreakBrake: clampIntSC(r.noOwnerStreakBrake ?? b.noOwnerStreakBrake, 0, 200, DEFAULT_SMART_CHIME_CONFIG.noOwnerStreakBrake),
+    noOwnerBrakeWindowSec: clampIntSC(r.noOwnerBrakeWindowSec ?? b.noOwnerBrakeWindowSec, 0, 86400, DEFAULT_SMART_CHIME_CONFIG.noOwnerBrakeWindowSec),
+    followUpWindowSec: clampIntSC(r.followUpWindowSec ?? b.followUpWindowSec, 0, 600, DEFAULT_SMART_CHIME_CONFIG.followUpWindowSec),
+    followUpCooldownSec: clampIntSC(r.followUpCooldownSec ?? b.followUpCooldownSec, 0, 60, DEFAULT_SMART_CHIME_CONFIG.followUpCooldownSec),
+    followUpBoostProb: clampProbSC(r.followUpBoostProb ?? b.followUpBoostProb, DEFAULT_SMART_CHIME_CONFIG.followUpBoostProb),
+    followUpRelevanceDiscount: clampProbSC(r.followUpRelevanceDiscount ?? b.followUpRelevanceDiscount, DEFAULT_SMART_CHIME_CONFIG.followUpRelevanceDiscount),
     autoVoiceMaxChars: clampIntSC(r.autoVoiceMaxChars ?? b.autoVoiceMaxChars, 5, 300, DEFAULT_SMART_CHIME_CONFIG.autoVoiceMaxChars),
+    autoVoiceTimeoutMs: clampIntSC(r.autoVoiceTimeoutMs ?? b.autoVoiceTimeoutMs, 500, 20000, DEFAULT_SMART_CHIME_CONFIG.autoVoiceTimeoutMs),
     nightQuietStartHour: clampIntSC(r.nightQuietStartHour ?? b.nightQuietStartHour, 0, 24, DEFAULT_SMART_CHIME_CONFIG.nightQuietStartHour),
     nightQuietEndHour: clampIntSC(r.nightQuietEndHour ?? b.nightQuietEndHour, 0, 24, DEFAULT_SMART_CHIME_CONFIG.nightQuietEndHour),
   };
@@ -851,15 +870,19 @@ export function computeTopicRelevanceScore({
   return Math.round(Math.min(1, Math.max(0, score)) * 1000) / 1000;
 }
 
-function ensureSmartChimeState(st, now = Date.now()) {
+function ensureSmartChimeState(st, now = Date.now(), noOwnerWindowSec = DEFAULT_SMART_CHIME_CONFIG.noOwnerBrakeWindowSec) {
   if (!st || typeof st !== 'object') return null;
   if (!Number.isFinite(st.smartChimeLastAt)) st.smartChimeLastAt = 0;
   if (!Number.isFinite(st.smartChimeNoOwnerReplyCount)) st.smartChimeNoOwnerReplyCount = 0;
+  if (!Array.isArray(st.smartChimeNoOwnerReplyTimes)) st.smartChimeNoOwnerReplyTimes = [];
   if (!Array.isArray(st.smartChimeNonOwnerTimes)) st.smartChimeNonOwnerTimes = [];
   if (!Array.isArray(st.smartChimeReplyTimes)) st.smartChimeReplyTimes = [];
   const keepCutoff = now - 3_600_000;
+  const noOwnerKeepMs = Math.max(3_600_000, Math.max(0, Number(noOwnerWindowSec) || 0) * 1000);
+  const noOwnerCutoff = now - noOwnerKeepMs;
   st.smartChimeNonOwnerTimes = st.smartChimeNonOwnerTimes.filter((t) => Number.isFinite(t) && t > keepCutoff);
   st.smartChimeReplyTimes = st.smartChimeReplyTimes.filter((t) => Number.isFinite(t) && t > keepCutoff);
+  st.smartChimeNoOwnerReplyTimes = st.smartChimeNoOwnerReplyTimes.filter((t) => Number.isFinite(t) && t > noOwnerCutoff);
   return st;
 }
 
@@ -868,6 +891,7 @@ export function observeSmartChimeIncoming(st, { isOwner = false, now = Date.now(
   if (!s) return;
   if (isOwner) {
     s.smartChimeNoOwnerReplyCount = 0;
+    s.smartChimeNoOwnerReplyTimes = [];
   }
 }
 
@@ -876,7 +900,10 @@ export function recordSmartChimeReply(st, { count = 1, now = Date.now() } = {}) 
   if (!s) return;
   const turns = Math.max(1, Math.min(5, Math.round(Number(count) || 1)));
   s.smartChimeReplyTimes.push(now);
-  s.smartChimeNoOwnerReplyCount = (Number(s.smartChimeNoOwnerReplyCount) || 0) + (turns > 0 ? 1 : 0);
+  if (turns > 0) {
+    s.smartChimeNoOwnerReplyCount = (Number(s.smartChimeNoOwnerReplyCount) || 0) + 1;
+    s.smartChimeNoOwnerReplyTimes.push(now);
+  }
 }
 
 export function evaluateGroupRhythmGuardrails({
@@ -884,10 +911,11 @@ export function evaluateGroupRhythmGuardrails({
   config = DEFAULT_SMART_CHIME_CONFIG,
   isOwner = false,
   isChimeAttempt = false,
+  cooldownOverrideSec = null,
   now = Date.now(),
 } = {}) {
   const cfg = normalizeSmartChimeConfig(config);
-  const s = ensureSmartChimeState(st, now);
+  const s = ensureSmartChimeState(st, now, cfg.noOwnerBrakeWindowSec);
 
   if (isInNightQuietHours(now, cfg)) {
     return { allowed: false, blockedReason: 'night_quiet_hours' };
@@ -911,19 +939,27 @@ export function evaluateGroupRhythmGuardrails({
   }
 
   if (!isOwner && cfg.noOwnerStreakBrake > 0) {
-    if ((Number(s.smartChimeNoOwnerReplyCount) || 0) >= cfg.noOwnerStreakBrake) {
+    let noOwnerCount = Number(s.smartChimeNoOwnerReplyCount) || 0;
+    if (cfg.noOwnerBrakeWindowSec > 0 && s.smartChimeNoOwnerReplyTimes.length > 0) {
+      const noOwnerCutoff = now - cfg.noOwnerBrakeWindowSec * 1000;
+      noOwnerCount = s.smartChimeNoOwnerReplyTimes.filter((t) => t > noOwnerCutoff).length;
+    }
+    if (noOwnerCount >= cfg.noOwnerStreakBrake) {
       return {
         allowed: false,
         blockedReason: 'no_owner_brake',
-        noOwnerReplies: s.smartChimeNoOwnerReplyCount,
+        noOwnerReplies: noOwnerCount,
       };
     }
   }
 
   if (isChimeAttempt) {
-    if (cfg.chimeCooldownSec > 0 && s.smartChimeLastAt > 0) {
+    const effCooldownSec = cooldownOverrideSec != null && Number.isFinite(Number(cooldownOverrideSec))
+      ? Math.max(0, Number(cooldownOverrideSec))
+      : cfg.chimeCooldownSec;
+    if (effCooldownSec > 0 && s.smartChimeLastAt > 0) {
       const elapsedMs = now - s.smartChimeLastAt;
-      if (elapsedMs < cfg.chimeCooldownSec * 1000) {
+      if (elapsedMs < effCooldownSec * 1000) {
         return { allowed: false, blockedReason: 'chime_cooldown', elapsedMs };
       }
     }
@@ -957,11 +993,44 @@ export function evaluateGroupSmartChime({
   if (forceDisableRandom) {
     return { allowed: false, blockedReason: 'preset_disabled', relevance: 0 };
   }
-  const effectiveProb = probOverride != null && Number.isFinite(Number(probOverride))
+  const baseProb = probOverride != null && Number.isFinite(Number(probOverride))
     ? clampProbSC(probOverride, cfg.chimeProbability)
     : cfg.chimeProbability;
-  if (effectiveProb <= 0) {
+  if (baseProb <= 0) {
     return { allowed: false, blockedReason: 'zero_probability', relevance: 0 };
+  }
+
+  // 对话余温窗口（Follow-up Boost, #273）：复用 recentMessages 中自身最近一次发言时间
+  let lastSelfReplyAt = 0;
+  if (Array.isArray(recentMessages)) {
+    for (let i = recentMessages.length - 1; i >= 0; i -= 1) {
+      const m = recentMessages[i];
+      if (m && m.isSelf && Number.isFinite(Number(m.time)) && Number(m.time) > 0) {
+        lastSelfReplyAt = Number(m.time);
+        break;
+      }
+    }
+  }
+  const followUpWindowMs = cfg.followUpWindowSec > 0 ? cfg.followUpWindowSec * 1000 : 0;
+  const elapsedSinceSelfMs = lastSelfReplyAt > 0 ? (now - lastSelfReplyAt) : Infinity;
+  const inFollowUp = followUpWindowMs > 0 && elapsedSinceSelfMs >= 0 && elapsedSinceSelfMs < followUpWindowMs;
+
+  let effectiveProb = baseProb;
+  let effectiveThreshold = cfg.topicRelevanceThreshold;
+  let cooldownOverrideSec = null;
+  if (inFollowUp) {
+    cooldownOverrideSec = Math.min(cfg.chimeCooldownSec, cfg.followUpCooldownSec);
+    if (effectiveThreshold > 0) {
+      effectiveThreshold = Math.max(0.12, Math.round(effectiveThreshold * cfg.followUpRelevanceDiscount * 1000) / 1000);
+    }
+    const peakProb = Math.max(baseProb, cfg.followUpBoostProb);
+    const holdMs = Math.min(60_000, followUpWindowMs);
+    if (elapsedSinceSelfMs <= holdMs || followUpWindowMs <= holdMs) {
+      effectiveProb = peakProb;
+    } else {
+      const ratio = Math.min(1, Math.max(0, (elapsedSinceSelfMs - holdMs) / (followUpWindowMs - holdMs)));
+      effectiveProb = Math.round((peakProb - (peakProb - baseProb) * ratio) * 1000) / 1000;
+    }
   }
 
   const guard = evaluateGroupRhythmGuardrails({
@@ -969,6 +1038,7 @@ export function evaluateGroupSmartChime({
     config: cfg,
     isOwner,
     isChimeAttempt: true,
+    cooldownOverrideSec,
     now,
   });
   if (!guard.allowed) {
@@ -981,12 +1051,13 @@ export function evaluateGroupSmartChime({
     keywords,
     slangTerms,
   });
-  if (cfg.topicRelevanceThreshold > 0 && relevance < cfg.topicRelevanceThreshold) {
+  if (effectiveThreshold > 0 && relevance < effectiveThreshold) {
     return {
       allowed: false,
       blockedReason: 'low_topic_relevance',
       relevance,
-      threshold: cfg.topicRelevanceThreshold,
+      threshold: effectiveThreshold,
+      followUpActive: inFollowUp,
     };
   }
 
@@ -998,19 +1069,21 @@ export function evaluateGroupSmartChime({
       relevance,
       roll,
       probability: effectiveProb,
+      followUpActive: inFollowUp,
     };
   }
 
-  const s = ensureSmartChimeState(st, now);
+  const s = ensureSmartChimeState(st, now, cfg.noOwnerBrakeWindowSec);
   if (s) {
     s.smartChimeLastAt = now;
     if (!isOwner) s.smartChimeNonOwnerTimes.push(now);
   }
   return {
     allowed: true,
-    reason: 'probability',
+    reason: inFollowUp ? 'follow_up_boost' : 'probability',
     relevance,
     probability: effectiveProb,
+    followUpActive: inFollowUp,
   };
 }
 
@@ -1053,6 +1126,85 @@ export function shouldConvertReplyToAutoVoice({
   return { convert: true, text, probability: prob };
 }
 
+export function rollSessionAutoVoicePlan({
+  key = '',
+  cfg = {},
+  botPermissions = null,
+  rng = Math.random,
+  now = Date.now(),
+} = {}) {
+  const sc = cfg?.socialV2?.smartChime;
+  if (!sc || typeof sc !== 'object') return { canAutoVoice: false, reserved: false, preRoll: undefined, at: now };
+  const pt = parsePlatformKey(key);
+  if (!pt || pt.platform !== 'qq') return { canAutoVoice: false, reserved: false, preRoll: undefined, at: now };
+  const prob = pt.kind === 'private' ? (Number(sc.privateAutoVoiceProb) || 0) : (Number(sc.groupAutoVoiceProb) || 0);
+  if (!(prob > 0) || cfg?.socialV2?.voice?.tts?.enabled !== true) {
+    return { canAutoVoice: false, reserved: false, preRoll: undefined, at: now };
+  }
+  if (pt.kind === 'group' && typeof botPermissions?.evaluate === 'function') {
+    const perm = botPermissions.evaluate({
+      action: 'sendVoice',
+      actorRole: 'autonomous',
+      groupId: String(pt.id),
+      sessionKey: key,
+      commit: false,
+    });
+    if (!perm.allowed) return { canAutoVoice: false, reserved: false, preRoll: undefined, at: now };
+  }
+  const rawRoll = Number(typeof rng === 'function' ? rng() : Math.random());
+  const safeRoll = Number.isFinite(rawRoll) ? rawRoll : 1;
+  return { canAutoVoice: true, reserved: safeRoll < prob, preRoll: safeRoll, at: now };
+}
+
+export function buildTurnTtsPromptAndAutoVoicePlan({
+  key = '',
+  st = null,
+  cfg = {},
+  reason = '',
+  intentSniff = {},
+  fastTagEnabled = false,
+  preSleepEnabled = false,
+  v2ToolEnabled = () => true,
+  resolveSessionRole = null,
+  botPermissions = null,
+  autoVoiceRng = Math.random,
+} = {}) {
+  const isWechat = String(key || '').toLowerCase().startsWith('wechat:');
+  const ttsReadyForTurn = cfg?.socialV2?.voice?.tts?.enabled === true && v2ToolEnabled('sendVoice');
+  const ttsSpontaneous = Boolean(!isWechat && ttsReadyForTurn && cfg?.socialV2?.voice?.tts?.spontaneousSpeak === true);
+  const activeRole = typeof resolveSessionRole === 'function' ? String(resolveSessionRole(key) || '').trim() : '';
+  const expressive = ttsReadyForTurn && supportsDynamicTtsInstructions(cfg?.socialV2?.voice?.tts, activeRole);
+
+  let baseTtsLine = '';
+  if (ttsReadyForTurn) {
+    if (intentSniff?.needsVoice) {
+      baseTtsLine = expressive
+        ? '【语音条回复】你可以调用 qq_speak(key, token, text, throughSeq, instructions?) 把口语短句直接念成 QQ 语音条发出去并同步收尾（当前语音引擎支持动态情绪/语气演绎：建议结合当下人设与语境顺手传入简短自然的 instructions 表演指令，如“带着微醺慵懒的鼻音轻哼吐槽，尾音微微上扬”；每次 10~45 字口语，勿写括号动作与表情符号，不要每轮刷屏）。\n\n'
+        : '【语音条回复】你可以调用 qq_speak(key, token, text, throughSeq) 把口语短句直接念成 QQ 语音条发出去并同步收尾（适合撒娇、晚安、玩梗或对方要求发语音时偶尔使用，每次 10~45 字口语，勿写括号动作与表情符号，不要每轮刷屏）。\n\n';
+    } else if (ttsSpontaneous) {
+      baseTtsLine = expressive
+        ? '【自主语音条表达】已开启自主开口发语音：当聊到撒娇、早晚安、哄人、吐槽玩梗或情绪到位时，即使对方没提“发语音”，你也可以自主调用 qq_speak(key, token, text, throughSeq, instructions?) 直接用 QQ 语音条开口回复并一步收尾（当前语音引擎支持动态情绪/语气演绎，开口时可顺手传入贴合当下情绪与语调起伏的 instructions，如“小声委屈地撒娇”或“压低声音憋笑吐槽”；调过 qq_speak 后切勿再输出 <cat-reply> 重复发文字，仅输出「。」即可；挑气氛自然的时机偶尔开口，每次 10~45 字纯口语，勿写括号动作与表情符号，不要每轮刷屏）。\n\n'
+        : '【自主语音条表达】已开启自主开口发语音：当聊到撒娇、早晚安、哄人、吐槽玩梗或情绪到位时，即使对方没提“发语音”，你也可以自主调用 qq_speak(key, token, text, throughSeq) 直接用 QQ 语音条开口回复并一步收尾（调过 qq_speak 后切勿再输出 <cat-reply> 重复发文字，仅输出「。」即可；挑气氛自然的时机偶尔开口，每次 10~45 字纯口语，勿写括号动作与表情符号，不要每轮刷屏）。\n\n';
+    }
+  }
+
+  let voicePlan = { canAutoVoice: false, reserved: false, preRoll: undefined, at: Date.now() };
+  if (!isWechat && reason !== 'idiom_analyze') {
+    voicePlan = rollSessionAutoVoicePlan({ key, cfg, botPermissions, rng: autoVoiceRng });
+  }
+  if (st && typeof st === 'object') {
+    st._pendingAutoVoicePlan = voicePlan.canAutoVoice
+      ? { reserved: voicePlan.reserved, preRoll: voicePlan.preRoll, at: voicePlan.at }
+      : null;
+  }
+
+  const autoToneLine = (voicePlan.reserved && expressive && fastTagEnabled && !preSleepEnabled && reason !== 'idiom_analyze')
+    ? '【本轮自动语音语气】本轮单条短句回复将自动合成为 QQ 语音条：若输出 <cat-reply>，请顺手带上 tone="贴合当前语境的情绪、语速与语调起伏描述"（如 tone="带着刚睡醒的软糯鼻音小声撒娇，尾音微微上扬"），正文保持 10~45 字自然纯口语（勿写圆括号动作与表情符号）。\n\n'
+    : '';
+
+  return baseTtsLine + autoToneLine;
+}
+
 const MOOD_SYNONYM_GROUPS_SC = [
   ['哈哈', '笑', '乐', '搞笑', '滑稽', '嘿嘿', '嘻嘻', '开心', '高兴', '好耶', '棒'],
   ['呜呜', '哭', '委屈', '难过', '伤心', '泪', '叹气'],
@@ -1070,6 +1222,7 @@ export function pickContextualAutoSticker({
   replyText = '',
   recentMessages = [],
   lastStickerId = '',
+  currentKey = '',
   rng = Math.random,
 } = {}) {
   const cfg = normalizeSmartChimeConfig(config);
@@ -1078,7 +1231,13 @@ export function pickContextualAutoSticker({
   if (!Array.isArray(stickerEntries) || stickerEntries.length === 0) return null;
   if (rng() >= prob) return null;
 
-  const candidates = stickerEntries.filter((e) => e && e.id && e.disabled !== true);
+  const candidates = stickerEntries
+    .map((e) => e && stickerForScope({
+      ...e,
+      desc: e.remark || e.desc,
+      localNote: e.localNote || e.note,
+    }, currentKey))
+    .filter((e) => e && e.disabled !== true);
   if (candidates.length === 0) return null;
   const pool = (candidates.length > 1 && lastStickerId)
     ? candidates.filter((e) => e.id !== lastStickerId)
@@ -1097,7 +1256,7 @@ export function pickContextualAutoSticker({
   const replyTokens = extractTopicTokensSC(replyText);
 
   const scored = pool.map((entry) => {
-    const desc = `${entry.remark || entry.desc || ''} ${entry.localNote || entry.note || ''} ${entry.pack || ''} ${Array.isArray(entry.tags) ? entry.tags.join(' ') : ''}`.toLowerCase();
+    const desc = [entry.remark || entry.desc, entry.localNote || entry.note, entry.pack, entry.usage, ...(Array.isArray(entry.tags) ? entry.tags : [])].filter(Boolean).join(' ').toLowerCase();
     let s = 0;
     if (desc.trim()) {
       for (const tk of replyTokens) {
@@ -1112,9 +1271,8 @@ export function pickContextualAutoSticker({
 
   scored.sort((a, b) => b.score - a.score);
   const topScore = scored[0]?.score ?? 0;
-  const topMatches = topScore > 0
-    ? scored.filter((x) => x.score >= Math.max(1, topScore - 2)).slice(0, 6)
-    : scored;
+  if (topScore <= 0) return null;
+  const topMatches = scored.filter((x) => x.score >= Math.max(1, topScore - 2)).slice(0, 6);
   const pickIdx = Math.min(topMatches.length - 1, Math.floor(rng() * topMatches.length));
   return topMatches[pickIdx]?.entry ?? null;
 }

@@ -104,7 +104,15 @@ export function getStickerPrivacyScope(entry) {
   return 'global';
 }
 
-export function filterStickerEntries(entries, { includeBuiltin = true, includeDisabled = false, disabledPacks = [], currentKey = '' } = {}) {
+export function isSamePlatformGroupScope(scope, currentKey) {
+  const normScope = normalizeNoteScope(scope);
+  const normCur = normalizeNoteScope(currentKey);
+  if (normScope.startsWith('group:') && normCur.startsWith('group:')) return true;
+  if (normScope.startsWith('wechat:group:') && normCur.startsWith('wechat:group:')) return true;
+  return false;
+}
+
+export function filterStickerEntries(entries, { includeBuiltin = true, includeDisabled = false, disabledPacks = [], currentKey = '', shareCollectedAcrossGroups = false } = {}) {
   const list = (Array.isArray(entries) ? entries : []).map(normalizeStickerEntry).filter(Boolean);
   const disabledPackSet = new Set(normalizeDisabledPacks(disabledPacks));
   return list.filter((e) => {
@@ -114,7 +122,11 @@ export function filterStickerEntries(entries, { includeBuiltin = true, includeDi
       if (disabledPackSet.size > 0 && disabledPackSet.has(getStickerPack(e).toLowerCase())) return false;
       const scope = getStickerPrivacyScope(e);
       if (scope !== 'global') {
-        if (!currentKey || !noteScopeVisible(scope, currentKey)) return false;
+        const visible = Boolean(currentKey) && (
+          noteScopeVisible(scope, currentKey)
+          || (shareCollectedAcrossGroups === true && isSamePlatformGroupScope(scope, currentKey))
+        );
+        if (!visible) return false;
       }
     }
     return true;
@@ -137,6 +149,7 @@ export function normalizeStickerEntry(raw) {
     url: String(entry.url || '').trim(),
     md5: String(entry.md5 || '').trim().toUpperCase(),
     ...(dhash ? { dhash } : {}),
+    ...(dhash && Number(entry.dhashVer) >= 2 ? { dhashVer: 2 } : {}),
     desc: sanitizeStickerText(entry.desc, 200),
     localNote: sanitizeStickerText(entry.localNote, 200),
     tags,
@@ -406,6 +419,7 @@ export function mergeStickerLibrary(existing, fetched, { complete = true } = {})
       url: String(item.url || old?.url || '').trim(),
       md5: String(item.md5 || old?.md5 || '').trim().toUpperCase(),
       ...(old?.dhash ? { dhash: old.dhash } : {}),
+      ...(old?.dhashVer ? { dhashVer: old.dhashVer } : {}),
       desc: old?.descCustomized ? old.desc : String(item.desc ?? old?.desc ?? '').trim(),
       localNote: old?.localNote || '',
       tags: old?.tags || [],
@@ -483,9 +497,10 @@ export function findSticker(entries, ref) {
 }
 
 /** QQ 收藏元数据共享；会话专属收藏或带有历史 noteScope 的收藏在跨会话读取时一并保护。 */
-export function stickerForScope(entry, currentKey = '') {
+export function stickerForScope(entry, currentKey = '', options = {}) {
   const sticker = normalizeStickerEntry(entry);
   if (!sticker) return null;
+  const shareCollectedAcrossGroups = options?.shareCollectedAcrossGroups === true;
   const privScope = getStickerPrivacyScope(sticker);
   if (!currentKey) {
     if (privScope !== 'global') return null;
@@ -495,7 +510,10 @@ export function stickerForScope(entry, currentKey = '') {
     return { ...sticker, lastContext: '' };
   }
   if (privScope !== 'global' && !noteScopeVisible(privScope, currentKey)) {
-    return null;
+    if (!(shareCollectedAcrossGroups && isSamePlatformGroupScope(privScope, currentKey))) {
+      return null;
+    }
+    return { ...sticker, desc: '', localNote: '', tags: [], usage: '', lastContext: '', noteScope: 'global' };
   }
   // 使用语境没有独立 scope 元数据，不能因为备注恰好可见就公开最近一次使用的群聊内容。
   if (noteScopeVisible(sticker.noteScope, currentKey)) return { ...sticker, lastContext: '' };
@@ -547,8 +565,9 @@ export function formatStickerList(entries, query = '', limit = 120, currentKey =
   const compact = opts.compact === true;
   const maxChars = Math.max(0, Number(opts.maxChars) || 0);
   const packFilter = String(opts.pack ?? '').trim().toLowerCase();
+  const shareCollectedAcrossGroups = opts.shareCollectedAcrossGroups === true;
 
-  const list = (Array.isArray(entries) ? entries : []).map((e) => stickerForScope(e, currentKey)).filter(Boolean);
+  const list = (Array.isArray(entries) ? entries : []).map((e) => stickerForScope(e, currentKey, { shareCollectedAcrossGroups })).filter(Boolean);
   const packs = {};
   for (const e of list) {
     const p = getStickerPack(e).toLowerCase() || 'custom';
@@ -560,11 +579,29 @@ export function formatStickerList(entries, query = '', limit = 120, currentKey =
     : list;
 
   const q = String(query ?? '').trim().toLowerCase();
+  const vectorScores = opts.vectorScores instanceof Map
+    ? opts.vectorScores
+    : (opts.vectorScores && typeof opts.vectorScores === 'object' ? new Map(Object.entries(opts.vectorScores)) : null);
   const filtered = q
-    ? packFiltered.filter((e) => {
-        const haystack = [e.desc, e.localNote, e.usage, e.id, e.resId, e.md5, getStickerPack(e), ...(e.tags || [])].join(' ').toLowerCase();
-        return haystack.includes(q);
-      })
+    ? (() => {
+        if (!vectorScores || vectorScores.size === 0) {
+          return packFiltered.filter((e) => {
+            const haystack = [e.desc, e.localNote, e.usage, e.id, e.resId, e.md5, getStickerPack(e), ...(e.tags || [])].join(' ').toLowerCase();
+            return haystack.includes(q);
+          });
+        }
+        const scored = [];
+        for (const e of packFiltered) {
+          const haystack = [e.desc, e.localNote, e.usage, e.id, e.resId, e.md5, getStickerPack(e), ...(e.tags || [])].join(' ').toLowerCase();
+          const lexHit = haystack.includes(q);
+          const vecSim = Number(vectorScores.get(e.id)) || 0;
+          if (!lexHit && vecSim < 0.36) continue;
+          const totalScore = (lexHit ? 6 : 0) + (vecSim >= 0.36 ? vecSim * 10 : 0);
+          scored.push({ e, totalScore });
+        }
+        scored.sort((a, b) => b.totalScore - a.totalScore);
+        return scored.map((x) => x.e);
+      })()
     : interleaveStickerPacks(packFiltered);
 
   const defaultLimit = compact ? 20 : 120;
@@ -674,13 +711,18 @@ export function buildStickerContext(entries, max = 8, currentKey = '', options =
     cooldownMs = 10 * 60 * 1000,
     includeBuiltin = true,
     disabledPacks = [],
+    shareCollectedAcrossGroups = false,
+    vectorScores: rawVectorScores = null,
     rng = Math.random,
   } = options && typeof options === 'object' ? options : {};
+  const vectorScores = rawVectorScores instanceof Map
+    ? rawVectorScores
+    : (rawVectorScores && typeof rawVectorScores === 'object' ? new Map(Object.entries(rawVectorScores)) : null);
 
-  const filteredByOrigin = filterStickerEntries(entries, { includeBuiltin, includeDisabled: false, disabledPacks, currentKey });
+  const filteredByOrigin = filterStickerEntries(entries, { includeBuiltin, includeDisabled: false, disabledPacks, currentKey, shareCollectedAcrossGroups });
   if (!filteredByOrigin.length) return '';
   // 对公共表情保留本体与主备注 desc，仅对其私有 noteScope（localNote/tags/usage）做跨会话隔离脱敏
-  const visible = filteredByOrigin.map((e) => stickerForScope(e, currentKey)).filter(Boolean);
+  const visible = filteredByOrigin.map((e) => stickerForScope(e, currentKey, { shareCollectedAcrossGroups })).filter(Boolean);
   if (!visible.length) return '';
   const targetMax = Math.max(1, Math.min(30, Number(max) || 8));
 
@@ -706,18 +748,21 @@ export function buildStickerContext(entries, max = 8, currentKey = '', options =
     return true;
   };
 
-  // 2) 语境命中优先（最多占 40% 槽位）：当前群聊话题对得上的表情先露脸
+  // 2) 语境命中优先（最多占 40% 槽位）：当前群聊话题对得上的表情先露脸（支持本地向量语义重排）
   const queryTerms = extractStickerQueryTerms(contextQuery);
   const ctxLimit = Math.max(1, Math.ceil(targetMax * 0.4));
-  if (queryTerms.length > 0 && freshPool.length > 0) {
+  if ((queryTerms.length > 0 || (vectorScores && vectorScores.size > 0)) && freshPool.length > 0) {
     const scored = [];
     for (const e of freshPool) {
       const hay = [e.desc, e.localNote, e.usage, ...(e.tags || [])].join(' ').toLowerCase();
-      if (!hay.trim()) continue;
       let score = 0;
-      for (const t of queryTerms) {
-        if (hay.includes(t)) score += t.length >= 3 ? 2 : 1;
+      if (hay.trim()) {
+        for (const t of queryTerms) {
+          if (hay.includes(t)) score += t.length >= 3 ? 2 : 1;
+        }
       }
+      const vecSim = vectorScores ? (Number(vectorScores.get(e.id)) || 0) : 0;
+      if (vecSim >= 0.42) score += vecSim * 5;
       if (score > 0) {
         if (!isBuiltinStickerEntry(e)) score += 0.5;
         scored.push({ e, score });
@@ -732,9 +777,11 @@ export function buildStickerContext(entries, max = 8, currentKey = '', options =
 
   // 3) 偷图优先保底（最多占 2 席）：优先把刚从本群友偷来的梗图摆出来，方便下轮直接反杀/玩梗
   const collectedCap = Math.min(2, Math.max(1, Math.floor(targetMax * 0.25)));
+  const isAiCollected = (e) => e.pack === 'collected' || e.source === 'ai' || (e.source === 'qq' && e.pack === 'qq' && e.collectedScope && e.collectedScope !== 'global');
+  const isQqFavorite = (e) => e.source === 'qq' && e.pack === 'qq';
   const collectedCandidates = freshPool
-    .filter((e) => !pickedIds.has(e.id) && (e.pack === 'collected' || e.source === 'ai'))
-    .sort((a, b) => (a.useCount || 0) - (b.useCount || 0) || String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+    .filter((e) => !pickedIds.has(e.id) && (isAiCollected(e) || isQqFavorite(e)))
+    .sort((a, b) => Number(Boolean(isAiCollected(b))) - Number(Boolean(isAiCollected(a))) || (a.useCount || 0) - (b.useCount || 0) || String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
   let collectedAdded = 0;
   for (const e of collectedCandidates) {
     if (collectedAdded >= collectedCap || picked.length >= targetMax) break;
@@ -781,7 +828,7 @@ export function buildStickerContext(entries, max = 8, currentKey = '', options =
     const label = (cleanDesc && e.localNote && cleanDesc !== e.localNote)
       ? `${cleanDesc}（${e.localNote}）`
       : (e.localNote || cleanDesc || '（无备注，可先看图）');
-    const stolenTag = (e.pack === 'collected' || e.source === 'ai') ? '[偷来的图] ' : '';
+    const stolenTag = isAiCollected(e) ? '[偷来的图] ' : (isQqFavorite(e) ? '[QQ收藏] ' : '');
     const extra = e.tags?.length ? ` [${e.tags.slice(0, 6).join('/')}]` : '';
     const usedText = e.useCount ? `（用过${e.useCount}次）` : '';
     return `- (${e.id}) ${stolenTag}${label}${extra}${usedText}`;

@@ -246,6 +246,26 @@ test('Issue #36: 主人私聊主动搭话 (proactiveCheck) 与闹钟 (ownerEvent
     log: () => {},
   });
 
+  // 实际构建的唤醒提示词：关闭通用懒加载后，音乐与闹钟仍按需注入。
+  cfg.socialV2.fastPath.lazyToolGuides = false;
+  cfg.socialV2.proactive = { ownerPrivateEnabled: true };
+  const wakeWithText = (plain) => {
+    ownerSt.unread = [{ seq: 2, userId: '123456789', plain, text: plain }];
+    return scheduler.buildWakePromptV2(ownerKey, 'mention');
+  };
+  const casual = wakeWithText('我刚打开网易云，今天挺开心的');
+  assert.doesNotMatch(casual, /【持久化闹钟|【听歌与点歌|三档事件闹钟控制/);
+  const song = wakeWithText('帮我推荐一首好听的歌吧');
+  assert.match(song, /【听歌与点歌】/);
+  assert.doesNotMatch(song, /【持久化闹钟|三档事件闹钟控制/);
+  const reminder = wakeWithText('明早八点提醒我买菜');
+  assert.match(reminder, /【持久化闹钟\/定时提醒】/);
+  assert.match(reminder, /三档事件闹钟控制/);
+  assert.doesNotMatch(reminder, /【听歌与点歌】/);
+  cfg.socialV2.proactive = { ownerPrivateEnabled: false };
+  assert.doesNotMatch(wakeWithText('明早八点提醒我买菜'), /三档事件闹钟控制/);
+  ownerSt.unread = [];
+
   // 模拟空闲超时自动换新后（rotationInfo.rotated = true）依次触发三种主人定时唤醒
   for (const reason of ['proactiveCheck', 'ownerEventAlarm', 'ownerMorningAlarm']) {
     const promptFresh = scheduler.buildWakePromptV2(ownerKey, reason, {
@@ -1120,7 +1140,7 @@ test('Liquid Glass Batch 2–4 前端物理与调参: LiquidSlider、分段导�
   assert.equal(opticsPosts.at(-1).body.optics.vibrancy, 1.90);
   tunerReset.dispatch('click', {});
   assert.deepEqual({ ...h.window.__lgOptics.get() }, {
-    refract: 1.20, disp: 0.32, rim: 0.82, svgScale: 22, curvature: 1.00, vibrancy: 1.35, frost: 8,
+    refract: 1.20, disp: 0.32, rim: 0.82, svgScale: 22, curvature: 1.00, vibrancy: 1.35, frost: 8, cardOpacity: 64,
   });
 });
 
@@ -1154,7 +1174,7 @@ test('Liquid Glass Batch 4 后端 /api/ui-prefs 6 维光学参数归一化持久
       'blur', 'cardOpacity', 'fileName', 'fit', 'frostedBlur', 'scrim', 'simpleCardOpacity', 'styleMode', 'theme',
     ]);
     assert.deepEqual(init.payload.optics, {
-      refract: 1.20, disp: 0.32, rim: 0.82, svgScale: 22, curvature: 1.00, vibrancy: 1.35,
+      refract: 1.20, disp: 0.32, rim: 0.82, svgScale: 22, curvature: 1.00, vibrancy: 1.35, frost: 8, cardOpacity: 64,
     });
 
     await invokeUiPrefs('POST', '/api/ui-prefs', {
@@ -1166,15 +1186,15 @@ test('Liquid Glass Batch 4 后端 /api/ui-prefs 6 维光学参数归一化持久
     assert.equal(optSave.payload.prefs.theme, 'light');
     assert.equal(optSave.payload.prefs.fileName, 'cat.webp');
     assert.deepEqual(optSave.payload.optics, {
-      refract: 2.20, disp: 0, rim: 1.35, svgScale: 42, curvature: 1.65, vibrancy: 2.05,
+      refract: 2.20, disp: 0, rim: 1.35, svgScale: 42, curvature: 1.65, vibrancy: 2.05, frost: 8, cardOpacity: 64,
     });
 
     const reload = await invokeUiPrefs('GET', '/api/ui-prefs');
     assert.deepEqual(reload.payload.optics, {
-      refract: 2.20, disp: 0, rim: 1.35, svgScale: 42, curvature: 1.65, vibrancy: 2.05,
+      refract: 2.20, disp: 0, rim: 1.35, svgScale: 42, curvature: 1.65, vibrancy: 2.05, frost: 8, cardOpacity: 64,
     });
   } finally {
-    fs.rmSync(tmpStateDir, { recursive: true, force: true });
+    fs.rmSync(tmpStateDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
   }
 
   const mcpHtml = buildMcpConsoleHtml();
@@ -1202,7 +1222,7 @@ test('Liquid Glass v3.5.0-beta.4: 顶栏光学按钮露出、侧边栏折射通�
   // 2) console.html 中主画布横向滑块挂载 lg-slider，控制中心竖向粗胶囊滑块挂载于 .cc-vslider
   const htmlRanges = [...consoleHtml.matchAll(/<input\b[^>]*\btype="range"[^>]*>/gi)].map((m) => m[0]);
   assert.ok(htmlRanges.length >= 16, `console.html 应至少包含 16 个 range 滑块，实际 ${htmlRanges.length}`);
-  const ccRangeIds = new Set(['lgInFrost', 'lgInRim', 'lgInVib', 'frostedCardAlphaRange', 'frostedPanelBlurRange', 'simpleCardAlphaRange', 'customBgBlurRange', 'customBgScrimRange']);
+  const ccRangeIds = new Set(['lgInOpacity', 'lgInFrost', 'lgInRim', 'lgInVib', 'frostedCardAlphaRange', 'frostedPanelBlurRange', 'simpleCardAlphaRange', 'customBgBlurRange', 'customBgScrimRange']);
   for (const tag of htmlRanges) {
     const rid = tag.match(/\bid="([^"]+)"/i)?.[1] || '';
     if (ccRangeIds.has(rid)) continue;
@@ -1791,24 +1811,24 @@ test('Liquid Glass v3.5.0-beta.25: 110ms/330ms 非对称临界阻尼成形消融
   assert.equal(seg._state.gelX, 0);
   assert.equal(seg._state.raf, 0);
 
-  // C) 侧边栏一级滑块 (#mainNav) 同样挂载 110ms/330ms 非对称临界阻尼弹簧与 --nav-gel
+  // C) 侧边栏一级滑块 (#mainNav) 双边缘独立弹簧 + 非对称临界阻尼起泡 (liftP)
   assert.ok(mainNav.__lgNav, '#mainNav 应暴露 __lgNav 控制器句柄');
   mainNav.__lgNav.sync({ immediate: true });
   mainNav.dispatch('pointerdown', { button: 0, clientX: 80, clientY: 100, target: navBtns[0] });
-  let maxNavPressP = 0;
+  let maxNavLiftP = 0;
   for (let f = 1; f <= 7; f++) {
     h.stepFrames(1, 16);
-    if (mainNav.__lgNav._state.pressP > maxNavPressP) maxNavPressP = mainNav.__lgNav._state.pressP;
+    if (mainNav.__lgNav._state.liftP > maxNavLiftP) maxNavLiftP = mainNav.__lgNav._state.liftP;
   }
-  assert.ok(mainNav.__lgNav._state.pressP > 0.90, `侧边栏滑块按压 112ms 应快速成形 (实测 ${mainNav.__lgNav._state.pressP.toFixed(4)})`);
+  assert.ok(mainNav.__lgNav._state.liftP > 0.85, `侧边栏滑块按压 112ms 应快速起泡成形 (实测 ${mainNav.__lgNav._state.liftP.toFixed(4)})`);
   for (let f = 8; f <= 25; f++) {
     h.stepFrames(1, 16);
-    if (mainNav.__lgNav._state.pressP > maxNavPressP) maxNavPressP = mainNav.__lgNav._state.pressP;
+    if (mainNav.__lgNav._state.liftP > maxNavLiftP) maxNavLiftP = mainNav.__lgNav._state.liftP;
   }
-  assert.ok(maxNavPressP <= 1.001, `侧边栏滑块成形严禁超调弹跳 (max=${maxNavPressP.toFixed(5)})`);
+  assert.ok(maxNavLiftP <= 1.005, `侧边栏滑块起泡严禁超调弹跳 (max=${maxNavLiftP.toFixed(5)})`);
   h.window.dispatch('pointerup', { clientX: 80, clientY: 100 });
   h.stepFrames(7, 16);
-  assert.ok(mainNav.__lgNav._state.pressP > 0.30, '侧边栏滑块松手应走 330ms 舒缓消融');
+  assert.ok(mainNav.__lgNav._state.liftP > 0.25, '侧边栏滑块松手应舒缓回落');
   h.stepFrames(60, 16);
   assert.equal(mainNav.__lgNav._state.raf, 0);
 
@@ -2662,8 +2682,8 @@ test('Liquid Glass v3.5.0-beta.39: 深色模式四项高可读性升级 — 丝�
   );
   assert.match(
     lgCss,
-    /background:\s*linear-gradient\(165deg,\s*rgba\(4,\s*8,\s*20,\s*0\.34\)\s+0%,\s*rgba\(6,\s*11,\s*26,\s*0\.24\)\s+100%\)\s*!important;/,
-    '深色内嵌子卡必须由泛灰微白膜切换为黑曜微暗透光膜'
+    /background:\s*rgba\(8,\s*13,\s*28,\s*var\(--lg-surface-nested-alpha,\s*0\.36\)\)\s*!important;/,
+    '深色内嵌子卡必须由泛灰微白膜切换为黑曜微暗透光膜并接入统一透明度变量'
   );
 });
 
@@ -2889,7 +2909,6 @@ test('Liquid Glass v3.5.0-beta.42 (P1): 苹果 HIG 空间呼吸感、无框行�
   assert.match(liquidCss, /#ovPresetTile\s+\.ov-flag:not\(\.is-on\)[\s\S]*?opacity:\s*0\.42/, '未启用发言档位微标签应降噪淡化并移除独立胶囊框');
   assert.match(liquidCss, /#section-engine\s+\.ms-step-num\s*\{\s*display:\s*none/, '液态玻璃模式下模型工作室应隐藏向导式数字圆圈 1/2');
   assert.equal(consoleHtml.includes('Reasoning Effort'), false, '模型工作室小标题不应再残留冗余英文括号（Reasoning Effort）');
-  assert.match(modelsJs, /已聚合 \$\{msFamilies\.length\} 款基座模型 · 选择后自动保存并热同步/, '模型工作室底部提示语应收敛为平静单句');
 
   // 2) P1-B: 顶栏语义瘦身（合并重复 #themeToggle 至主题设置浮层，保持 2+2+2 三胶囊簇平衡，同时保留 DOM 节点兼容省电模式）
   assert.match(liquidCss, /html:not\(\[data-theme-variant\^="google-"\]\)\s+\.topbar-actions\s+#themeToggle\s*\{\s*display:\s*none/, '液态玻璃模式下顶栏应隐藏与主题浮层重复的 #themeToggle 按钮');
@@ -3203,7 +3222,7 @@ test('Liquid Glass v3.5.0-beta.44: 桌宠内嵌舞台与桌面悬浮窗液态玻
 test('Liquid Glass v3.5.0-beta.45: 苹果 HIG 六项收官 — 标题去工程术语、macOS ⌘K 快捷键自适应、偏好开关即时自动落盘、编辑器阅读底衬、11px 字号底线与无横线内嵌横幅', () => {
   const repoDir = fs.existsSync(path.join(process.cwd(), 'public', 'console.html'))
     ? process.cwd()
-    : path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+    : path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   const pubStyles = path.join(repoDir, 'public', 'styles');
   const baseCss = fs.readFileSync(path.join(pubStyles, 'base.css'), 'utf8');
   const compCss = fs.readFileSync(path.join(pubStyles, 'components.css'), 'utf8');
@@ -3324,7 +3343,7 @@ test('Liquid Glass v3.5.0-beta.45: 苹果 HIG 六项收官 — 标题去工程�
 test('Liquid Glass v3.5.0-beta.46: 全量清零 <11px 微字、#onebotWarn 无竖线横幅、17 处内层按钮单色 SF 图标与 18 分区精准防误触自动落盘', () => {
   const repoDir = fs.existsSync(path.join(process.cwd(), 'public', 'console.html'))
     ? process.cwd()
-    : path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+    : path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   const pubStyles = path.join(repoDir, 'public', 'styles');
   for (const cssFile of ['base.css', 'components.css', 'liquid-glass.css']) {
     const css = fs.readFileSync(path.join(pubStyles, cssFile), 'utf8');
@@ -3435,7 +3454,7 @@ test('Liquid Glass v3.5.0-beta.46: 全量清零 <11px 微字、#onebotWarn 无�
 test('Liquid Glass v3.5.0-beta.47: 弹窗按钮 macOS 右主左消语序、catModal 液态玻璃与全局 Esc、隐藏数字微调箭头、JS 动态模板零微字/零虚线、清空微红防呆与滚动防穿透', () => {
   const repoDir = fs.existsSync(path.join(process.cwd(), 'public', 'console.html'))
     ? process.cwd()
-    : path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+    : path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   const consoleHtml = assembleConsoleTemplate(path.join(repoDir, 'public', 'console.html'));
   const liquidCss = fs.readFileSync(path.join(repoDir, 'public', 'styles', 'liquid-glass.css'), 'utf8');
   const coreJs = fs.readFileSync(path.join(repoDir, 'public', 'views', 'core.js'), 'utf8');
@@ -3476,7 +3495,7 @@ test('Liquid Glass v3.5.0-beta.47: 弹窗按钮 macOS 右主左消语序、catMo
 test('Liquid Glass v3.5.0-beta.48: 五项苹果流体动效收官 — <details> 平滑高度插值、View Transition 主题交叉溶解、自动保存静默微回执、一级切页焦平面凝结与悬浮桌宠气泡弹簧', () => {
   const repoDir = fs.existsSync(path.join(process.cwd(), 'public', 'console.html'))
     ? process.cwd()
-    : path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+    : path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   const liquidCss = fs.readFileSync(path.join(repoDir, 'public', 'styles', 'liquid-glass.css'), 'utf8');
   const routerJs = (fs.readFileSync(path.join(repoDir, 'public', 'views', 'router.js'), 'utf8') + '\n' + fs.readFileSync(path.join(repoDir, 'public', 'views', 'overview-dashboard.js'), 'utf8'));
   const petSidecarCss = fs.readFileSync(path.join(repoDir, 'sidecars', 'pet', 'renderer', 'styles.js'), 'utf8');
@@ -3583,7 +3602,7 @@ test('Liquid Glass v3.5.0-beta.48: 五项苹果流体动效收官 — <details> 
 test('Liquid Glass v3.5.0-beta.49: 浅色模式五维高可读性光学与排版升级 — brightness(1.09) contrast(0.92) 匀光托底、冰瓷底衬、微米白芯双层字影、去蓝深石板墨色与内嵌分层', () => {
   const repoDir = fs.existsSync(path.join(process.cwd(), 'public', 'console.html'))
     ? process.cwd()
-    : path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+    : path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   const liquidCss = fs.readFileSync(path.join(repoDir, 'public', 'styles', 'liquid-glass.css'), 'utf8');
   const liquidJs = fs.readFileSync(path.join(repoDir, 'public', 'views', 'liquid-glass.js'), 'utf8');
   const petHtml = fs.readFileSync(path.join(repoDir, 'public', 'pet.html'), 'utf8');
@@ -3611,7 +3630,7 @@ test('Liquid Glass v3.5.0-beta.49: 浅色模式五维高可读性光学与排版
 
   // 2) 去蓝深石板墨色令牌、0.22 高透主卡基底、双层微米白芯字影护栏、0.038 负空间微凹暗槽与 0.44/0.76 输入框分层
   assert.match(liquidCss, /--muted:\s*#1e293b;/, '浅色辅助文字必须加深为高对比深石板墨色 #1e293b');
-  assert.match(liquidCss, /--card:\s*rgba\(255,\s*255,\s*255,\s*0\.68\);/, '浅色默认 Regular 档主卡必须采用 macOS Tahoe 高可读白瓷标准内容层材质');
+  assert.match(liquidCss, /--card:\s*rgba\(255,\s*255,\s*255,\s*var\(--lg-surface-alpha,\s*0\.64\)\);/, '浅色主卡必须接入统一 --lg-surface-alpha 透明底衬');
   assert.doesNotMatch(liquidCss, /0 0\.75px 1\.5px rgba\(255,\s*255,\s*255,\s*0\.88\)/, 'v3.5.0-beta.80 浅色模式必须移除白芯字影光晕以维持锐利排版');
   assert.match(liquidCss, /background:\s*rgba\(255,\s*255,\s*255,\s*0\.44\)\s*!important;/, '浅色输入框静态下应保持 0.44 半透微凹边界且聚焦升至 0.76');
   assert.match(petHtml, /--text-main:\s*#090d16;/, '内嵌桌宠舞台 pet.html 浅色字色必须同步提亮对比度');
@@ -3620,7 +3639,7 @@ test('Liquid Glass v3.5.0-beta.49: 浅色模式五维高可读性光学与排版
 test('Liquid Glass v3.5.0-beta.50: Apple HIG 顶栏操作区去套娃描边、组内子按钮零位移同心中轴锁定、只读状态点去胶囊化与呼吸间距', () => {
   const repoDir = fs.existsSync(path.join(process.cwd(), 'public', 'console.html'))
     ? process.cwd()
-    : path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+    : path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   const liquidCss = fs.readFileSync(path.join(repoDir, 'public', 'styles', 'liquid-glass.css'), 'utf8');
 
   // 0) 全局样式护栏校验：花括号配平、零刺眼荧光绿、零虚线框、零 <11px 微小字号
@@ -4066,7 +4085,7 @@ test('Liquid Glass v3.5.0-beta.55: 液态玻璃滑块切换零掉帧 6 维性能
   assert.match(socialV2Js, /const\s+c\s*=\s*st\.dragging\s*\?\s*42\s*:\s*37\.5/);
   assert.match(modelsJs, /const\s+k\s*=\s*__lgSlider\.dragging\s*\?\s*780\s*:\s*465/);
   assert.match(modelsJs, /const\s+c\s*=\s*__lgSlider\.dragging\s*\?\s*42\s*:\s*37\.5/);
-  assert.match(routerJs, /const\s+k\s*=\s*st\.dragging\s*\?\s*720\s*:\s*465/);
+  assert.match(routerJs, /const\s+kLead\s*=\s*st\.dragging\s*\?\s*920\s*:/);
   assert.match(liquidJs, /var\s+cutXStr\s*=\s*Math\.round\(visX\s*-\s*b\.x\)\s*\+\s*'px'/, 'syncDropletTextLens 必须对齐整数像素以消除亚像素 mask 重绘');
 
   let segTrack;
@@ -4584,10 +4603,10 @@ test('48. v3.5.0-beta.65/79: Topbar (.topbar), Left sidebar (.sidebar) & Bottom 
   const lgJs = fs.readFileSync(path.join(REPO_ROOT, 'public/views/liquid-glass.js'), 'utf8');
 
   assert.ok(
-    lgCss.includes('--lg-dock-bg: rgba(255, 255, 255, 0.68)') &&
-    lgCss.includes('--lg-bottom-dock-bg: rgba(255, 255, 255, 0.08)') &&
+    lgCss.includes('--lg-dock-bg: rgba(255, 255, 255, var(--lg-surface-alpha, 0.64))') &&
+    lgCss.includes('--lg-bottom-dock-bg: linear-gradient(180deg, rgba(255, 255, 255, var(--lg-surface-alpha-hi, 0.68))') &&
     lgCss.includes(':is(.sidebar, .topbar) {'),
-    'Sidebar, topbar and bottom dock must share the unified 4-preset --lg-dock-bg / --lg-bottom-dock-bg ladder'
+    'Sidebar, topbar and bottom dock must share the unified --lg-surface-alpha / --lg-dock-bg / --lg-bottom-dock-bg ladder'
   );
   assert.ok(
     lgCss.includes(':is(.sidebar, .topbar, .lg-bottom-dock.v2-main-tabs:not([data-lg-hscroll-mask]))::before') &&
@@ -4606,7 +4625,7 @@ test('49. v3.5.0-beta.67/79: Left sidebar (.sidebar) & Topbar (.topbar) share un
 
   assert.ok(
     lgCss.includes(') :is(.sidebar, .topbar) {') &&
-    lgCss.includes('--lg-dock-bg: rgba(255, 255, 255, 0.72);') &&
+    lgCss.includes('--lg-dock-bg: rgba(255, 255, 255, var(--lg-surface-alpha, 0.64));') &&
     lgCss.includes('.topbar > .lg-topbar-lens') &&
     lgCss.includes('.sidebar > .lg-sidebar-lens'),
     'Left .sidebar and .topbar must share --lg-dock-bg and dedicated clipped .lg-sidebar-lens / .lg-topbar-lens backdrop layers'
@@ -4628,11 +4647,10 @@ test('50. v3.5.0-beta.68: Four Apple Tahoe true-translucency breakthroughs — 2
 
   // 1) Pillar 1: Eliminated milky contrast(0.92) haze; Clear/Crystal showcase presets preserve translucent cards + negative-space cool recessed sub-wells (0.028/0.020)
   assert.ok(
-    lgCss.includes('--card: rgba(255, 255, 255, 0.16);') &&
-    lgCss.includes('background: rgba(15, 23, 42, 0.028) !important;') &&
-    lgCss.includes('background: rgba(15, 23, 42, 0.020) !important;') &&
+    lgCss.includes('--card: rgba(255, 255, 255, var(--lg-surface-alpha, 0.64));') &&
+    lgCss.includes('var(--lg-surface-nested-alpha, 0.36)') &&
     !lgCss.includes('contrast(0.92)'),
-    'Showcase presets must drop contrast(0.92) haze and keep translucent cards + 0.028/0.020 negative-space recessed wells'
+    'Showcase presets must drop contrast(0.92) haze and keep unified translucent cards + nested wells'
   );
 
   // 2) Pillar 2: Zero-drift, zero-corner-overflow #lg-capsule-snell SVG filter with feComponentTransfer (-0.0019608) & clip-path: inset(0 round 999px)
@@ -4677,28 +4695,25 @@ test('51. v3.5.0-beta.70: Pure macOS Tahoe Two-Layer Architecture (Option A) —
 
   assert.ok(compareVersions(pkg.version, '3.5.0-beta.70') >= 0, 'package.json version must be >= 3.5.0-beta.70');
 
-  // 1) Floating navigation layer (.sidebar, .topbar, .lg-bottom-dock) keeps unified 4-preset Liquid Glass ladder + dedicated clipped lens layers
+  // 1) Floating navigation layer (.sidebar, .topbar, .lg-bottom-dock) keeps unified --lg-surface-alpha Liquid Glass + dedicated clipped lens layers
   assert.ok(
-    lgCss.includes('--lg-dock-bg: rgba(255, 255, 255, 0.68);') &&
-    lgCss.includes('--lg-dock-bg: rgba(255, 255, 255, 0.72);') &&
-    lgCss.includes('--lg-dock-bg: rgba(14, 21, 42, 0.66);') &&
+    lgCss.includes('--lg-dock-bg: rgba(255, 255, 255, var(--lg-surface-alpha, 0.64));') &&
+    lgCss.includes('--lg-dock-bg: rgba(13, 19, 36, var(--lg-surface-alpha, 0.64));') &&
     lgCss.includes('.topbar > .lg-topbar-lens') &&
     lgCss.includes('.sidebar > .lg-sidebar-lens'),
     'Left sidebar, topbar & bottom capsule dock must preserve unified readable Liquid Glass and clipped lens layers'
   );
 
-  // 2) Evolved in Option B (v3.5.0-beta.76): Default Regular content layer uses High-Backing Thick-Porcelain Micro-Translucent Glass (Light 68%, Custom-BG 72%, Dark 72%, Dark Custom-BG 75%) with pure-GPU backdrop-filter & Fresnel rim
+  // 2) Evolved in unified SSoT: Light & Dark content cards both drive alpha from --lg-surface-alpha (synced by top-right slider & presets)
   assert.ok(
-    lgCss.includes('--card: rgba(255, 255, 255, 0.68);') &&
-    lgCss.includes('--card: rgba(255, 255, 255, 0.72);') &&
-    lgCss.includes('--card: rgba(13, 19, 36, 0.72);') &&
-    lgCss.includes('--card: rgba(12, 18, 34, 0.75);'),
-    'Regular content cards must use Option B high-backing thick-porcelain / obsidian micro-translucent glass tokens'
+    lgCss.includes('--card: rgba(255, 255, 255, var(--lg-surface-alpha, 0.64));') &&
+    lgCss.includes('--card: rgba(13, 19, 36, var(--lg-surface-alpha, 0.64));'),
+    'Content cards must drive backing alpha from unified --lg-surface-alpha tokens'
   );
 
-  // 3) Inner grouped rows/sub-cards & form controls adopt layered micro-translucent frosted wells (46% / 54% / 64% light, 46% dark) while .topbar-search input stays translucent (36%)
+  // 3) Inner grouped rows/sub-cards & form controls adopt unified nested translucent wells
   assert.ok(
-    lgCss.includes('background: rgba(255, 255, 255, 0.46) !important;') &&
+    lgCss.includes('background: rgba(255, 255, 255, var(--lg-surface-nested-alpha, 0.36)) !important;') &&
     lgCss.includes('background: rgba(255, 255, 255, 0.64) !important;') &&
     lgCss.includes('background: rgba(6, 10, 24, 0.46) !important;') &&
     /\.topbar-search input\s*\{\s*background:\s*rgba\(255,\s*255,\s*255,\s*0\.36\)\s*!important;/.test(lgCss),
@@ -4826,20 +4841,15 @@ test('54. v3.5.0-beta.76: Option B High-Backing Thick-Porcelain Micro-Translucen
   assert.equal(lgCss.includes('background: #0d1322 !important;'), false, 'Option B must eliminate flat #0d1322 dark card inputs');
   assert.equal(lgCss.includes(':is(.card, section.card, .overview-summary > .metric)::before { opacity: 0 !important; }'), false, 'Option B must restore ::before Fresnel rim flare on Regular cards');
 
-  // 2) Strict weak-to-strong monotonic 4-preset card backing opacity ladder (Light: 0.68 -> 0.40 -> 0.16 -> 0.02; Dark: 0.72 -> 0.40 -> 0.18 -> 0.04)
+  // 2) Strict weak-to-strong monotonic preset card backing opacity ladder (driven via OPTICS_PRESETS.cardOpacity: 64 -> 38 -> 22 -> unified --lg-surface-alpha)
+  const lgJs = fs.readFileSync(path.join(REPO_ROOT, 'public/views/liquid-glass.js'), 'utf8');
   assert.ok(
-    lgCss.includes('--card: rgba(255, 255, 255, 0.68);') &&
-    lgCss.includes('--card: rgba(255, 255, 255, 0.40);') &&
-    lgCss.includes('--card: rgba(255, 255, 255, 0.16);') &&
-    lgCss.includes('--card: rgba(255, 255, 255, 0.02);'),
-    'Light mode 4 presets must step card backing monotonically 0.68 -> 0.40 -> 0.16 -> 0.02'
-  );
-  assert.ok(
-    lgCss.includes('--card: rgba(13, 19, 36, 0.72);') &&
-    lgCss.includes('--card: rgba(10, 15, 32, 0.40);') &&
-    lgCss.includes('--card: rgba(8, 13, 28, 0.18);') &&
-    lgCss.includes('--card: rgba(8, 12, 26, 0.04);'),
-    'Dark mode 4 presets must step card backing monotonically 0.72 -> 0.40 -> 0.18 -> 0.04'
+    lgCss.includes('--card: rgba(255, 255, 255, var(--lg-surface-alpha, 0.64));') &&
+    lgCss.includes('--card: rgba(13, 19, 36, var(--lg-surface-alpha, 0.64));') &&
+    lgJs.includes('cardOpacity: 64') &&
+    lgJs.includes('cardOpacity: 38') &&
+    lgJs.includes('cardOpacity: 22'),
+    'Light/Dark cards must step backing opacity monotonically via unified --lg-surface-alpha & OPTICS_PRESETS.cardOpacity (64 -> 38 -> 22)'
   );
 
   // 3) Specular frosted-porcelain lateral dispersion rim on Regular cards + unified Control Center 3-tier tooltips
@@ -4899,7 +4909,7 @@ test('56. v3.5.0-beta.80: Apple Liquid Glass (the-best-liquid-glass), WWDC Fluid
   assert.match(compCss, /\.ext-subpanel,[\s\S]*?\.ext-guide-card\s*\{[\s\S]*?border-radius:\s*var\(--lg-r-card-inner,\s*14px\)/, '.ext-subpanel & .ext-guide-card must align concentric radius to --lg-r-card-inner');
   assert.match(compCss, /\.market-card-icon\s*\{[\s\S]*?border-radius:\s*var\(--apple-r-inset,\s*10px\)/, '.market-card-icon must align to --apple-r-inset');
   assert.match(compCss, /\.ext-guide-notice\s*\{[\s\S]*?border-radius:\s*var\(--apple-r-inset,\s*10px\)/, '.ext-guide-notice must align to --apple-r-inset');
-  assert.equal((lgCss.match(/\.market-card,\s*\.market-dev-card,\s*\.ext-subpanel,\s*\.ext-guide-card/g) || []).length >= 8, true, 'All 4 Light & 4 Dark optics presets must include .market-card, .market-dev-card, .ext-subpanel, .ext-guide-card');
+  assert.equal((lgCss.match(/\.market-card,\s*\.market-dev-card,\s*\.ext-subpanel,\s*\.ext-guide-card/g) || []).length >= 3, true, 'Light/Dark unified nested-alpha rules and anti-glass-on-glass guard must include .market-card, .market-dev-card, .ext-subpanel, .ext-guide-card');
 
   // 2) Item 2, 4 & 5 static contracts: #marketMainTabs monochrome SF icons, LG_BOTTOM_DOCK_SPECS, cascade selectors, Read-Before-Write & reduced-motion
   const mktTabsHtml = consoleHtml.slice(
@@ -5268,6 +5278,8 @@ test('Test 57: 前端优化批次 A + B + C 全闭环（ext 路由 hashchange、
       'blur', 'cardOpacity', 'fileName', 'fit', 'frostedBlur', 'scrim', 'simpleCardOpacity', 'styleMode', 'theme',
     ], 'prefs 顶层键集合必须保持原有 9 项不变');
     assert.deepEqual(init.payload.sidebar, {
+      hiddenViews: [],
+      disabledFeatures: [],
       mode: 'list',
       activeDrawerModule: 'daily',
       hiddenPluginsCollapsed: true,
@@ -5293,12 +5305,16 @@ test('Test 57: 前端优化批次 A + B + C 全闭环（ext 路由 hashchange、
         },
         expandedByModule: { ops: true, daily: 'not-bool' },
         hiddenPlugins: ['persona-fortune', 'persona-fortune', '../bad-path'],
+        hiddenViews: ['memory', '../bad-path', 'memory'],
+        disabledFeatures: ['bili', 'bad$id!', 'bili'],
       },
     });
     assert.equal(sbSave.payload.prefs.styleMode, 'frosted', '仅提交 sidebar 时不得覆盖已有 styleMode');
     assert.equal(sbSave.payload.prefs.theme, 'light', '仅提交 sidebar 时不得覆盖已有 theme');
     assert.equal(sbSave.payload.optics.refract, 1.45, '仅提交 sidebar 时不得覆盖已有 optics');
     assert.deepEqual(sbSave.payload.sidebar, {
+      hiddenViews: ['memory'],
+      disabledFeatures: ['bili'],
       mode: 'drawer',
       activeDrawerModule: 'channels',
       hiddenPluginsCollapsed: false,
@@ -5311,8 +5327,10 @@ test('Test 57: 前端优化批次 A + B + C 全闭环（ext 路由 hashchange、
     const afterClear = await callPrefs('GET', '/api/ui-prefs');
     assert.equal(afterClear.payload.sidebar.mode, 'drawer', '清除背景图不得丢失已持久化的侧边栏偏好');
     assert.deepEqual(afterClear.payload.sidebar.hiddenPlugins, ['persona-fortune']);
+    assert.deepEqual(afterClear.payload.sidebar.hiddenViews, ['memory']);
+    assert.deepEqual(afterClear.payload.sidebar.disabledFeatures, ['bili']);
   } finally {
-    fs.rmSync(tmpStateDir, { recursive: true, force: true });
+    fs.rmSync(tmpStateDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
   }
 
   // 3) Full Runtime Integration (Batches A.1, A.2, A.3, B.1, B.2, B.3, C.1, C.2)
@@ -5429,7 +5447,7 @@ test('Test 57: 前端优化批次 A + B + C 全闭环（ext 路由 hashchange、
       height: 34,
       rect: { left: 10, top: 64, width: 216, height: 34 },
     }));
-    drawerTabs = ['daily', 'behavior', 'channels', 'ops'].map((modId, idx) => {
+    drawerTabs = ['daily', 'behavior', 'channels', 'ops', 'installed'].map((modId, idx) => {
       const tab = attach(makeElement('button', {
         classes: idx === 0 ? ['sidebar-drawer-tab', 'is-active'] : ['sidebar-drawer-tab'],
         dataset: { drawerModule: modId },
@@ -5449,8 +5467,9 @@ test('Test 57: 前端优化批次 A + B + C 全闭环（ext 路由 hashchange、
     for (const [modId, views] of [
       ['daily', ['overview', 'persona']],
       ['behavior', ['social-v2']],
-      ['channels', ['sessions']],
+      ['channels', ['sessions', 'wechat']],
       ['ops', ['operations', 'market']],
+      ['installed', []],
     ]) {
       const grp = attach(makeElement('div', {
         classes: ['nav-module-group'],
@@ -5636,6 +5655,8 @@ test('Test 57: 前端优化批次 A + B + C 全闭环（ext 路由 hashchange、
   // B.2 & B.3) Semantic monochrome SF icons across sidebar, market cards & capsule page + #mktModuleChips liquid slider
   const musicCapsuleBtn = mainNavEl.querySelectorAll('.nav-item').find((b) => b.dataset?.extId === 'fluidsynth-composer');
   const localCapsuleBtn = mainNavEl.querySelectorAll('.nav-item').find((b) => b.dataset?.extId === 'local-shell-diag');
+  assert.ok(navGroups.installed.querySelectorAll('.nav-item').includes(musicCapsuleBtn));
+  assert.ok(!navGroups.installed.querySelectorAll('.nav-item').includes(localCapsuleBtn));
   assert.equal(musicCapsuleBtn?.dataset?.extIcon, 'music', 'Sidebar capsule for fluidsynth-composer must resolve semantic music icon');
   assert.equal(localCapsuleBtn?.dataset?.extIcon, 'terminal', 'Sidebar capsule for local extension must resolve semantic terminal icon');
 
@@ -5721,6 +5742,21 @@ test('Test 57: 前端优化批次 A + B + C 全闭环（ext 路由 hashchange、
   assert.equal(mainNavEl.classList.contains('is-nav-live'), true, 'Mid-flight #mainNav must enter .is-nav-live liquid droplet refraction state');
   h.stepFrames(60, 16);
   assert.ok(Math.abs(mainNavEl.__lgNav._state.y - 406) < 0.5, 'Spring flight must converge smoothly onto target capsule at y=406');
+  const wx = navGroups.channels.querySelectorAll('.nav-item').find(b => b.dataset.view === 'wechat');
+  wx.offsetParent = mainNavEl;
+  wx.offsetTop = 240;
+  for (const [page, target] of [['wechat', 240], ['market', 406]]) {
+    const state = mainNavEl.__lgNav._state;
+    const from = state.y;
+    h.window.setConsolePage(page, { focus: true });
+    h.stepFrames(1, 16);
+    h.window.dispatch('resize', {});
+    h.stepFrames(2, 16);
+    assert.ok(state.y > Math.min(from, target) && state.y < Math.max(from, target),
+      `resize interrupted transition to ${page} at ${state.y}`);
+    h.stepFrames(60, 16);
+    assert.equal(state.y, target);
+  }
 });
 
 test('Test 58: 模态弹窗打开与桌宠高频动画叠加时，顶部清透横幅 (.update-alert-banner / .onboarding-banner) 与底层被遮罩玻璃层剥离嵌套/跨瓦片 backdrop-filter 防阴影撕裂契约', () => {

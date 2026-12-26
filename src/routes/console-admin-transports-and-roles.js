@@ -48,11 +48,15 @@ import { resolveNodeRuntimeExecutable } from '../runtime-paths.js';
 import {
   listRoleSnapshots,
   readRoleSnapshot,
+  extractRoleMetadata,
+  mergeSnapshotKeepingCurrentAvatar,
   roleCharStats,
   roleSectionReport,
   saveRoleSnapshot,
 } from '../role-card.js';
+import { computeRoleContentSha256 } from '../role-cocreate-and-share.js';
 import { filterRealFriends } from '../contacts-filter.js';
+import { maskWhaleWebhookConfig } from '../whale-wechat-adapter.js';
 
 const AGY_DEFAULT_MODEL = DEFAULT_AGY_MODEL;
 const AGY_DEFAULT_EFFORT = 'low';
@@ -92,20 +96,22 @@ export function createConsoleAdminTransportsAndRolesRoutes(ctx) {
         },
         consolePort: ctx.boundBridgePort,
         reverseWsUrl: `ws://127.0.0.1:${ctx.boundBridgePort}${ob.reversePath}`,
-        presets: ONEBOT_PRESETS,
+        presets: ONEBOT_PRESETS.filter((p) => !p.hiddenInOnebotOnboarding),
         modes: ONEBOT_MODES,
         health: ctx.onebotHealthSnapshot(),
         self: bot?.selfInfo || (ctx.selfUserId ? { user_id: ctx.selfUserId, nickname: ctx.selfDisplayName } : null),
         implementation: bot?.peerImplementation || null,
         agy: await (async () => {
           const ls = await api.refreshClientLsStatus({ force: false });
+          await api.refreshQuotaFallbackState?.({ force: false });
           const live = api.getLiveStatus?.() || {};
+          const fileAgyBin = String(readConfigObject(path.join(ROOT, 'config.json'))?.agy?.binaryPath ?? '').trim();
           const iso = resolveEffectiveBotAgyHome(cfg.agy || {}, { dataDir: ROOT });
           const targetHome = iso.effectiveHome || iso.defaultHome;
           const targetCreds = inspectBotAgyHomeCredentials(targetHome);
           const desktopCreds = inspectBotAgyHomeCredentials(os.homedir());
           const loginCommand = buildIsolatedAgyLoginCommand({
-            binaryPath: live.binaryPath || cfg.agy?.binaryPath || '',
+            binaryPath: live.binaryPath || fileAgyBin || cfg.agy?.binaryPath || '',
             botAgyHome: targetHome,
           });
           return {
@@ -114,7 +120,7 @@ export function createConsoleAdminTransportsAndRolesRoutes(ctx) {
             activeBackend: live.backend || 'client-ls',
             clientLsConnected: Boolean(ls.connected),
             clientLsAddress: ls.address || '',
-            binaryPath: cfg.agy?.binaryPath || '',
+            binaryPath: fileAgyBin,
             resolvedBinaryPath: live.binaryPath || '',
             binaryExists: Boolean(live.binaryExists),
             model: live.defaultModel || cfg.agy?.model || AGY_DEFAULT_MODEL,
@@ -123,6 +129,10 @@ export function createConsoleAdminTransportsAndRolesRoutes(ctx) {
             externalApi: api.getExternalApiConfig?.({ maskSecret: true }) || maskExternalApiConfig(cfg.agy?.externalApi),
             quotaFallbackActive: Boolean(live.quotaFallbackActive),
             quotaFallbackBackend: live.quotaFallbackBackend || '',
+            quotaFallbackReason: live.quotaFallbackReason || '',
+            quotaPercent: live.quotaPercent ?? null,
+            quotaThresholdPercent: live.quotaThresholdPercent ?? 0,
+            quotaSource: live.quotaSource || '',
             botAgyHomeEnabled: iso.enabled,
             botAgyHome: iso.effectiveHome,
             botAgyHomePath: iso.customPath,
@@ -357,21 +367,62 @@ export function createConsoleAdminTransportsAndRolesRoutes(ctx) {
       return true;
     }
 
+    const contactsCacheControls = () => ctx.getContactsCacheControls?.() || {
+      epoch: 0,
+      paused: { qq: { contacts: false, groups: false }, wechat: { contacts: false, groups: false } },
+    };
+    if (
+      (req.method === 'GET' && url.pathname === '/api/contacts/cache')
+      || (req.method === 'POST' && ['/api/contacts/cache/clear', '/api/contacts/cache/resume'].includes(url.pathname))
+    ) {
+      if (req.headers['x-agent-token'] !== undefined || req.headers['x-agent-call'] !== undefined) {
+        sendJson({ ok: false, error: '该接口仅控制台管理员可用' }, 403);
+        return true;
+      }
+      if (req.method === 'GET') {
+        sendJson({ ok: true, paused: contactsCacheControls().paused });
+        return true;
+      }
+      const { platform, scope } = (await readBody()) || {};
+      if (!['qq', 'wechat'].includes(platform) || !['contacts', 'groups', 'all'].includes(scope)) {
+        sendJson({ ok: false, error: '请选择有效的平台与清理范围' }, 400);
+        return true;
+      }
+      try {
+        const result = ctx.setContactsCachePaused(platform, scope, url.pathname.endsWith('/clear'));
+        sendJson({ ok: true, platform, scope, ...result });
+      } catch (error) {
+        log?.('控制台：无法保存联系人列表清理状态');
+        sendJson({ ok: false, error: '无法保存联系人列表清理状态' }, 500);
+      }
+      return true;
+    }
+
     if (req.method === 'GET' && url.pathname === '/api/onebot/contacts') {
+      const { paused, epoch } = contactsCacheControls();
       const qqAvailable = Boolean(bot.isConnected || cfg.onebot?.httpUrl);
       const wxAvailable = Boolean(ctx.wechatBot?.isConnected);
-      if (!qqAvailable && !wxAvailable) {
+      const whaleAvailable = Boolean(
+        ctx.whaleWechatAdapter
+        && (!paused.wechat.contacts || !paused.wechat.groups)
+        && (ctx.whaleWechatAdapter.isOnline?.() || ctx.whaleWechatAdapter.hasMappedContacts?.()),
+      );
+      if (!qqAvailable && !wxAvailable && !whaleAvailable) {
         sendJson({ ok: false, connected: false, error: 'QQ 与微信均尚未连接，请先完成第 2 步连接或启动微信通道后再拉取列表' });
         return true;
       }
       let groups = [];
       let friends = [];
       const [gRes, fRes, wxGRes, wxFRes] = await Promise.allSettled([
-        qqAvailable ? bot.getGroupList({ timeoutMs: 5000 }) : Promise.resolve(null),
-        qqAvailable ? bot.getFriendList({ timeoutMs: 5000 }) : Promise.resolve(null),
-        wxAvailable ? ctx.wechatBot.getGroupList({ timeoutMs: 5000 }) : Promise.resolve(null),
-        wxAvailable ? ctx.wechatBot.getFriendList({ timeoutMs: 5000 }) : Promise.resolve(null),
+        qqAvailable && !paused.qq.groups ? bot.getGroupList({ timeoutMs: 5000 }) : Promise.resolve(null),
+        qqAvailable && !paused.qq.contacts ? bot.getFriendList({ timeoutMs: 5000 }) : Promise.resolve(null),
+        wxAvailable && !paused.wechat.groups ? ctx.wechatBot.getGroupList({ timeoutMs: 5000 }) : Promise.resolve(null),
+        wxAvailable && !paused.wechat.contacts ? ctx.wechatBot.getFriendList({ timeoutMs: 5000 }) : Promise.resolve(null),
       ]);
+      if (epoch !== contactsCacheControls().epoch) {
+        sendJson({ ok: false, error: '联系人列表状态已变化，请重新拉取' }, 409);
+        return true;
+      }
       const seenGroupKeys = new Set();
       if (gRes.status === 'fulfilled' && Array.isArray(gRes.value)) {
         for (const g of gRes.value) {
@@ -402,6 +453,25 @@ export function createConsoleAdminTransportsAndRolesRoutes(ctx) {
           groups.push({
             group_id: gid,
             group_name: `[微信] ${String(g.group_name ?? '')}`.trim(),
+            member_count: Number(g.member_count) || 0,
+            platform: 'wechat',
+            contactKey: cKey,
+            sessionKey: makePlatformKey('wechat', 'group', gid),
+          });
+        }
+      }
+      if (whaleAvailable) {
+        for (const g of (paused.wechat.groups ? [] : (ctx.whaleWechatAdapter.listGroups?.() || []))) {
+          const gid = String(g.group_id ?? '').trim();
+          if (!gid) continue;
+          ctx.wechatEntityIds?.groups?.add(gid);
+          const cKey = contactCompositeKey('wechat', gid);
+          if (!cKey || seenGroupKeys.has(cKey)) continue;
+          seenGroupKeys.add(cKey);
+          const rawName = String(g.group_name ?? '').trim();
+          groups.push({
+            group_id: gid,
+            group_name: rawName.startsWith('[微信]') ? rawName : `[微信] ${rawName}`.trim(),
             member_count: Number(g.member_count) || 0,
             platform: 'wechat',
             contactKey: cKey,
@@ -452,19 +522,42 @@ export function createConsoleAdminTransportsAndRolesRoutes(ctx) {
           });
         }
       }
-      const anyFulfilled = [gRes, fRes, wxGRes, wxFRes].some((r) => r.status === 'fulfilled' && r.value !== null);
-      if (!anyFulfilled) {
+      if (whaleAvailable) {
+        for (const f of (paused.wechat.contacts ? [] : (ctx.whaleWechatAdapter.listFriends?.() || []))) {
+          const uid = String(f.user_id ?? '').trim();
+          if (!uid) continue;
+          ctx.wechatEntityIds?.friends?.add(uid);
+          const cKey = contactCompositeKey('wechat', uid);
+          if (!cKey || seenFriendKeys.has(cKey)) continue;
+          seenFriendKeys.add(cKey);
+          const rawNick = String(f.nickname ?? '').trim();
+          friends.push({
+            user_id: uid,
+            nickname: rawNick.startsWith('[微信]') ? rawNick : `[微信] ${rawNick}`.trim(),
+            remark: String(f.remark ?? ''),
+            wxid: String(f.wxid ?? ''),
+            rawId: String(f.rawId ?? ''),
+            platform: 'wechat',
+            contactKey: cKey,
+            sessionKey: makePlatformKey('wechat', 'private', uid),
+          });
+        }
+      }
+      const anyFulfilled = whaleAvailable || [gRes, fRes, wxGRes, wxFRes].some((r) => r.status === 'fulfilled' && r.value !== null);
+      const noEnabledLiveScopes = (!qqAvailable || (paused.qq.contacts && paused.qq.groups))
+        && (!wxAvailable || (paused.wechat.contacts && paused.wechat.groups));
+      if (!anyFulfilled && !noEnabledLiveScopes) {
         sendJson({
           ok: false,
-          connected: Boolean(bot.isConnected || ctx.wechatBot?.isConnected),
+          connected: Boolean(bot.isConnected || ctx.wechatBot?.isConnected || ctx.whaleWechatAdapter?.isOnline?.()),
           error: 'OneBot 协议端响应超时或鉴权未通过，请检查 Access Token 与连接状态',
         });
         return true;
       }
       if (anyFulfilled) {
         ctx.applyContactsSnapshot({
-          friends: (fRes.status === 'fulfilled' || wxFRes.status === 'fulfilled') ? friends : null,
-          groups: ((gRes.status === 'fulfilled' || wxGRes.status === 'fulfilled') && groups.length > 0) ? groups : null,
+          friends: (whaleAvailable || fRes.status === 'fulfilled' || wxFRes.status === 'fulfilled') ? friends : null,
+          groups: ((whaleAvailable || gRes.status === 'fulfilled' || wxGRes.status === 'fulfilled') && groups.length > 0) ? groups : null,
           persist: true,
         });
         ctx.memContactsCache.at = Date.now();
@@ -473,7 +566,8 @@ export function createConsoleAdminTransportsAndRolesRoutes(ctx) {
         ok: true,
         connected: true,
         qqConnected: Boolean(bot.isConnected),
-        wechatConnected: Boolean(ctx.wechatBot?.isConnected),
+        wechatConnected: Boolean(ctx.wechatBot?.isConnected || ctx.whaleWechatAdapter?.isOnline?.()),
+        whaleConnected: Boolean(ctx.whaleWechatAdapter?.isOnline?.()),
         self: bot.selfInfo || (ctx.selfUserId ? { user_id: ctx.selfUserId, nickname: ctx.selfDisplayName } : null),
         wechatSelf: ctx.wechatBot?.selfInfo || null,
         groups,
@@ -577,6 +671,75 @@ export function createConsoleAdminTransportsAndRolesRoutes(ctx) {
     }
 
     // ── 微信独立双通道管理 API（可与 QQ 同时登录在线） ────────────────────
+    const WX_SYSTEM_CHAT_NAMES = new Set([
+      '订阅号', '订阅号消息', '折叠的群聊', '折叠置顶聊天', '服务通知',
+      '微信支付', '微信团队', '腾讯新闻', '文件传输助手', '公众号',
+      '视频号', '看一看', '微信运动', '腾讯客服', '朋友圈',
+      '新朋友', '群通知', '微信游戏',
+    ]);
+    const readWechatDiscoveredChats = async ({ query = '', page = 1, paged = false } = {}) => {
+      const mapFile = path.join(String(ctx.STATE_DIR || path.join(ROOT, 'state')), 'wechat-id-map.json');
+      const pageSize = 50;
+      if (Object.values(contactsCacheControls().paused.wechat).every(Boolean)) {
+        return { discoveredChats: [], total: 0, page: 1, pageSize };
+      }
+      try {
+        const raw = JSON.parse(await fs.promises.readFile(mapFile, 'utf8'));
+        const paused = contactsCacheControls().paused.wechat;
+        const entries = raw?.entries && typeof raw.entries === 'object' ? raw.entries : {};
+        const out = [];
+        const seen = new Set();
+        for (const [scopedKey, item] of Object.entries(entries)) {
+          if (!item || typeof item !== 'object') continue;
+          const id = Number(item.id);
+          if (!Number.isSafeInteger(id) || id <= 0) continue;
+          const name = String(item.name || item.key || '').trim();
+          if (!name || WX_SYSTEM_CHAT_NAMES.has(name)) continue;
+          const isGroup = item.is_group === true || String(scopedKey).startsWith('g:');
+          if (paused[isGroup ? 'groups' : 'contacts']) continue;
+          const sessionKey = String(item.sessionKey || (isGroup ? `wechat:group:${id}` : `wechat:private:${id}`));
+          if (seen.has(sessionKey)) continue;
+          seen.add(sessionKey);
+          const idStr = String(id);
+          const itemWxid = String(item.wxid || item.key || '').trim().toLowerCase();
+          const itemWechatId = String(item.wechatId || '').trim().toLowerCase();
+          if (query && ![idStr, name.toLowerCase(), itemWxid, itemWechatId, String(item.remark || '').toLowerCase()].some(v => v.includes(query))) continue;
+          out.push({ id: idStr, sessionKey, name, isGroup });
+        }
+        out.sort((a, b) => Number(b.isGroup) - Number(a.isGroup) || a.name.localeCompare(b.name, 'zh-CN'));
+        const total = out.length;
+        page = Math.max(1, Math.min(page, Math.ceil(total / pageSize)));
+        const rows = paged ? out.slice((page - 1) * pageSize, page * pageSize) : out;
+        // Resolve identity from this same snapshot. Real message authorization still
+        // resolves current identity normally; the snapshot is only for UI labels.
+        const ownerWx = typeof ctx.resolveOwnerWechatUid === 'function'
+          ? String(ctx.resolveOwnerWechatUid(entries) || '').trim()
+          : '';
+        const ownerSnapshot = { ownerWechatUid: ownerWx };
+        const discoveredChats = rows.map(row => {
+          const whitelisted = typeof ctx.allowed === 'function'
+            ? Boolean(ctx.allowed(row.isGroup ? 'group' : 'private', row.id, cfg, 'wechat', ownerSnapshot))
+            : false;
+          // Use resolved identity, not ambiguous raw names; deny still wins.
+          return { ...row, whitelisted, isOwner: !row.isGroup && row.id === ownerWx };
+        });
+        return { discoveredChats, total, page, pageSize };
+      } catch {
+        return { discoveredChats: [], total: 0, page: 1, pageSize };
+      }
+    };
+
+    if (req.method === 'GET' && url.pathname === '/api/wechat/discovered-chats') {
+      if (req.headers['x-agent-token'] || req.headers['x-agent-call'] !== undefined) {
+        sendJson({ ok: false, error: '该接口仅控制台管理员可用' }, 403);
+        return true;
+      }
+      const query = String(url.searchParams.get('q') || '').trim().toLowerCase().slice(0, 120);
+      const page = Math.min(Number.MAX_SAFE_INTEGER, Math.max(1, Math.trunc(Number(url.searchParams.get('page'))) || 1));
+      sendJson({ ok: true, ...await readWechatDiscoveredChats({ query, page, paged: true }) });
+      return true;
+    }
+
     if (req.method === 'GET' && url.pathname === '/api/wechat/status') {
       if (req.headers['x-agent-token'] || req.headers['x-agent-call'] !== undefined) {
         sendJson({ ok: false, error: '该接口仅控制台管理员可用' }, 403);
@@ -604,13 +767,21 @@ export function createConsoleAdminTransportsAndRolesRoutes(ctx) {
         });
       }
       const snap = ctx.wechatHealthSnapshot ? ctx.wechatHealthSnapshot() : { connected: false };
+      const rawWxCfg = ctx.normalizeWechatConfig ? ctx.normalizeWechatConfig(cfg.wechat ?? {}) : (cfg.wechat || {});
+      const safeWxCfg = { ...rawWxCfg, whaleWebhook: maskWhaleWebhookConfig(rawWxCfg.whaleWebhook) };
+      const consolePort = Number(ctx.boundBridgePort) || Number(cfg.consolePort) || 3120;
       sendJson({
         ok: true,
-        config: ctx.normalizeWechatConfig ? ctx.normalizeWechatConfig(cfg.wechat ?? {}) : (cfg.wechat || {}),
+        config: safeWxCfg,
         health: snap,
+        whale: ctx.whaleWechatAdapter ? {
+          ...ctx.whaleWechatAdapter.getStatus({ consolePort }),
+          ...(ctx.whaleWechatAdapter.launcher ? { logs: ctx.whaleWechatAdapter.launcher.getLogs(100) } : {}),
+        } : null,
         status: ctx.wechatLauncher ? ctx.wechatLauncher.getStatus() : { running: false, pid: null, logCount: 0 },
         logs: ctx.wechatLauncher ? ctx.wechatLauncher.getLogs(120) : [],
         env: envInfo,
+        discoveredChats: url.searchParams.get('includeContacts') === '1' ? (await readWechatDiscoveredChats()).discoveredChats : [],
       });
       return true;
     }
@@ -622,6 +793,8 @@ export function createConsoleAdminTransportsAndRolesRoutes(ctx) {
       }
       const body = await readBody();
       const incoming = (body && typeof body.config === 'object' && body.config) ? body.config : body;
+      const prevSelfName = String(cfg.wechat?.selfName || '');
+      const prevWatch = String(cfg.wechat?.watch || '');
       const next = ctx.normalizeWechatConfig
         ? ctx.normalizeWechatConfig(incoming, cfg.wechat ?? {})
         : { ...(cfg.wechat || {}), ...incoming };
@@ -640,12 +813,28 @@ export function createConsoleAdminTransportsAndRolesRoutes(ctx) {
           });
         } catch {}
       }
-      log(`控制台：已更新微信双端通道配置 (enabled=${next.enabled}, autoStart=${next.autoStart}, selfName=${next.selfName})`);
+      let restarted = false;
+      const wasRunning = Boolean(ctx.wechatLauncher?.getStatus?.()?.running);
+      if (wasRunning && next.enabled === false) {
+        try { await ctx.wechatLauncher.stop(); } catch {}
+      } else if (wasRunning && next.enabled !== false && (String(next.selfName || '') !== prevSelfName || String(next.watch || '') !== prevWatch)) {
+        try {
+          await ctx.wechatLauncher.restart();
+          restarted = true;
+        } catch {}
+      }
+      log(`控制台：已更新微信双端通道配置 (enabled=${next.enabled}, autoStart=${next.autoStart}, selfName=${next.selfName}, restarted=${restarted})`);
+      const safeNextCfg = { ...next, whaleWebhook: maskWhaleWebhookConfig(next.whaleWebhook) };
+      const consolePort = Number(ctx.boundBridgePort) || Number(cfg.consolePort) || 3120;
       sendJson({
         ok: true,
-        config: next,
+        restarted,
+        config: safeNextCfg,
         health: ctx.wechatHealthSnapshot ? ctx.wechatHealthSnapshot() : { connected: false },
+        whale: ctx.whaleWechatAdapter ? ctx.whaleWechatAdapter.getStatus({ consolePort }) : null,
         status: ctx.wechatLauncher ? ctx.wechatLauncher.getStatus() : { running: false },
+        logs: ctx.wechatLauncher ? ctx.wechatLauncher.getLogs(120) : [],
+        discoveredChats: url.searchParams.get('includeContacts') === '1' ? (await readWechatDiscoveredChats()).discoveredChats : [],
       });
       return true;
     }
@@ -681,13 +870,19 @@ export function createConsoleAdminTransportsAndRolesRoutes(ctx) {
           sendJson({ ok: false, error: `未知微信通道动作: ${action}` }, 400);
           return true;
         }
+        const rawActCfg = ctx.normalizeWechatConfig ? ctx.normalizeWechatConfig(cfg.wechat ?? {}) : (cfg.wechat || {});
+        const safeActCfg = { ...rawActCfg, whaleWebhook: maskWhaleWebhookConfig(rawActCfg.whaleWebhook) };
+        const consolePort = Number(ctx.boundBridgePort) || Number(cfg.consolePort) || 3120;
         sendJson({
           ok: true,
           action,
           ...(res && typeof res === 'object' ? res : {}),
+          config: safeActCfg,
           health: ctx.wechatHealthSnapshot ? ctx.wechatHealthSnapshot() : { connected: false },
+          whale: ctx.whaleWechatAdapter ? ctx.whaleWechatAdapter.getStatus({ consolePort }) : null,
           status: ctx.wechatLauncher.getStatus(),
           logs: ctx.wechatLauncher.getLogs(120),
+          discoveredChats: url.searchParams.get('includeContacts') === '1' ? (await readWechatDiscoveredChats()).discoveredChats : [],
         });
       } catch (err) {
         sendJson({ ok: false, error: err?.message ?? String(err) }, 400, { safeError: true });
@@ -772,8 +967,17 @@ export function createConsoleAdminTransportsAndRolesRoutes(ctx) {
         return true;
       }
       const body = await readBody();
-      const rawBin = body.binaryPath !== undefined ? String(body.binaryPath ?? '').trim() : String(cfg.agy?.binaryPath ?? '').trim();
-      const binCheck = validateSafeAgyBinaryPath(rawBin, { checkExists: Boolean(rawBin && /[\\/]/.test(rawBin)) });
+      const validModes = AGY_BACKEND_MODES;
+      const prevBackendMode = api.backendMode || cfg.agy?.backendMode || 'auto';
+      const nextBackendMode = validModes.includes(String(body.backendMode || '').trim())
+        ? String(body.backendMode).trim()
+        : prevBackendMode;
+      const configFile = path.join(ROOT, 'config.json');
+      const file = readConfigObject(configFile);
+      const savedFileBin = String(file.agy?.binaryPath ?? '').trim();
+      const rawBin = body.binaryPath !== undefined ? String(body.binaryPath ?? '').trim() : savedFileBin;
+      const requiresExistingBin = nextBackendMode === 'agy-cli' && Boolean(rawBin && /[\\/]/.test(rawBin));
+      const binCheck = validateSafeAgyBinaryPath(rawBin, { checkExists: requiresExistingBin });
       if (!binCheck.ok) {
         sendJson({ ok: false, error: binCheck.error }, 400);
         return true;
@@ -803,11 +1007,6 @@ export function createConsoleAdminTransportsAndRolesRoutes(ctx) {
       const normalizedCustomPath = (homeCheck.value && homeCheck.value !== defaultIsoHome) ? rawCustomHome : '';
       const effectiveBotHome = nextIsoEnabled ? (homeCheck.value || defaultIsoHome) : '';
 
-      const validModes = AGY_BACKEND_MODES;
-      const prevBackendMode = api.backendMode || cfg.agy?.backendMode || 'auto';
-      const nextBackendMode = validModes.includes(String(body.backendMode || '').trim())
-        ? String(body.backendMode).trim()
-        : prevBackendMode;
       const prevExtCfg = api.getExternalApiConfig?.({ maskSecret: false })
         || normalizeExternalApiConfig(cfg.agy?.externalApi);
       const nextExtCfg = (body.externalApi && typeof body.externalApi === 'object' && !Array.isArray(body.externalApi))
@@ -816,8 +1015,6 @@ export function createConsoleAdminTransportsAndRolesRoutes(ctx) {
       if (nextExtCfg.openaiApiKey) ctx.rememberProtectedCredential?.(nextExtCfg.openaiApiKey);
       if (nextExtCfg.geminiApiKey) ctx.rememberProtectedCredential?.(nextExtCfg.geminiApiKey);
       const resolvedBin = ctx.safeResolveAgyBinary(rawBin);
-      const configFile = path.join(ROOT, 'config.json');
-      const file = readConfigObject(configFile);
       const nextAgy = {
         ...(file.agy ?? {}),
         backendMode: nextBackendMode,
@@ -893,6 +1090,7 @@ export function createConsoleAdminTransportsAndRolesRoutes(ctx) {
       }
 
       const ls = await api.refreshClientLsStatus({ force: true });
+      await api.refreshQuotaFallbackState?.({ force: true });
       await ctx.checkDsh();
       const live = api.getLiveStatus?.() || {};
       const targetHomeForStatus = effectiveBotHome || defaultIsoHome;
@@ -902,14 +1100,14 @@ export function createConsoleAdminTransportsAndRolesRoutes(ctx) {
         binaryPath: resolvedBin || rawBin || '',
         botAgyHome: targetHomeForStatus,
       });
-      log(`控制台：已更新 AI 推理引擎 -> mode=${nextBackendMode}, active=${live.backend}, isolatedHome=${nextIsoEnabled ? 'on' : 'off'}, clientLs=${ls.connected ? ls.address : 'offline'}, cli=${live.binaryExists ? 'ready' : 'missing'}`);
+      log(`控制台：已更新 AI 推理引擎 -> mode=${nextBackendMode}, active=${live.backend}, isolatedHome=${nextIsoEnabled ? 'on' : 'off'}, clientLs=${ls.connected ? ls.address : 'offline'}, cli=${live.binaryExists ? 'ready' : 'missing'}, quota=${live.quotaPercent ?? 'n/a'}%/${live.quotaThresholdPercent ?? 0}%`);
       sendJson({
         ok: true,
         backendMode: nextBackendMode,
         activeBackend: live.backend,
         clientLsConnected: Boolean(ls.connected),
         clientLsAddress: ls.address || '',
-        binaryPath: resolvedBin,
+        binaryPath: rawBin,
         resolvedBinaryPath: live.binaryPath || resolvedBin,
         configuredPath: rawBin,
         binaryExists: Boolean(live.binaryExists),
@@ -917,6 +1115,10 @@ export function createConsoleAdminTransportsAndRolesRoutes(ctx) {
         externalApi: maskExternalApiConfig(nextExtCfg),
         quotaFallbackActive: Boolean(live.quotaFallbackActive),
         quotaFallbackBackend: live.quotaFallbackBackend || '',
+        quotaFallbackReason: live.quotaFallbackReason || '',
+        quotaPercent: live.quotaPercent ?? null,
+        quotaThresholdPercent: live.quotaThresholdPercent ?? 0,
+        quotaSource: live.quotaSource || '',
         botAgyHomeEnabled: nextIsoEnabled,
         botAgyHome: effectiveBotHome,
         botAgyHomePath: normalizedCustomPath,
@@ -940,7 +1142,7 @@ export function createConsoleAdminTransportsAndRolesRoutes(ctx) {
       return true;
     }
 
-    if (req.method === 'POST' && url.pathname === '/api/agy/external-test') {
+    if (req.method === 'POST' && (url.pathname === '/api/agy/external-test' || url.pathname === '/api/agy/external-models')) {
       if (req.headers['x-agent-token'] || req.headers['x-agent-call'] !== undefined) {
         sendJson({ ok: false, error: '该接口仅控制台管理员可用' }, 403);
         return true;
@@ -955,6 +1157,12 @@ export function createConsoleAdminTransportsAndRolesRoutes(ctx) {
       const rawProv = String(body?.provider || draftSrc?.provider || (api.backendMode === 'gemini-api' ? 'gemini-api' : 'openai-compat')).trim();
       const provider = rawProv === 'gemini-api' ? 'gemini-api' : 'openai-compat';
       const fetchFn = ctx.proxyAwareFetch || ctx.fetchImpl || fetch;
+      // 只读模型目录，不依赖旧模型可用，也不发起计费的对话请求。
+      if (url.pathname === '/api/agy/external-models' || (body?.modelsOnly === true && provider === 'openai-compat')) {
+        const result = await probeExternalChatModels(mergedExt, provider, { fetchImpl: fetchFn, timeoutMs: 6000 });
+        sendJson({ ok: result.probed, models: result.probed ? result.models : [] }, 200);
+        return true;
+      }
       const testRes = await testExternalChatConnectivity(mergedExt, provider, {
         fetchImpl: fetchFn,
         timeoutMs: 15_000,
@@ -1224,11 +1432,17 @@ export function createConsoleAdminTransportsAndRolesRoutes(ctx) {
       try { name = ctx.validateRoleName(url.searchParams.get('name')); } catch (error) { sendJson({ ok: false, error: error.message }, 400); return true; }
       if (!fs.existsSync(ctx.roleFilePath(name))) { sendJson({ ok: false, error: `人格「${name}」不存在` }, 404); return true; }
       const content = ctx.readRoleContent(name);
+      const meta = extractRoleMetadata(content, name);
+      const stateDir = ctx.STATE_DIR || (ctx.ROLE_SNAPSHOTS_DIR ? path.dirname(ctx.ROLE_SNAPSHOTS_DIR) : '');
+      const hasAvatar = Boolean(meta.avatar && stateDir && fs.existsSync(path.join(stateDir, 'role-avatars', meta.avatar)));
       sendJson({
         ok: true,
         name,
         content,
-        chars: content.length,
+        sha256: computeRoleContentSha256(content),
+        meta: { ...meta, body: undefined, hasAvatar },
+        chars: meta.body.length,
+        rawChars: content.length,
         bytes: Buffer.byteLength(content, 'utf8'),
         warnings: ctx.roleWarnings(content),
         limits: { injectMaxChars: ctx.roleInjectMaxChars },
@@ -1253,6 +1467,10 @@ export function createConsoleAdminTransportsAndRolesRoutes(ctx) {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/roles/create') {
+      if (req.headers['x-agent-token'] || req.headers['x-agent-call'] !== undefined) {
+        sendJson({ ok: false, error: '该接口仅控制台管理员可用' }, 403);
+        return true;
+      }
       const body = await readBody();
       let name; let content;
       try { name = ctx.validateRoleName(body.name); content = ctx.validateRoleContent(body.content); }
@@ -1260,25 +1478,51 @@ export function createConsoleAdminTransportsAndRolesRoutes(ctx) {
       if (fs.existsSync(ctx.roleFilePath(name))) { sendJson({ ok: false, error: `人格「${name}」已存在` }, 400); return true; }
       ctx.writeRoleContent(name, content);
       log(`控制台：创建人格「${name}」（${content.length} 字符）`);
-      sendJson({ ok: true, role: name, warnings: ctx.roleWarnings(content) });
+      sendJson({ ok: true, role: name, sha256: computeRoleContentSha256(content), warnings: ctx.roleWarnings(content) });
       return true;
     }
 
-    if (req.method === 'POST' && url.pathname === '/api/roles/update') {
+    if (req.method === 'POST' && (url.pathname === '/api/roles/update' || url.pathname === '/api/roles')) {
+      if (req.headers['x-agent-token'] || req.headers['x-agent-call'] !== undefined) {
+        sendJson({ ok: false, error: '该接口仅控制台管理员可用' }, 403);
+        return true;
+      }
       const body = await readBody();
       let name; let content;
       try { name = ctx.validateRoleName(body.name); content = ctx.validateRoleContent(body.content); }
       catch (error) { sendJson({ ok: false, error: error.message }, 400); return true; }
-      if (!fs.existsSync(ctx.roleFilePath(name))) { sendJson({ ok: false, error: `人格「${name}」不存在` }, 404); return true; }
-      try {
+      const existsOnDisk = fs.existsSync(ctx.roleFilePath(name));
+      if (!existsOnDisk && url.pathname === '/api/roles/update') {
+        sendJson({ ok: false, error: `人格「${name}」不存在` }, 404);
+        return true;
+      }
+      if (existsOnDisk) {
         const prevContent = ctx.readRoleContent(name);
-        if (prevContent !== content) {
-          saveRoleSnapshot(ctx.ROLE_SNAPSHOTS_DIR, name, prevContent, { reason: 'before_update' });
+        const currentSha256 = computeRoleContentSha256(prevContent);
+        const expectedSha256 = String(body.expectedSha256 || '').trim().toLowerCase();
+        if (expectedSha256 && expectedSha256 !== currentSha256 && body.forceOverwrite !== true) {
+          sendJson({
+            ok: false,
+            conflict: true,
+            code: 'ERR_ROLE_SHA256_MISMATCH',
+            currentSha256,
+            error: '该角色卡已在外部（CLI 或其他窗口）被修改，请先重新载入最新版，或选择备份磁盘版并强制保存',
+          }, 409);
+          return true;
         }
-      } catch {}
+        try {
+          if (prevContent !== content) {
+            const snapReason = (expectedSha256 && expectedSha256 !== currentSha256)
+              ? 'before_force_overwrite'
+              : String(body.reason || 'before_update');
+            saveRoleSnapshot(ctx.ROLE_SNAPSHOTS_DIR, name, prevContent, { reason: snapReason });
+          }
+        } catch {}
+      }
       ctx.writeRoleContent(name, content);
-      log(`控制台：更新人格「${name}」（${content.length} 字符）`);
-      sendJson({ ok: true, role: name, chars: content.length, warnings: ctx.roleWarnings(content) });
+      const nextSha256 = computeRoleContentSha256(content);
+      log(`控制台：${existsOnDisk ? '更新' : '导入创建'}人格「${name}」（${content.length} 字符）`);
+      sendJson({ ok: true, role: name, created: !existsOnDisk, chars: content.length, sha256: nextSha256, warnings: ctx.roleWarnings(content) });
       return true;
     }
 
@@ -1339,6 +1583,25 @@ export function createConsoleAdminTransportsAndRolesRoutes(ctx) {
       return true;
     }
 
+    if (req.method === 'GET' && url.pathname === '/api/roles/snapshot-content') {
+      if (req.headers['x-agent-token'] || req.headers['x-agent-call'] !== undefined) {
+        sendJson({ ok: false, error: '该接口仅控制台管理员可用' }, 403);
+        return true;
+      }
+      let name;
+      try { name = ctx.validateRoleName(url.searchParams.get('name')); } catch (error) { sendJson({ ok: false, error: error.message }, 400); return true; }
+      const snapshotId = String(url.searchParams.get('snapshotId') || url.searchParams.get('id') || '').trim();
+      const snap = readRoleSnapshot(ctx.ROLE_SNAPSHOTS_DIR, name, snapshotId);
+      if (!snap) { sendJson({ ok: false, error: '找不到指定的人设历史快照' }, 404); return true; }
+      sendJson({
+        ok: true,
+        name,
+        snapshot: snap,
+        sha256: computeRoleContentSha256(snap.content),
+      });
+      return true;
+    }
+
     if (req.method === 'POST' && url.pathname === '/api/roles/rollback') {
       const body = await readBody();
       let name;
@@ -1346,22 +1609,27 @@ export function createConsoleAdminTransportsAndRolesRoutes(ctx) {
       const snapshotId = String(body.snapshotId ?? '').trim();
       const snap = readRoleSnapshot(ctx.ROLE_SNAPSHOTS_DIR, name, snapshotId);
       if (!snap) { sendJson({ ok: false, error: '找不到指定的人设历史快照' }, 404); return true; }
+      let curr = '';
       if (fs.existsSync(ctx.roleFilePath(name))) {
         try {
-          const curr = ctx.readRoleContent(name);
+          curr = ctx.readRoleContent(name);
           if (curr !== snap.content) {
             saveRoleSnapshot(ctx.ROLE_SNAPSHOTS_DIR, name, curr, { reason: 'before_rollback' });
           }
         } catch {}
       }
-      ctx.writeRoleContent(name, snap.content);
+      const restoredDoc = (curr && body?.keepAvatar !== false)
+        ? mergeSnapshotKeepingCurrentAvatar(snap.content, curr)
+        : snap.content;
+      ctx.writeRoleContent(name, restoredDoc);
       log(`控制台：人设「${name}」已回滚至快照 ${snapshotId}`);
       sendJson({
         ok: true,
         name,
-        content: snap.content,
-        chars: snap.content.length,
-        warnings: ctx.roleWarnings(snap.content),
+        content: restoredDoc,
+        sha256: computeRoleContentSha256(restoredDoc),
+        chars: restoredDoc.length,
+        warnings: ctx.roleWarnings(restoredDoc),
         snapshots: listRoleSnapshots(ctx.ROLE_SNAPSHOTS_DIR, name),
       });
       return true;

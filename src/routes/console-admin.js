@@ -1,4 +1,7 @@
 import { createConsoleAdminTransportsAndRolesRoutes } from './console-admin-transports-and-roles.js';
+import { createSoulMarketRoutes } from './soul-market-routes.js';
+import { createSoulMarketManager } from '../soul-market.js';
+import { parseRoleFrontmatter, ROLE_FRONTMATTER_FIELD_ORDER, serializeRoleFrontmatter } from '../role-card.js';
 /**
  * 控制台管理、OneBot 接入、人格/预设/黑话管理、白名单、安全设置与工作区控制路由 (src/routes/console-admin.js)
  */
@@ -30,6 +33,7 @@ import {
   normalizeWallpaperPrefs,
 } from '../wallpaper-engine.js';
 import { createWallpaperRoutes } from './wallpaper-routes.js';
+import { normalizeFfmpegPathInput, resetFfmpegProbeCache } from '../voice-core.js';
 import {
   AGY_BACKEND_MODES,
   buildIsolatedAgyLoginCommand,
@@ -50,7 +54,8 @@ import {
   probeExternalChatModels,
   testExternalChatConnectivity,
 } from '../external-chat-backend.js';
-import { resolveNodeRuntimeExecutable } from '../runtime-paths.js';
+import { CODE_ROOT, resolveNodeRuntimeExecutable } from '../runtime-paths.js';
+import { PROCESS_BOOT_ID, readLiveSidecarGuardian, spawnReplacementBridgeDetached } from '../bridge-lifecycle.js';
 import { normalizeBiliConfig } from '../bili-client.js';
 import { getBeijingParts } from '../agy-daily-schedule.js';
 import { normalizeCompanionConfig } from '../companion-state.js';
@@ -71,31 +76,25 @@ import {
 import { manualDirCommand } from '../state-acl.mjs';
 import { SENSITIVE_RE } from '../sensitive.js';
 import { evaluateReplyGuard } from '../v2-hybrid-speedup.js';
-import { createSlangEntry, normalizeSlangScope, SLANG_STATUS } from '../slang-learner.js';
+import { createSlangAdminRoutes } from './slang-admin-routes.js';
 import { filterRealFriends } from '../contacts-filter.js';
 import { sendImageFile } from './image-response.js';
 
 const AGY_DEFAULT_MODEL = DEFAULT_AGY_MODEL;
 const AGY_DEFAULT_EFFORT = 'low';
 
-const MAX_UI_CUSTOM_BG_BYTES = 8 * 1024 * 1024;
-const UI_CUSTOM_BG_TYPES = Object.freeze([
-  { ext: 'png', mime: 'image/png' },
-  { ext: 'jpg', mime: 'image/jpeg' },
-  { ext: 'webp', mime: 'image/webp' },
-  { ext: 'gif', mime: 'image/gif' },
-]);
-const DEFAULT_UI_PREFS = Object.freeze({
-  styleMode: 'liquid',
-  theme: 'light',
-  blur: 0,
-  scrim: 28,
-  cardOpacity: 62,
-  frostedBlur: 20,
-  simpleCardOpacity: 92,
-  fit: 'cover',
-  fileName: '',
-});
+import {
+  MAX_UI_CUSTOM_BG_BYTES,
+  UI_CUSTOM_BG_TYPES,
+  DEFAULT_UI_PREFS,
+  DEFAULT_UI_SIDEBAR,
+  normalizeUiOptics,
+  normalizeUiSidebar,
+  normalizeUiPrefs,
+  sniffUiBgMagic,
+  findPersistedUiBgFile,
+  atomicWriteBinaryFile,
+} from './console-admin-ui-prefs.js';
 const DEFAULT_UI_OPTICS = Object.freeze({
   refract: 1.20,
   disp: 0.32,
@@ -103,248 +102,10 @@ const DEFAULT_UI_OPTICS = Object.freeze({
   svgScale: 22,
   curvature: 1.00,
   vibrancy: 1.35,
+  frost: 8,
+  cardOpacity: 64,
 });
-
-function clampRoundedNumber(raw, min, max, fallback) {
-  const n = Number(raw);
-  if (!Number.isFinite(n)) return fallback;
-  return Math.min(max, Math.max(min, Math.round(n)));
-}
-
-function clampFloatNumber(raw, min, max, digits, fallback) {
-  const n = Number(raw);
-  if (!Number.isFinite(n)) return fallback;
-  const clamped = Math.min(max, Math.max(min, n));
-  const factor = Math.pow(10, digits);
-  return Math.round(clamped * factor) / factor;
-}
-
-function normalizeUiOptics(input = {}, base = DEFAULT_UI_OPTICS) {
-  const src = (input && typeof input === 'object' && !Array.isArray(input)) ? input : {};
-  const fb = (base && typeof base === 'object' && !Array.isArray(base)) ? base : DEFAULT_UI_OPTICS;
-  return {
-    refract: clampFloatNumber(src.refract, 0, 2.2, 2, clampFloatNumber(fb.refract, 0, 2.2, 2, DEFAULT_UI_OPTICS.refract)),
-    disp: clampFloatNumber(src.disp, 0, 1.0, 2, clampFloatNumber(fb.disp, 0, 1.0, 2, DEFAULT_UI_OPTICS.disp)),
-    rim: clampFloatNumber(src.rim, 0.2, 1.5, 2, clampFloatNumber(fb.rim, 0.2, 1.5, 2, DEFAULT_UI_OPTICS.rim)),
-    svgScale: clampRoundedNumber(src.svgScale, 0, 48, clampRoundedNumber(fb.svgScale, 0, 48, DEFAULT_UI_OPTICS.svgScale)),
-    curvature: clampFloatNumber(src.curvature, 0.4, 1.8, 2, clampFloatNumber(fb.curvature, 0.4, 1.8, 2, DEFAULT_UI_OPTICS.curvature)),
-    vibrancy: clampFloatNumber(src.vibrancy, 0.8, 2.2, 2, clampFloatNumber(fb.vibrancy, 0.8, 2.2, 2, DEFAULT_UI_OPTICS.vibrancy)),
-  };
-}
-
-const VALID_UI_SIDEBAR_MODULES = Object.freeze(['daily', 'behavior', 'channels', 'ops']);
-export const DEFAULT_UI_SIDEBAR = Object.freeze({
-  mode: 'list',
-  activeDrawerModule: 'daily',
-  hiddenPluginsCollapsed: true,
-  orderByModule: Object.freeze({}),
-  expandedByModule: Object.freeze({}),
-  hiddenPlugins: Object.freeze([]),
-});
-
-function sanitizeUiSidebarOrderMap(rawMap, fallbackMap) {
-  const out = {};
-  const seed = (fallbackMap && typeof fallbackMap === 'object' && !Array.isArray(fallbackMap)) ? fallbackMap : {};
-  for (const mod of VALID_UI_SIDEBAR_MODULES) {
-    if (!Array.isArray(seed[mod])) continue;
-    const cleanSeed = [];
-    const seenSeed = new Set();
-    for (const item of seed[mod]) {
-      const s = typeof item === 'string' ? item.trim() : '';
-      if (!s || !/^[a-zA-Z0-9:_-]{1,64}$/.test(s) || seenSeed.has(s)) continue;
-      seenSeed.add(s);
-      cleanSeed.push(s);
-      if (cleanSeed.length >= 48) break;
-    }
-    if (cleanSeed.length) out[mod] = cleanSeed;
-  }
-  if (!rawMap || typeof rawMap !== 'object' || Array.isArray(rawMap)) return out;
-  for (const mod of VALID_UI_SIDEBAR_MODULES) {
-    if (!Object.hasOwn(rawMap, mod)) continue;
-    const arr = rawMap[mod];
-    if (!Array.isArray(arr)) {
-      delete out[mod];
-      continue;
-    }
-    const clean = [];
-    const seen = new Set();
-    for (const item of arr) {
-      const s = typeof item === 'string' ? item.trim() : '';
-      if (!s || !/^[a-zA-Z0-9:_-]{1,64}$/.test(s) || seen.has(s)) continue;
-      seen.add(s);
-      clean.push(s);
-      if (clean.length >= 48) break;
-    }
-    if (clean.length) out[mod] = clean;
-    else delete out[mod];
-  }
-  return out;
-}
-
-function sanitizeUiSidebarExpandedMap(rawMap, fallbackMap) {
-  const out = {};
-  const seed = (fallbackMap && typeof fallbackMap === 'object' && !Array.isArray(fallbackMap)) ? fallbackMap : {};
-  for (const mod of VALID_UI_SIDEBAR_MODULES) {
-    if (typeof seed[mod] === 'boolean') out[mod] = seed[mod];
-  }
-  if (!rawMap || typeof rawMap !== 'object' || Array.isArray(rawMap)) return out;
-  for (const mod of VALID_UI_SIDEBAR_MODULES) {
-    if (!Object.hasOwn(rawMap, mod)) continue;
-    if (typeof rawMap[mod] === 'boolean') out[mod] = rawMap[mod];
-    else if (rawMap[mod] === null) delete out[mod];
-  }
-  return out;
-}
-
-function sanitizeUiHiddenPlugins(rawArr, fallbackArr) {
-  const source = Array.isArray(rawArr) ? rawArr : (Array.isArray(fallbackArr) ? fallbackArr : []);
-  const out = [];
-  const seen = new Set();
-  for (const item of source) {
-    const s = typeof item === 'string' ? item.trim() : '';
-    if (!s || !/^[a-z0-9][a-z0-9_-]{0,63}$/i.test(s) || seen.has(s)) continue;
-    seen.add(s);
-    out.push(s);
-    if (out.length >= 64) break;
-  }
-  return out;
-}
-
-export function normalizeUiSidebar(input = {}, base = DEFAULT_UI_SIDEBAR) {
-  const src = (input && typeof input === 'object' && !Array.isArray(input)) ? input : {};
-  const fb = (base && typeof base === 'object' && !Array.isArray(base)) ? base : DEFAULT_UI_SIDEBAR;
-  const rawMode = typeof src.mode === 'string' ? src.mode.trim().toLowerCase() : '';
-  const fbMode = fb.mode === 'drawer' ? 'drawer' : 'list';
-  const mode = rawMode === 'drawer' ? 'drawer' : (rawMode === 'list' ? 'list' : fbMode);
-  const rawMod = typeof src.activeDrawerModule === 'string' ? src.activeDrawerModule.trim().toLowerCase() : '';
-  const fbMod = VALID_UI_SIDEBAR_MODULES.includes(fb.activeDrawerModule) ? fb.activeDrawerModule : 'daily';
-  const activeDrawerModule = VALID_UI_SIDEBAR_MODULES.includes(rawMod) ? rawMod : fbMod;
-  const hiddenPluginsCollapsed = typeof src.hiddenPluginsCollapsed === 'boolean'
-    ? src.hiddenPluginsCollapsed
-    : (typeof fb.hiddenPluginsCollapsed === 'boolean' ? fb.hiddenPluginsCollapsed : true);
-  return {
-    mode,
-    activeDrawerModule,
-    hiddenPluginsCollapsed,
-    orderByModule: sanitizeUiSidebarOrderMap(src.orderByModule, fb.orderByModule),
-    expandedByModule: sanitizeUiSidebarExpandedMap(src.expandedByModule, fb.expandedByModule),
-    hiddenPlugins: sanitizeUiHiddenPlugins(src.hiddenPlugins, fb.hiddenPlugins),
-  };
-}
-
-function normalizeUiPrefs(input = {}, base = DEFAULT_UI_PREFS) {
-  const src = (input && typeof input === 'object' && !Array.isArray(input)) ? input : {};
-  const fallback = (base && typeof base === 'object' && !Array.isArray(base)) ? base : DEFAULT_UI_PREFS;
-
-  let styleMode = fallback.styleMode || 'liquid';
-  const rawStyle = typeof src.styleMode === 'string' ? src.styleMode.trim().toLowerCase() : '';
-  if (rawStyle === 'liquid' || rawStyle === 'frosted' || rawStyle === 'simple') {
-    styleMode = rawStyle;
-  } else if (typeof src.themeVariant === 'string') {
-    const tv = src.themeVariant.trim().toLowerCase();
-    if (tv === 'google-frosted-dark' || tv === 'google-frosted-light') styleMode = 'frosted';
-    else if (tv === 'google-dark' || tv === 'google-light') styleMode = 'simple';
-  }
-
-  let theme = fallback.theme === 'dark' ? 'dark' : 'light';
-  const rawTheme = typeof src.theme === 'string' ? src.theme.trim().toLowerCase() : '';
-  if (rawTheme === 'light' || rawTheme === 'google-light' || rawTheme === 'google-frosted-light') {
-    theme = 'light';
-  } else if (rawTheme === 'dark' || rawTheme === 'google-dark' || rawTheme === 'google-frosted-dark') {
-    theme = 'dark';
-  }
-
-  const fit = src.fit === 'contain'
-    ? 'contain'
-    : (src.fit === 'cover' ? 'cover' : (fallback.fit === 'contain' ? 'contain' : 'cover'));
-  const fileName = typeof src.fileName === 'string'
-    ? src.fileName.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 120)
-    : (typeof fallback.fileName === 'string' ? fallback.fileName.slice(0, 120) : '');
-
-  return {
-    styleMode,
-    theme,
-    blur: clampRoundedNumber(src.blur, 0, 24, clampRoundedNumber(fallback.blur, 0, 24, DEFAULT_UI_PREFS.blur)),
-    scrim: clampRoundedNumber(src.scrim, 0, 85, clampRoundedNumber(fallback.scrim, 0, 85, DEFAULT_UI_PREFS.scrim)),
-    cardOpacity: clampRoundedNumber(src.cardOpacity, 36, 90, clampRoundedNumber(fallback.cardOpacity, 36, 90, DEFAULT_UI_PREFS.cardOpacity)),
-    frostedBlur: clampRoundedNumber(src.frostedBlur, 0, 40, clampRoundedNumber(fallback.frostedBlur, 0, 40, DEFAULT_UI_PREFS.frostedBlur)),
-    simpleCardOpacity: clampRoundedNumber(src.simpleCardOpacity, 20, 100, clampRoundedNumber(fallback.simpleCardOpacity, 20, 100, DEFAULT_UI_PREFS.simpleCardOpacity)),
-    fit,
-    fileName,
-  };
-}
-
-function sniffUiBgMagic(buf) {
-  if (!Buffer.isBuffer(buf) || buf.length < 4) return null;
-  if (
-    buf.length >= 8
-    && buf[0] === 0x89
-    && buf[1] === 0x50
-    && buf[2] === 0x4e
-    && buf[3] === 0x47
-    && buf[4] === 0x0d
-    && buf[5] === 0x0a
-    && buf[6] === 0x1a
-    && buf[7] === 0x0a
-  ) {
-    return { ext: 'png', mime: 'image/png' };
-  }
-  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
-    return { ext: 'jpg', mime: 'image/jpeg' };
-  }
-  if (buf.length >= 6) {
-    const gifHdr = buf.subarray(0, 6).toString('ascii');
-    if (gifHdr === 'GIF87a' || gifHdr === 'GIF89a') {
-      return { ext: 'gif', mime: 'image/gif' };
-    }
-  }
-  if (
-    buf.length >= 12
-    && buf.subarray(0, 4).toString('ascii') === 'RIFF'
-    && buf.subarray(8, 12).toString('ascii') === 'WEBP'
-  ) {
-    return { ext: 'webp', mime: 'image/webp' };
-  }
-  return null;
-}
-
-function findPersistedUiBgFile(stateDir) {
-  if (!stateDir) return null;
-  for (const item of UI_CUSTOM_BG_TYPES) {
-    const fp = path.join(stateDir, `ui-custom-bg.${item.ext}`);
-    try {
-      const st = fs.statSync(fp);
-      if (st.isFile() && st.size > 0 && st.size <= MAX_UI_CUSTOM_BG_BYTES) {
-        return {
-          filePath: fp,
-          ext: item.ext,
-          mime: item.mime,
-          bytes: st.size,
-          mtimeMs: Math.round(st.mtimeMs),
-        };
-      }
-    } catch {}
-  }
-  return null;
-}
-
-function atomicWriteBinaryFile(filePath, buf) {
-  const dir = path.dirname(filePath);
-  fs.mkdirSync(dir, { recursive: true });
-  const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-  fs.writeFileSync(tmpPath, buf, { mode: 0o600 });
-  try {
-    fs.renameSync(tmpPath, filePath);
-  } catch (err) {
-    try { fs.rmSync(filePath, { force: true }); } catch {}
-    try {
-      fs.renameSync(tmpPath, filePath);
-    } catch (renameErr) {
-      try { fs.rmSync(tmpPath, { force: true }); } catch {}
-      throw renameErr || err;
-    }
-  }
-}
+export { DEFAULT_UI_OPTICS, DEFAULT_UI_SIDEBAR, normalizeUiSidebar };
 
 /**
  * 创建控制台管理与 OneBot 配置路由处理器。
@@ -397,6 +158,20 @@ function resolveWindowsDefaultBrowserExe() {
   return '';
 }
 
+export function resolveAllowedLocalOpenUrl(raw) {
+  const txt = String(raw || '').trim();
+  if (!txt || txt.length > 512 || /[\r\n]/.test(txt)) return '';
+  try {
+    const parsed = new URL(txt);
+    const host = parsed.hostname.toLowerCase();
+    if (parsed.protocol !== 'http:') return '';
+    if (!['127.0.0.1', 'localhost', '::1', '[::1]'].includes(host)) return '';
+    return parsed.href;
+  } catch {
+    return '';
+  }
+}
+
 export function createConsoleAdminRoutes(ctx) {
   let wallpaperHandler = null;
   const getWallpaperHandler = () => {
@@ -419,6 +194,10 @@ export function createConsoleAdminRoutes(ctx) {
     const DSH_CONTROL_TIMEOUT_MS = ctx.DSH_CONTROL_TIMEOUT_MS;
     const log = ctx.log;
 
+    if (!ctx._soulMarketHandler) {
+      ctx._soulMarketHandler = createSoulMarketRoutes(ctx);
+    }
+    if (await ctx._soulMarketHandler(req, _res, url, { readBody, sendJson })) return true;
     if (!ctx._transportsAndRolesHandler) {
       ctx._transportsAndRolesHandler = createConsoleAdminTransportsAndRolesRoutes(ctx);
     }
@@ -463,7 +242,49 @@ export function createConsoleAdminRoutes(ctx) {
             saveRoleSnapshot(ctx.ROLE_SNAPSHOTS_DIR, roleName, ctx.readRoleContent(roleName), { reason: 'before_import_card' });
           } catch {}
         }
+        // 若导入源为 SillyTavern PNG 图片角色卡，自动提取 PNG 原图存入角色头像库，并支持一键同步至 ⭐本人参考图
+        let importedAvatarFile = '';
+        let selfRefSynced = null;
+        const rawInput = body?.data ?? body?.card;
+        if (typeof rawInput === 'string') {
+          const b64Match = /^data:image\/(?:png|webp|jpeg);base64,([A-Za-z0-9+/=\s]+)$/i.exec(rawInput.trim());
+          if (b64Match) {
+            try {
+              const imgBuf = Buffer.from(b64Match[1], 'base64');
+              const effStateDir = STATE_DIR || (ctx.ROLE_SNAPSHOTS_DIR ? path.dirname(ctx.ROLE_SNAPSHOTS_DIR) : path.join(ROOT, 'state'));
+              const sm = createSoulMarketManager({
+                stateDir: effStateDir,
+                rolesDir: path.dirname(ctx.roleFilePath(roleName)),
+                snapshotsDir: ctx.ROLE_SNAPSHOTS_DIR,
+                refImageStore: ctx.refImageStore || null,
+                validateRoleName: ctx.validateRoleName,
+                validateRoleContent: ctx.validateRoleContent,
+                readRoleContent: ctx.readRoleContent,
+                writeRoleContent: ctx.writeRoleContent,
+                atomicWriteJson,
+              });
+              const stored = sm.storeAvatarBytes(imgBuf, 'st-card.png');
+              importedAvatarFile = stored.fileName;
+              const fmParsed = parseRoleFrontmatter(content);
+              content = ctx.validateRoleContent(serializeRoleFrontmatter({
+                schemaVersion: 1,
+                kind: 'character',
+                name: parsed.card?.name || roleName,
+                avatar: stored.fileName,
+                ...(fmParsed.hasFrontmatter ? fmParsed.meta : {}),
+                updatedAt: new Date().toISOString(),
+              }, fmParsed.body, ROLE_FRONTMATTER_FIELD_ORDER));
+              if (body?.syncSelfRef === true && ctx.refImageStore) {
+                const sr = sm.syncRoleAvatarToSelfRef({ roleName, avatarBuffer: imgBuf, avatarFileName: stored.fileName });
+                ctx.clearSelfRefShownSessions?.();
+                selfRefSynced = { synced: true, refId: sr.entry?.id || '' };
+              }
+            } catch {}
+          }
+        }
         ctx.writeRoleContent(roleName, content);
+        body.__importedAvatarFile = importedAvatarFile;
+        body.__selfRefSynced = selfRefSynced;
       }
       const loreMgr = createLorebookManager({ stateDir: STATE_DIR || path.dirname(ctx.ROLE_SNAPSHOTS_DIR) });
       let loreSave = { count: 0, added: 0 };
@@ -481,6 +302,9 @@ export function createConsoleAdminRoutes(ctx) {
         hasCard: Boolean(parsed.card),
         spec: parsed.card?.spec || 'lore_only',
         chars: content.length,
+        hasAvatar: Boolean(body?.__importedAvatarFile),
+        avatarFile: body?.__importedAvatarFile || '',
+        selfRefSync: body?.__selfRefSynced || null,
         loreImportedCount: loreSave.added || 0,
         loreTotalCount: loreSave.count || 0,
         warnings,
@@ -598,275 +422,11 @@ export function createConsoleAdminRoutes(ctx) {
       return true;
     }
 
-    // ── 黑话库管理 ────────────────────────────────────────────────────────
-    if (req.method === 'GET' && url.pathname === '/api/slang') {
-      const status = url.searchParams.get('status') || '';
-      const list = status ? ctx.slangEntries.filter((e) => e.status === status) : ctx.slangEntries;
-      sendJson({ entries: list, config: cfg.slang, writable: ctx.slangStoreWritable });
-      return true;
+    // ── 黑话库管理（委托至独立子模块 src/routes/slang-admin-routes.js） ────
+    if (!ctx._slangAdminHandler) {
+      ctx._slangAdminHandler = createSlangAdminRoutes(ctx);
     }
-
-    if (req.method === 'POST' && url.pathname === '/api/slang') {
-      const body = await readBody();
-      const content = String(body.content ?? '').trim();
-      if (!content) { sendJson({ ok: false, error: '黑话内容不能为空' }, 400); return true; }
-      if (ctx.slangEntries.some((e) => e.content === content && normalizeSlangScope(e.scope) === 'global')) {
-        sendJson({ ok: false, error: `黑话「${content}」已存在` }, 400);
-        return true;
-      }
-      const entry = createSlangEntry({
-        content,
-        meaning: String(body.meaning ?? '').trim(),
-        usage: String(body.usage ?? '').trim(),
-        example: String(body.example ?? '').trim(),
-        risk: String(body.risk ?? '').trim(),
-        sources: Array.isArray(body.sources) ? body.sources.map(String).filter(Boolean) : [],
-        status: body.status === SLANG_STATUS.CANDIDATE ? SLANG_STATUS.CANDIDATE : SLANG_STATUS.CONFIRMED,
-        source: 'manual',
-        evidence: Array.isArray(body.evidence) ? body.evidence : [],
-      });
-      ctx.slangEntries.push(entry);
-      ctx.saveSlangStore();
-      log(`控制台：新增黑话「${content}」`);
-      sendJson({ ok: true, entry });
-      return true;
-    }
-
-    if (req.method === 'POST' && url.pathname === '/api/slang/clear') {
-      const body = await readBody();
-      const status = String(body.status ?? '').trim();
-      if (status && ![SLANG_STATUS.CANDIDATE, SLANG_STATUS.CONFIRMED, SLANG_STATUS.REJECTED].includes(status)) {
-        sendJson({ ok: false, error: `无效的 status：${status}，仅支持 candidate/confirmed/rejected 或留空全部删除` }, 400);
-        return true;
-      }
-      let removedCount = 0;
-      if (status) {
-        removedCount = ctx.slangEntries.filter((e) => e.status === status).length;
-        ctx.slangEntries = ctx.slangEntries.filter((e) => e.status !== status);
-      } else {
-        removedCount = ctx.slangEntries.length;
-        ctx.slangEntries = [];
-        ctx.slangWindows.clear();
-        ctx.slangExtractionCooldowns.clear();
-        ctx.slangSubmitTimes.clear();
-        ctx.slangResearchingIds.clear();
-      }
-      ctx.saveSlangStore();
-      log(`控制台：清空黑话 ${removedCount} 条${status ? `（${status}）` : ''}`);
-      sendJson({ ok: true, removedCount });
-      return true;
-    }
-
-    if (req.method === 'POST' && url.pathname === '/api/slang/batch-delete') {
-      const body = await readBody();
-      const ids = Array.isArray(body.ids) ? body.ids.map(String).filter(Boolean) : [];
-      const status = String(body.status ?? '').trim();
-      if (ids.length) {
-        const idSet = new Set(ids);
-        const before = ctx.slangEntries.length;
-        ctx.slangEntries = ctx.slangEntries.filter((e) => !idSet.has(e.id));
-        const removedCount = before - ctx.slangEntries.length;
-        if (!removedCount) { sendJson({ ok: false, error: '没有匹配到要删除的黑话' }, 404); return true; }
-        ctx.saveSlangStore();
-        log(`控制台：批量删除黑话 ${removedCount} 条`);
-        sendJson({ ok: true, removedCount });
-        return true;
-      }
-      if (status && ![SLANG_STATUS.CANDIDATE, SLANG_STATUS.CONFIRMED, SLANG_STATUS.REJECTED].includes(status)) {
-        sendJson({ ok: false, error: `无效的 status：${status}` }, 400);
-        return true;
-      }
-      if (!status) { sendJson({ ok: false, error: '请提供 ids 或 status' }, 400); return true; }
-      const removedCount = ctx.slangEntries.filter((e) => e.status === status).length;
-      ctx.slangEntries = ctx.slangEntries.filter((e) => e.status !== status);
-      ctx.saveSlangStore();
-      log(`控制台：批量删除黑话 ${removedCount} 条（${status}）`);
-      sendJson({ ok: true, removedCount });
-      return true;
-    }
-
-    if (req.method === 'POST' && url.pathname === '/api/slang/batch-confirm') {
-      const body = await readBody();
-      const ids = Array.isArray(body.ids) ? body.ids.map(String).filter(Boolean) : [];
-      if (!ids.length) { sendJson({ ok: false, error: '请选择要确认的黑话' }, 400); return true; }
-      let confirmedCount = 0;
-      let skippedCount = 0;
-      const skipped = [];
-      for (const id of ids) {
-        const idx = ctx.slangEntries.findIndex((e) => e.id === id);
-        if (idx < 0) { skippedCount++; skipped.push({ id, reason: '不存在' }); continue; }
-        const entry = ctx.slangEntries[idx];
-        if (entry.status !== SLANG_STATUS.CANDIDATE) { skippedCount++; skipped.push({ id, content: entry.content, reason: '不是候选' }); continue; }
-        if (!entry.meaning || !String(entry.meaning).trim()) { skippedCount++; skipped.push({ id, content: entry.content, reason: '缺少含义' }); continue; }
-        entry.status = SLANG_STATUS.CONFIRMED;
-        entry.updatedAt = new Date().toISOString();
-        confirmedCount++;
-      }
-      if (confirmedCount) ctx.saveSlangStore();
-      log(`控制台：批量确认黑话 ${confirmedCount} 条，跳过 ${skippedCount} 条`);
-      sendJson({ ok: true, confirmedCount, skippedCount, skipped: skipped.slice(0, 20) });
-      return true;
-    }
-
-    if (req.method === 'POST' && url.pathname === '/api/slang/batch-reject') {
-      const body = await readBody();
-      const ids = Array.isArray(body.ids) ? body.ids.map(String).filter(Boolean) : [];
-      if (!ids.length) { sendJson({ ok: false, error: '请选择要拒绝的黑话' }, 400); return true; }
-      let rejectedCount = 0;
-      for (const id of ids) {
-        const idx = ctx.slangEntries.findIndex((e) => e.id === id);
-        if (idx < 0) continue;
-        const entry = ctx.slangEntries[idx];
-        if (entry.status === SLANG_STATUS.REJECTED) continue;
-        entry.status = SLANG_STATUS.REJECTED;
-        entry.updatedAt = new Date().toISOString();
-        rejectedCount++;
-      }
-      if (rejectedCount) ctx.saveSlangStore();
-      log(`控制台：批量拒绝黑话 ${rejectedCount} 条`);
-      sendJson({ ok: true, rejectedCount });
-      return true;
-    }
-
-    if (req.method === 'POST' && url.pathname === '/api/slang/extract') {
-      if (cfg.slang?.enabled === false) { sendJson({ ok: false, error: '黑话学习已关闭（slang.enabled=false）' }, 400); return true; }
-      const body = await readBody();
-      const key = String(body.key ?? '').trim();
-      if (key && ctx.slangWindows.has(key)) {
-        ctx.queueSlangTask(() => ctx.runSlangExtraction(key));
-        sendJson({ ok: true, key });
-      } else {
-        const firstKey = ctx.slangWindows.keys().next().value;
-        if (!firstKey) { sendJson({ ok: false, error: '当前没有可学习消息窗口' }, 400); return true; }
-        ctx.queueSlangTask(() => ctx.runSlangExtraction(firstKey));
-        sendJson({ ok: true, key: firstKey });
-      }
-      return true;
-    }
-
-    if (req.method === 'POST' && url.pathname === '/api/slang/research') {
-      if (cfg.slang?.enabled === false) { sendJson({ ok: false, error: '黑话学习已关闭（slang.enabled=false）' }, 400); return true; }
-      const body = await readBody();
-      const ids = Array.isArray(body.ids) ? body.ids.map(String) : [];
-      const candidates = ids.length
-        ? ctx.slangEntries.filter((e) => ids.includes(e.id) && e.status === SLANG_STATUS.CANDIDATE)
-        : ctx.slangEntries.filter((e) => e.status === SLANG_STATUS.CANDIDATE);
-      if (!candidates.length) { sendJson({ ok: false, error: '没有可研究的候选黑话' }, 400); return true; }
-      ctx.queueSlangTask(() => ctx.runSlangResearch(candidates));
-      sendJson({ ok: true, count: candidates.length });
-      return true;
-    }
-
-    if (req.method === 'POST' && url.pathname === '/api/slang/config') {
-      const body = await readBody();
-      const oldPreset = cfg.slang?.learnerPreset;
-      const oldWorkspaceTitle = cfg.slang?.workspaceTitle;
-      const configFile = path.join(ROOT, 'config.json');
-      const file = readConfigObject(configFile);
-      const merged = { ...(file.slang ?? {}), ...body };
-      if (typeof merged.enabled === 'boolean') merged.enabled = merged.enabled;
-      else if (merged.enabled !== undefined) merged.enabled = merged.enabled === true;
-      if (merged.autoExtract !== undefined) merged.autoExtract = merged.autoExtract === true;
-      if (merged.extractMinMessages !== undefined) merged.extractMinMessages = Math.max(1, Math.round(Number(merged.extractMinMessages) || 1));
-      if (merged.extractCooldownMs !== undefined) merged.extractCooldownMs = Math.max(0, Math.round(Number(merged.extractCooldownMs) || 0));
-      if (merged.injectMax !== undefined) merged.injectMax = Math.min(30, Math.max(1, Math.round(Number(merged.injectMax) || 1)));
-      if (merged.autoResearch !== undefined) merged.autoResearch = merged.autoResearch === true;
-      if (merged.autoConfirm !== undefined) merged.autoConfirm = merged.autoConfirm === true;
-      if (merged.learnerPreset !== undefined) merged.learnerPreset = String(merged.learnerPreset ?? '').trim();
-      if (merged.workspaceTitle !== undefined) merged.workspaceTitle = String(merged.workspaceTitle ?? '').trim() || 'QQ 黑话学习';
-      if (body.inferenceThresholds !== undefined) {
-        const raw = Array.isArray(body.inferenceThresholds)
-          ? body.inferenceThresholds
-          : String(body.inferenceThresholds).split(/[,，\s]+/);
-        merged.inferenceThresholds = [...new Set(raw.map((n) => Math.max(1, Math.round(Number(n) || 1))))].sort((a, b) => a - b);
-        if (!merged.inferenceThresholds.length) merged.inferenceThresholds = [2, 4, 8];
-      }
-      file.slang = merged;
-      atomicWriteJson(configFile, file);
-      cfg.slang = { ...cfg.slang, ...merged };
-      if (body.learnerPreset !== undefined && String(body.learnerPreset ?? '').trim() !== String(oldPreset ?? '')) {
-        ctx.invalidateSlangLearnerSession();
-        log('黑话学习 preset 已变更，已重置学习会话');
-      } else if (body.workspaceTitle !== undefined && String(body.workspaceTitle ?? '').trim() !== String(oldWorkspaceTitle ?? '')) {
-        ctx.invalidateSlangLearnerSession();
-        log('黑话学习工作区名已变更，已重置学习会话');
-      }
-      log('控制台：黑话系统配置已更新');
-      sendJson({ ok: true, config: cfg.slang });
-      return true;
-    }
-
-    const slangMatch = url.pathname.match(/^\/api\/slang\/([^/]+)(?:\/(confirm|reject))?$/);
-    if (req.method === 'PATCH' && slangMatch && !slangMatch[2]) {
-      const id = slangMatch[1];
-      const idx = ctx.slangEntries.findIndex((e) => e.id === id);
-      if (idx < 0) { sendJson({ ok: false, error: '黑话不存在' }, 404); return true; }
-      const body = await readBody();
-      const entry = { ...ctx.slangEntries[idx] };
-      if (body.content !== undefined) entry.content = String(body.content ?? '').trim();
-      if (body.content !== undefined && ctx.slangEntries.some((e) => e.id !== id && e.content === entry.content
-          && normalizeSlangScope(e.scope) === normalizeSlangScope(entry.scope))) {
-        sendJson({ ok: false, error: `黑话「${entry.content}」已存在` }, 400);
-        return true;
-      }
-      if (body.meaning !== undefined) entry.meaning = String(body.meaning ?? '').trim();
-      if (body.usage !== undefined) entry.usage = String(body.usage ?? '').trim();
-      if (body.example !== undefined) entry.example = String(body.example ?? '').trim();
-      if (body.risk !== undefined) entry.risk = String(body.risk ?? '').trim();
-      if (body.sources !== undefined) entry.sources = Array.isArray(body.sources) ? body.sources.map(String).filter(Boolean).slice(0, 10) : [];
-      if (body.status !== undefined && [SLANG_STATUS.CANDIDATE, SLANG_STATUS.CONFIRMED, SLANG_STATUS.REJECTED].includes(body.status)) entry.status = body.status;
-      if (!entry.content) { sendJson({ ok: false, error: '黑话内容不能为空' }, 400); return true; }
-      entry.updatedAt = new Date().toISOString();
-      ctx.slangEntries[idx] = entry;
-      ctx.saveSlangStore();
-      log(`控制台：更新黑话「${entry.content}」`);
-      sendJson({ ok: true, entry });
-      return true;
-    }
-    if (req.method === 'POST' && slangMatch && slangMatch[2] === 'confirm') {
-      const id = slangMatch[1];
-      const idx = ctx.slangEntries.findIndex((e) => e.id === id);
-      if (idx < 0) { sendJson({ ok: false, error: '黑话不存在' }, 404); return true; }
-      const body = await readBody();
-      const entry = ctx.slangEntries[idx];
-      if (body.meaning !== undefined) entry.meaning = String(body.meaning ?? '').trim();
-      if (body.usage !== undefined) entry.usage = String(body.usage ?? '').trim();
-      if (body.example !== undefined) entry.example = String(body.example ?? '').trim();
-      if (body.risk !== undefined) entry.risk = String(body.risk ?? '').trim();
-      if (body.sources !== undefined) entry.sources = Array.isArray(body.sources) ? body.sources.map(String).filter(Boolean).slice(0, 10) : [];
-      if (!entry.meaning) {
-        sendJson({ ok: false, error: '请先填写含义再确认，否则不会注入 AI 上下文' }, 400);
-        return true;
-      }
-      entry.status = SLANG_STATUS.CONFIRMED;
-      entry.updatedAt = new Date().toISOString();
-      ctx.saveSlangStore();
-      log(`控制台：确认黑话「${entry.content}」`);
-      sendJson({ ok: true, entry });
-      return true;
-    }
-    if (req.method === 'POST' && slangMatch && slangMatch[2] === 'reject') {
-      const id = slangMatch[1];
-      const idx = ctx.slangEntries.findIndex((e) => e.id === id);
-      if (idx < 0) { sendJson({ ok: false, error: '黑话不存在' }, 404); return true; }
-      const entry = ctx.slangEntries[idx];
-      entry.status = SLANG_STATUS.REJECTED;
-      entry.updatedAt = new Date().toISOString();
-      ctx.saveSlangStore();
-      log(`控制台：拒绝黑话「${entry.content}」`);
-      sendJson({ ok: true, entry });
-      return true;
-    }
-    if (req.method === 'DELETE' && slangMatch && !slangMatch[2]) {
-      const id = slangMatch[1];
-      const idx = ctx.slangEntries.findIndex((e) => e.id === id);
-      if (idx < 0) { sendJson({ ok: false, error: '黑话不存在' }, 404); return true; }
-      const [removed] = ctx.slangEntries.splice(idx, 1);
-      ctx.saveSlangStore();
-      log(`控制台：删除黑话「${removed.content}」`);
-      sendJson({ ok: true, removed });
-      return true;
-    }
+    if (await ctx._slangAdminHandler(req, _res, url, { readBody, sendJson })) return true;
 
     // ── 白名单可视化编辑 ──────────────────────────────────────────────────
     if (url.pathname === '/api/whitelist/proactive-groups' && req.method === 'GET') {
@@ -892,8 +452,11 @@ export function createConsoleAdminRoutes(ctx) {
       const body = await readBody();
       const id = String(body?.groupId ?? '').trim();
       const allowGroups = Array.isArray(cfg.allow?.groups) ? cfg.allow.groups.map(String) : [];
-      if (!id || !allowGroups.includes(id) || typeof body?.enabled !== 'boolean') {
-        sendJson({ ok: false, error: '请选择当前白名单中的群并指定开关状态' }, 400);
+      const bareGid = id.replace(/^(?:qq|wechat):(?:group:)?/i, '');
+      const gPlat = /^wechat:/i.test(id) ? 'wechat' : 'qq';
+      const groupPermitted = allowGroups.includes(id) || (bareGid && typeof ctx.allowed === 'function' && ctx.allowed('group', bareGid, cfg, gPlat));
+      if (!id || !groupPermitted || typeof body?.enabled !== 'boolean') {
+        sendJson({ ok: false, error: '请选择当前准入列表中的群并指定开关状态' }, 400);
         return true;
       }
       const selected = new Set(Array.isArray(cfg.proactiveGroupIds) ? cfg.proactiveGroupIds.map(String) : []);
@@ -920,7 +483,16 @@ export function createConsoleAdminRoutes(ctx) {
       return true;
     }
     if (req.method === 'GET' && url.pathname === '/api/whitelist') {
-      sendJson({ allow: cfg.allow ?? { private: [], groups: [] }, deny: cfg.deny ?? { private: [], groups: [] }, ownerQQ: cfg.ownerQQ ?? null });
+      const baseMode = cfg.accessMode === 'blacklist' ? 'blacklist' : 'whitelist';
+      sendJson({
+        allow: cfg.allow ?? { private: [], groups: [] },
+        deny: cfg.deny ?? { private: [], groups: [] },
+        ownerQQ: cfg.ownerQQ ?? null,
+        adminQQs: Array.isArray(cfg.adminQQs) ? cfg.adminQQs : [],
+        accessMode: baseMode,
+        groupAccessMode: (cfg.groupAccessMode ?? baseMode) === 'blacklist' ? 'blacklist' : 'whitelist',
+        privateAccessMode: (cfg.privateAccessMode ?? baseMode) === 'blacklist' ? 'blacklist' : 'whitelist',
+      });
       return true;
     }
     if (req.method === 'POST' && url.pathname === '/api/whitelist') {
@@ -977,11 +549,40 @@ export function createConsoleAdminRoutes(ctx) {
           return true;
         }
       }
+      let adminQQs = Array.isArray(cfg.adminQQs) ? cfg.adminQQs : [];
+      if (body.adminQQs !== undefined) {
+        try {
+          adminQQs = typeof ctx.normalizeAdminQQs === 'function'
+            ? ctx.normalizeAdminQQs(body.adminQQs, ownerQQ, { strict: true })
+            : [];
+        } catch (error) {
+          sendJson({ ok: false, error: error?.message ?? 'adminQQs 无效' }, 400);
+          return true;
+        }
+      } else if (ownerQQ != null) {
+        adminQQs = adminQQs.filter((x) => String(x) !== String(ownerQQ));
+      }
+      const normMode = (v, fb) => (v !== undefined ? (String(v).trim().toLowerCase() === 'blacklist' ? 'blacklist' : 'whitelist') : fb);
+      const prevBase = cfg.accessMode === 'blacklist' ? 'blacklist' : 'whitelist';
+      const baseFallback = normMode(body.accessMode, prevBase);
+      const groupAccessMode = normMode(body.groupAccessMode, body.accessMode !== undefined ? baseFallback : normMode(cfg.groupAccessMode, prevBase));
+      const privateAccessMode = normMode(body.privateAccessMode, body.accessMode !== undefined ? baseFallback : normMode(cfg.privateAccessMode, prevBase));
+      const accessMode = body.accessMode !== undefined ? baseFallback : (groupAccessMode === privateAccessMode ? groupAccessMode : prevBase);
+      const nextAccessCfg = { ...cfg, allow, deny, ownerQQ, adminQQs, accessMode, groupAccessMode, privateAccessMode };
       file.allow = allow;
       file.deny = deny;
       file.ownerQQ = ownerQQ;
+      file.adminQQs = adminQQs;
+      file.accessMode = accessMode;
+      file.groupAccessMode = groupAccessMode;
+      file.privateAccessMode = privateAccessMode;
       const allowedGroups = new Set(allow.groups.map(String));
       const isProactiveGroupAllowed = (id) => {
+        if (groupAccessMode === 'blacklist' && typeof ctx.allowed === 'function') {
+          const bare = String(id || '').replace(/^(?:qq|wechat):(?:group:)?/i, '');
+          const plat = /^wechat:/i.test(String(id || '')) ? 'wechat' : 'qq';
+          return Boolean(bare && ctx.allowed('group', bare, nextAccessCfg, plat));
+        }
         if (allowedGroups.has(id)) return true;
         if (/^\d+$/.test(id)) return allowedGroups.has(`qq:group:${id}`) || allowedGroups.has(`qq:${id}`);
         const mq = /^qq:(?:group:)?(\d+)$/i.exec(id);
@@ -1011,10 +612,14 @@ export function createConsoleAdminRoutes(ctx) {
       cfg.allow = { private: allow.private, groups: allow.groups };
       cfg.deny = { private: deny.private, groups: deny.groups };
       cfg.ownerQQ = ownerQQ;
+      cfg.adminQQs = adminQQs;
+      cfg.accessMode = accessMode;
+      cfg.groupAccessMode = groupAccessMode;
+      cfg.privateAccessMode = privateAccessMode;
       ctx.reconcileSessionPolicies();
       try { ctx.sqliteMemory?.mergeOwnerAffectionNow?.(); } catch {}
-      log(`控制台：白名单已更新（群: ${allow.groups.join(',') || '无'}，私聊: ${allow.private.join(',') || '无'}，管理员: ${ownerQQ ?? '未设置'}）`);
-      sendJson({ ok: true, allow, deny, ownerQQ });
+      log(`控制台：准入设置已更新（群模式: ${groupAccessMode}，私聊模式: ${privateAccessMode}，群白: ${allow.groups.join(',') || '无'}，群黑: ${deny.groups.join(',') || '无'}，主管理员: ${ownerQQ ?? '未设置'}，副管理员: ${adminQQs.join(',') || '无'}）`);
+      sendJson({ ok: true, allow, deny, ownerQQ, adminQQs, accessMode, groupAccessMode, privateAccessMode });
       return true;
     }
 
@@ -1311,9 +916,11 @@ export function createConsoleAdminRoutes(ctx) {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/open-browser') {
-      const targetUrl = ctx.consoleToken
+      const body = await readBody().catch(() => ({}));
+      const defaultUrl = ctx.consoleToken
         ? `http://127.0.0.1:${ctx.boundBridgePort}/?token=${encodeURIComponent(ctx.consoleToken)}`
         : `http://127.0.0.1:${ctx.boundBridgePort}/`;
+      const targetUrl = resolveAllowedLocalOpenUrl(body?.url) || defaultUrl;
       if (process.platform === 'win32') {
         const launchPsFallback = () => {
           try {
@@ -1358,7 +965,11 @@ export function createConsoleAdminRoutes(ctx) {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/restart') {
-      if (process.env.QQ_CAT_SIDECAR_MODE && url.searchParams.get('recycle') !== '1') {
+      if (req.headers['x-agent-token'] || req.headers['x-agent-call'] !== undefined) {
+        sendJson({ ok: false, error: '该接口仅控制台管理员可用' }, 403);
+        return true;
+      }
+      if (url.searchParams.get('inPlace') === '1') {
         try { ctx.saveState(); } catch {}
         try { ctx.saveSocialV2State({ immediate: true }); } catch {}
         try {
@@ -1375,24 +986,67 @@ export function createConsoleAdminRoutes(ctx) {
             cfg.bilibili = normalizeBiliConfig(fresh.bilibili);
             ctx.scheduleBiliWatch();
           }
+          if (fresh.socialV2?.voice && Object.prototype.hasOwnProperty.call(fresh.socialV2.voice, 'ffmpegPath')) {
+            if (!cfg.socialV2 || typeof cfg.socialV2 !== 'object') cfg.socialV2 = {};
+            if (!cfg.socialV2.voice || typeof cfg.socialV2.voice !== 'object') cfg.socialV2.voice = {};
+            cfg.socialV2.voice.ffmpegPath = normalizeFfmpegPathInput(fresh.socialV2.voice.ffmpegPath);
+          }
+          resetFfmpegProbeCache();
           await ctx.checkDsh();
         } catch (err) {
           log('控制台热重载提示:', err?.message ?? err);
         }
-        sendJson({ ok: true, message: '已在当前面板进程内完成热重载与重连！' });
+        sendJson({ ok: true, inPlace: true, bootId: PROCESS_BOOT_ID, message: '已在当前面板进程内完成热重载与重连！' });
         return true;
       }
-      sendJson({ ok: true, message: '正在重启桥接（若由守护窗口启动，5 秒后自动恢复）…' });
+      const noSelfSpawn = url.searchParams.get('noSelfSpawn') === '1';
+      const effStateDir = STATE_DIR || path.join(ROOT, 'state');
+      const hasLiveSidecar = Boolean(process.env.QQ_CAT_SIDECAR_MODE && readLiveSidecarGuardian(effStateDir).alive);
+      const isSupervised = process.env.QQ_CAT_SUPERVISED === '1';
+      const willSelfSpawn = !noSelfSpawn && !hasLiveSidecar && !process.env.ANTIGRAVITY_SIDECAR_WEB_PORT && !isSupervised;
+      const ownerState = globalThis.__qqCatBridgeOwnerState || null;
+      if (ownerState) ownerState.restarting = true;
+      sendJson({
+        ok: true,
+        restarting: true,
+        previousBootId: PROCESS_BOOT_ID,
+        selfRespawn: willSelfSpawn,
+        message: noSelfSpawn ? '正在平滑终止旧桥接进程以供新守护接管…' : '正在重启桥接后台进程，数秒内自动恢复…',
+      });
       setTimeout(async () => {
-        log('控制台：重启桥接');
+        log('控制台：重启桥接进程');
+        const preservedMcpJson = ownerState?.serializeLiveMcpClients?.() || '';
         try { await ctx.onebotLauncher?.stop?.(); } catch {}
         try { await ctx.wechatLauncher?.stop?.(); } catch {}
         try { ctx.wechatBot?.close?.(); } catch {}
+        try { globalThis.__qqCatGracefulStopSubsystems?.({ closeServers: true }); } catch {}
         try { ctx.saveState(); } catch (error) { log('重启前保存会话映射失败:', error?.message ?? error); }
         try { ctx.saveSocialV2State({ immediate: true }); } catch (error) { log('重启前保存二代会话状态失败:', error?.message ?? error); }
         ctx.releaseLock();
+        if (willSelfSpawn) {
+          try {
+            const codeDir = ctx.CODE_ROOT || CODE_ROOT;
+            const nextBridge = path.join(codeDir, 'src', 'bridge.js');
+            const nodeRuntime = resolveNodeRuntimeExecutable();
+            spawnReplacementBridgeDetached({
+              nextBridgePath: nextBridge,
+              dataDir: ROOT,
+              nodeRuntime,
+              spawnFn: ctx.spawnDetached || spawnDetached,
+              delayMs: 280,
+              extraEnv: {
+                QQ_CAT_OWNER_KIND: 'self-restart',
+                QQ_CAT_OWNER_PID: '0',
+                QQ_CAT_OWNER_PPID: '0',
+                QQ_CAT_ATTACHED_MCP_JSON: preservedMcpJson,
+              },
+            });
+          } catch (err) {
+            log('重启桥接自拉起失败:', err?.message ?? err);
+          }
+        }
         process.exit(0);
-      }, 500);
+      }, 120);
       return true;
     }
 
@@ -1678,7 +1332,7 @@ export function createConsoleAdminRoutes(ctx) {
         const hasSubPrefsOnly = Boolean(
           !hasPrefsObj
           && bodyKeys.length > 0
-          && bodyKeys.every((k) => k === 'optics' || k === 'wallpaper' || k === 'sidebar')
+          && bodyKeys.every((k) => k === 'optics' || k === 'wallpaper' || k === 'sidebar' || k === 'featureToggles')
         );
         const incomingPrefs = hasPrefsObj ? body.prefs : (hasSubPrefsOnly ? {} : (body || {}));
         const incomingOptics = (body && typeof body.optics === 'object' && !Array.isArray(body.optics))
@@ -1697,6 +1351,56 @@ export function createConsoleAdminRoutes(ctx) {
         const nextSidebar = (body && typeof body.sidebar === 'object' && !Array.isArray(body.sidebar))
           ? normalizeUiSidebar(body.sidebar, prevSidebar)
           : prevSidebar;
+        if (body && body.featureToggles && typeof body.featureToggles === 'object' && !Array.isArray(body.featureToggles)) {
+          const ft = body.featureToggles;
+          const configFile = path.join(ROOT, 'config.json');
+          const file = readConfigObject(configFile);
+          let cfgDirty = false;
+          let biliToggleApplied = false;
+          const applyBoolFlag = (key, applyFn) => {
+            if (typeof ft[key] !== 'boolean') return;
+            applyFn(ft[key]);
+            cfgDirty = true;
+          };
+          applyBoolFlag('bilibili', (en) => {
+            cfg.bilibili = { ...(cfg.bilibili ?? {}), enabled: en };
+            file.bilibili = { ...(file.bilibili ?? {}), enabled: en };
+            biliToggleApplied = true;
+            try { ctx.scheduleBiliWatch?.(); } catch {}
+          });
+          applyBoolFlag('douyin', (en) => {
+            cfg.douyin = { ...(cfg.douyin ?? {}), enabled: en };
+            file.douyin = { ...(file.douyin ?? {}), enabled: en };
+            try {
+              if (!en) ctx.douyinWatch?.stopAutonomousWatch?.('侧栏关闭抖音开关', { pauseBrowser: false });
+              ctx.douyinWatch?.syncChatPoller?.();
+            } catch {}
+          });
+          applyBoolFlag('ncm', (en) => {
+            cfg.ncm = { ...(cfg.ncm ?? {}), enabled: en };
+            file.ncm = { ...(file.ncm ?? {}), enabled: en };
+            try { ctx.ncmTogether?.syncProcessHook?.(); } catch {}
+          });
+          applyBoolFlag('slang', (en) => {
+            cfg.slang = { ...(cfg.slang ?? {}), enabled: en };
+            file.slang = { ...(file.slang ?? {}), enabled: en };
+          });
+          applyBoolFlag('wechat', (en) => {
+            cfg.wechat = { ...(cfg.wechat ?? {}), enabled: en };
+            file.wechat = { ...(file.wechat ?? {}), enabled: en };
+            if (!en) { try { ctx.whaleWechatAdapter?.stopAll?.(); } catch {} }
+          });
+          if (cfgDirty) atomicWriteJson(configFile, file);
+          if (biliToggleApplied) {
+            const refreshFn = ctx.refreshClientLsOnebotMcp
+              || ((opts) => import('../client-ls-runner.js').then((m) => m.refreshClientLsOnebotMcp?.(opts)));
+            Promise.resolve(refreshFn({
+              fetchImpl: ctx.fetchImpl || fetch,
+              log,
+              ...(ctx.homeDir ? { homeDir: ctx.homeDir } : {}),
+            })).catch(() => {});
+          }
+        }
         const updatedAt = Date.now();
         atomicWriteJson(uiPrefsPath, {
           ...nextPrefs,

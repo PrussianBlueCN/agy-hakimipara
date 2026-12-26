@@ -33,7 +33,7 @@ export function isAppWindow(target, port) {
 }
 
 // Only the app's own page has this config and bundle. Reads a boolean and nothing else.
-const APP_DOCUMENT = `!!(window.__APP_CONFIG__ && document.querySelector('script[src="/main.js"]'))`;
+export const APP_DOCUMENT = `!!(window.__APP_CONFIG__ && document.querySelector('script[src="/main.js"], script[src^="/main.js?"]'))`;
 
 class Session {
   constructor(url, onEvent, onClose) {
@@ -110,14 +110,19 @@ export class RendererBridge {
       if (this.sessions.get(s.url) === s) this.sessions.delete(s.url);
     });
     await session.open();
-    session.transport = this;
-    const check = await session.command('Runtime.evaluate', { expression: APP_DOCUMENT, returnByValue: true });
-    if (check.result?.value !== true) { session.close(); return null; }
-    session.origin = new URL(target.url).origin;
-    await session.command('Page.enable');
-    await session.command('Runtime.enable');
-    await this.mount(session);
-    return session;
+    try {
+      session.transport = this;
+      const check = await session.command('Runtime.evaluate', { expression: APP_DOCUMENT, returnByValue: true });
+      if (check.result?.value !== true) { session.close(); return null; }
+      session.origin = new URL(target.url).origin;
+      await session.command('Page.enable');
+      await session.command('Runtime.enable');
+      await this.mount(session);
+      return session;
+    } catch (err) {
+      session.close();
+      throw err;
+    }
   }
 
   // A fresh isolated world per document. The binding delivers her messages to this process.

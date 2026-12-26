@@ -174,6 +174,7 @@ const LIVE_TOOL_LABELS = Object.freeze({
   qq_send_self_image: '📸 发送自拍图',
   qq_send_generated_image: '🎨 发送生成图',
   qq_send_web_image: '🖼️ 发送网络图',
+  qq_extract_and_send_video: '🎬 提取外链视频',
   qq_codex_generate_image: '🎨 绘制图片',
   qq_list_stickers: '🗂️ 查看可用表情',
   qq_collect_sticker: '⭐ 收藏群友表情',
@@ -455,6 +456,10 @@ function extractLiveSpokenEntries(toolName, rawArgs) {
     const desc = String(args.caption || args.text || args.prompt || args.query || args.scene || '').trim();
     return [desc ? `🎨 发送图片：${desc}` : '🎨 发送图片'];
   }
+  if (name === 'qq_extract_and_send_video') {
+    const desc = String(args.caption || args.url || '').trim();
+    return [desc ? `🎬 提取并发送视频：${desc}` : '🎬 提取并发送外链视频'];
+  }
   if (name === 'qq_send_poke') {
     return ['👉 戳了戳对方'];
   }
@@ -615,7 +620,18 @@ function getLiveSessionDisplayName(key) {
   const k = String(key || '').trim();
   if (!k) return '';
   if (k === 'slang:learner') return '📚 黑话学习';
-  return String(liveSessionNames.get(k) || liveSessionsMap.get(k)?.displayName || '').trim();
+  const direct = String(liveSessionNames.get(k) || liveSessionsMap.get(k)?.displayName || '').trim();
+  if (direct) return direct;
+  const platMatch = /^(qq|wechat):(group|private):(\d+)$/i.exec(k);
+  if (platMatch && platMatch[1].toLowerCase() === 'qq') {
+    const bare = `${platMatch[2].toLowerCase()}:${platMatch[3]}`;
+    return String(liveSessionNames.get(bare) || liveSessionsMap.get(bare)?.displayName || '').trim();
+  }
+  if (/^(group|private):(\d+)$/i.test(k)) {
+    const qqKey = `qq:${k.toLowerCase()}`;
+    return String(liveSessionNames.get(qqKey) || liveSessionsMap.get(qqKey)?.displayName || '').trim();
+  }
+  return '';
 }
 
 function formatLiveSessionOption(key) {
@@ -653,6 +669,7 @@ function applyLiveSessionNames(mapObj) {
   syncLiveSessionSelects();
   renderLiveSessionChips();
   if (typeof rerenderUsageSessionNames === 'function') rerenderUsageSessionNames();
+  if (typeof refreshModelScopeNamesOnly === 'function') refreshModelScopeNamesOnly();
 }
 
 function setLiveConnState(state, text) {
@@ -897,9 +914,11 @@ function renderLiveSessionChips() {
 
 function applyLiveStatusSnapshot(status) {
   if (!status || typeof status !== 'object') return;
-  if (status.backend) currentBackend = String(status.backend);
-  if (status.defaultModel || status.defaultEffort) {
-    updateLiveModelChip(status.defaultModel || currentLiveModel, status.defaultEffort !== undefined ? status.defaultEffort : currentLiveEffort);
+  // SSE status.backend identifies the physical transport, not the configured
+  // bridge. A direct HTTP fallback must not switch the console out of AGY mode.
+  if (status.backend !== 'dsh') {
+    const engine = getChatEngineDisplay({ backend: 'agy-cli', agy: status });
+    if (engine.model) updateLiveModelChip(engine.model, engine.effort);
   }
   const sessions = Array.isArray(status.sessions) ? status.sessions : [];
   const activeSessionKeys = new Set();
@@ -919,8 +938,8 @@ function applyLiveStatusSnapshot(status) {
       sessionId: s.sessionId || '',
       key,
       conversationId: s.conversationId || '',
-      model: s.model || status.defaultModel || '',
-      effort: s.effort || status.defaultEffort || '',
+      model: (s.running && s.activeModel) || s.model || status.defaultModel || '',
+      effort: (s.running && s.activeEffort) || s.effort || status.defaultEffort || '',
       running: Boolean(s.running),
       queued: Number(s.queued) || 0,
       currentTool: s.currentTool || '',

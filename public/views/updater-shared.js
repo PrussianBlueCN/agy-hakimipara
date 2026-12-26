@@ -32,7 +32,6 @@ function hookLgSliderReactiveProps(input) {
     }
   } catch {}
 }
-
 var lgSliderResizeObs = null;
 function syncLgSliderWidth(wrap, { useRect = false } = {}) {
   if (!wrap || !wrap.style?.setProperty) return;
@@ -209,7 +208,6 @@ function setLgSliderPct(el) {
   const D_OVER = 23.5;
   const MAX_OVER_PX = 8.0;
   const OVER_TAU_PX = 32.0;
-
   function isBypassed() {
     const root = document.documentElement;
     if (!root) return false;
@@ -219,19 +217,16 @@ function setLgSliderPct(el) {
     if (typeof __reducedMotionQuery !== 'undefined' && __reducedMotionQuery && __reducedMotionQuery.matches) return true;
     return false;
   }
-
   function isNoMagnetic() {
     const root = document.documentElement;
     return Boolean(root && ((root.dataset && root.dataset.noMagnetic === '1') || root.getAttribute?.('data-no-magnetic') === '1'));
   }
-
   function getHost(target) {
     const input = target?.closest?.('input[type="range"].lg-slider');
     if (!input) return null;
     const wrap = input.closest?.('.lg-lens-slider') || input;
     return { input, wrap };
   }
-
   function getState(wrap, input) {
     let st = states.get(wrap);
     if (!st) {
@@ -257,7 +252,6 @@ function setLgSliderPct(el) {
     }
     return st;
   }
-
   function syncTargets(st) {
     const noMag = isNoMagnetic();
     if (st.active) {
@@ -283,7 +277,6 @@ function setLgSliderPct(el) {
       st.tTrack = 1;
     }
   }
-
   function setWrapVar(wrap, st, prop, val) {
     if (st.lastVars[prop] === val) return;
     st.lastVars[prop] = val;
@@ -293,7 +286,6 @@ function setLgSliderPct(el) {
   const qRangeUnit = (v) => (v <= 0.002 ? '0.0000' : (v >= 0.998 && v <= 1.002 ? '1.0000' : (Math.round(v * 250) / 250).toFixed(4)));
   const qRangeSkew = (v) => (Math.abs(v) < 0.04 ? '0deg' : (Math.round(v * 20) / 20).toFixed(2) + 'deg');
   const qRangePx = (v) => (Math.abs(v) < 0.02 ? '0px' : (Math.round(v * 50) / 50).toFixed(2) + 'px');
-
   function writeWrapVars(wrap, st) {
     const overClamped = Math.max(-12, Math.min(12, st.overX));
     const overRatio = Math.min(1, Math.abs(overClamped) / MAX_OVER_PX);
@@ -317,7 +309,6 @@ function setLgSliderPct(el) {
       wrap.classList?.toggle?.('is-subsiding', nextSubsiding);
     }
   }
-
   function resetWrapNeutral(wrap, st) {
     st.sx = 1; st.sy = 1; st.tx = 1; st.ty = 1; st.vx = 0; st.vy = 0;
     st.skew = 0; st.vSkew = 0; st.tSkew = 0;
@@ -328,7 +319,6 @@ function setLgSliderPct(el) {
     wrap.classList?.remove?.('is-subsiding');
     writeWrapVars(wrap, st);
   }
-
   function kick(wrap) {
     if (isBypassed()) {
       const st = states.get(wrap);
@@ -341,7 +331,6 @@ function setLgSliderPct(el) {
       rafId = requestAnimationFrame(step);
     }
   }
-
   function step(now) {
     if (isBypassed()) {
       for (const wrap of [...activeSet]) {
@@ -368,26 +357,21 @@ function setLgSliderPct(el) {
         const dPr = st.tPress > st.pressP ? D_PRESS_FORM : D_PRESS_SUB;
         st.vPress += ((st.tPress - st.pressP) * kPr - st.vPress * dPr) * sub;
         st.pressP += st.vPress * sub;
-
         st.vGel += ((st.tGel - st.gel) * K_GEL - st.vGel * D_GEL) * sub;
         st.gel += st.vGel * sub;
         st.tGel *= Math.max(0, 1 - 14 * sub);
-
         st.vOverX += ((st.tOverX - st.overX) * K_OVER - st.vOverX * D_OVER) * sub;
         st.overX += st.vOverX * sub;
-
         const overRatio = Math.min(1, Math.abs(st.overX) / MAX_OVER_PX);
         const pr = Math.max(0, Math.min(1.02, st.pressP));
         const gelNow = noMag ? 0 : Math.max(0, Math.min(0.24, st.gel));
         const tsx = baseSx + (1.52 - baseSx) * pr + gelNow + overRatio * 0.16;
         const tsy = baseSy + (1.46 - baseSy) * pr - gelNow * 0.65 - overRatio * 0.18;
         const tTr = baseTr + (1.18 - baseTr) * pr - overRatio * 0.06;
-
         st.vx += ((tsx - st.sx) * K_SCALE - st.vx * D_SCALE) * sub;
         st.vy += ((tsy - st.sy) * K_SCALE - st.vy * D_SCALE) * sub;
         st.vTrack += ((tTr - st.track) * K_SCALE - st.vTrack * D_SCALE) * sub;
         st.vSkew += ((st.tSkew - st.skew) * K_SKEW - st.vSkew * D_SKEW) * sub;
-
         st.sx += st.vx * sub;
         st.sy += st.vy * sub;
         st.track += st.vTrack * sub;
@@ -412,7 +396,6 @@ function setLgSliderPct(el) {
     }
     rafId = activeSet.size > 0 ? requestAnimationFrame(step) : 0;
   }
-
   document.addEventListener('mouseover', (e) => {
     const host = getHost(e.target);
     if (!host || host.input.disabled || host.wrap.contains(e.relatedTarget)) return;
@@ -424,7 +407,6 @@ function setLgSliderPct(el) {
     }
     kick(host.wrap);
   });
-
   document.addEventListener('mouseout', (e) => {
     const host = getHost(e.target);
     if (!host || host.wrap.contains(e.relatedTarget)) return;
@@ -436,13 +418,11 @@ function setLgSliderPct(el) {
     }
     kick(host.wrap);
   });
-
   document.addEventListener('keydown', (e) => {
     if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'ArrowUp' || e.key === 'ArrowDown' || e.key === 'Home' || e.key === 'End' || e.key === 'PageUp' || e.key === 'PageDown') {
       lastKeyNavTs = performance.now();
     }
   }, true);
-
   document.addEventListener('pointerdown', (e) => {
     if (e.button !== undefined && e.button !== 0) return;
     const host = getHost(e.target);
@@ -471,7 +451,6 @@ function setLgSliderPct(el) {
     syncTargets(st);
     kick(host.wrap);
   });
-
   window.addEventListener('pointermove', (e) => {
     // 嵌入式 WebView / iframe 中拖出边界松手可能丢失 pointerup，检测到鼠标左键已松开 (buttons & 1 === 0) 时立即解除粘连拖拽
     if (e.pointerType === 'mouse' && typeof e.buttons === 'number' && (e.buttons & 1) === 0) {
@@ -514,7 +493,6 @@ function setLgSliderPct(el) {
       kick(wrap);
     }
   }, { passive: true });
-
   const releaseAllActive = (opts) => {
     const resetNativeDrag = Boolean(opts && typeof opts === 'object' && opts.resetNativeDrag === true);
     if (activeDragHost?.input) {
@@ -563,7 +541,6 @@ function setLgSliderPct(el) {
   window.addEventListener('pointercancel', releaseAllActive);
   window.addEventListener('blur', releaseAllActive);
   document.addEventListener('lostpointercapture', releaseAllActive);
-
   document.addEventListener('input', (e) => {
     const host = getHost(e.target);
     if (!host) return;
@@ -611,7 +588,6 @@ function setLgSliderPct(el) {
       kick(host.wrap);
     }
   }, true);
-
   if (typeof window !== 'undefined') {
     window.__lgSliderEngine = {
       getState: (wrap) => states.get(wrap),
@@ -626,7 +602,6 @@ function setLgSliderPct(el) {
       },
     };
   }
-
   upgradeLgGlassSliders(document);
 })();
 
@@ -636,7 +611,8 @@ function syncWakeSliderLabels() {
   if (probSlider && probLabel) {
     setLgSliderPct(probSlider);
     const pct = Math.max(0, Math.min(30, Math.round(Number(probSlider.value) || 0)));
-    probLabel.textContent = pct === 0 ? '0%（仅点名唤醒）' : `${pct}%（约每 ${Math.max(1, Math.round(100 / pct))} 句接 1 次）`;
+    probLabel.textContent = `${pct}%`;
+    probLabel.title = pct === 0 ? '0%（仅点名唤醒）' : `${pct}%（约每 ${Math.max(1, Math.round(100 / pct))} 句接 1 次）`;
   }
   const hourSlider = document.getElementById('v2HourLimitSlider');
   const hourLabel = document.getElementById('v2HourLimitSliderVal');
@@ -644,14 +620,16 @@ function syncWakeSliderLabels() {
     setLgSliderPct(hourSlider);
     const lim = Math.max(5, Math.min(60, Math.round(Number(hourSlider.value) || 12)));
     const directFloor = Math.max(lim * 3, 60);
-    hourLabel.textContent = `${lim} 次/时（@ 独立保底 ${directFloor} 次）`;
+    hourLabel.textContent = `${lim} 次/时`;
+    hourLabel.title = `${lim} 次/时（@ 独立保底 ${directFloor} 次）`;
   }
   const stickerSlider = document.getElementById('v2StickerProbSlider');
   const stickerLabel = document.getElementById('v2StickerProbSliderVal');
   if (stickerSlider && stickerLabel) {
     setLgSliderPct(stickerSlider);
     const pct = Math.max(0, Math.min(100, Math.round(Number(stickerSlider.value) ?? 100)));
-    stickerLabel.textContent = pct === 0
+    stickerLabel.textContent = `${pct}%`;
+    stickerLabel.title = pct === 0
       ? '0%（已硬性禁发表情包）'
       : (pct >= 100 ? '100%（不限，按语境自主发）' : `${pct}%（最多 ${pct}% 回复回合允许配表情）`);
   }
@@ -669,28 +647,32 @@ function syncWakeSliderLabels() {
       el.style.color = '';
     };
     if (conc === 0) {
-      concLabel.textContent = '0（∞ 无限制 · 高风险）';
+      concLabel.textContent = '0（∞ 不限）';
+      concLabel.title = '0（∞ 无限制 · 高风险）';
       setConcTone(concLabel, 'apple-fg-red');
       if (concNote) {
         concNote.textContent = '🚨 无限制并发（0）：所有群聊与私聊消息立即并行唤醒，极易触发上游 API 429 限流/熔断与高额度消耗！';
         setConcTone(concNote, 'apple-fg-red');
       }
     } else if (conc <= 2) {
-      concLabel.textContent = `${conc} 路并发（推荐默认，超限自动排队）`;
+      concLabel.textContent = `${conc} 路并发`;
+      concLabel.title = `${conc} 路并发（推荐默认，超限自动排队）`;
       setConcTone(concLabel, 'apple-fg-blue');
       if (concNote) {
         concNote.textContent = `默认 ${conc} 路并发最稳：多群或群聊+私聊超出时自动排队依次回复，不会丢消息。`;
         setConcTone(concNote, '');
       }
     } else if (conc <= 6) {
-      concLabel.textContent = `${conc} 路并发（⚠️ 注意限流风险）`;
+      concLabel.textContent = `${conc} 路并发`;
+      concLabel.title = `${conc} 路并发（注意限流风险）`;
       setConcTone(concLabel, 'apple-fg-amber');
       if (concNote) {
         concNote.textContent = `⚠️ 风险提示：并发调高至 ${conc} 路会加快多群响应，但会提高瞬时 Token 消耗与触发上游 429 限流的概率，建议按实际活跃群数适度设置。`;
         setConcTone(concNote, 'apple-fg-amber');
       }
     } else {
-      concLabel.textContent = `${conc} 路并发（🚨 高风险）`;
+      concLabel.textContent = `${conc} 路并发`;
+      concLabel.title = `${conc} 路并发（高风险）`;
       setConcTone(concLabel, 'apple-fg-red');
       if (concNote) {
         concNote.textContent = `🚨 高并发风险警告：同时并发 ${conc} 个会话极易触发上游 API 429 限流/熔断保护并快速消耗周额度，仅建议临时测试或高配额度下使用！`;
@@ -774,6 +756,8 @@ function fillSmartChimeForm(scRaw) {
   setSliderPctVal('v2ScChimeProb', sc.chimeProbability, 20);
   setSliderPctVal('v2ScPrivVoiceProb', sc.privateAutoVoiceProb, 0);
   setSliderPctVal('v2ScGroupVoiceProb', sc.groupAutoVoiceProb, 0);
+  setSliderPctVal('v2TtsPrivAutoVoiceProb', sc.privateAutoVoiceProb, 0);
+  setSliderPctVal('v2TtsGroupAutoVoiceProb', sc.groupAutoVoiceProb, 0);
   setSliderPctVal('v2ScPrivStickerProb', sc.privateAutoStickerProb, 25);
   setSliderPctVal('v2ScGroupStickerProb', sc.groupAutoStickerProb, 20);
   const thEl = document.getElementById('v2ScTopicThreshold');
@@ -796,9 +780,11 @@ function fillSmartChimeForm(scRaw) {
   setNumVal('v2ScBurstWindowSec', sc.burstWindowSec, 120);
   setNumVal('v2ScNoOwnerBrake', sc.noOwnerStreakBrake, 6);
   setNumVal('v2ScAutoVoiceMaxChars', sc.autoVoiceMaxChars, 60);
+  setNumVal('v2TtsAutoVoiceMaxChars', sc.autoVoiceMaxChars, 60);
   setNumVal('v2ScNightStart', sc.nightQuietStartHour, 1);
   setNumVal('v2ScNightEnd', sc.nightQuietEndHour, 8);
   syncSmartChimeSliderLabels();
+  if (typeof syncTtsSliderLabels === 'function') syncTtsSliderLabels();
 }
 
 function collectWakeSlidersPayload(forceSyncMode = true) {
@@ -812,6 +798,15 @@ function collectWakeSlidersPayload(forceSyncMode = true) {
   const stickerProb = stickerSlider
     ? Math.min(1, Math.max(0, Number((Number(stickerSlider.value) / 100).toFixed(2))))
     : null;
+  const syncMergedStickerProb = stickerProb === 0 && document.documentElement?.dataset?.devMode !== '1';
+  if (syncMergedStickerProb) {
+    const pctStr = String(Math.round(stickerProb * 100));
+    const privEl = document.getElementById('v2ScPrivStickerProb');
+    const grpEl = document.getElementById('v2ScGroupStickerProb');
+    if (privEl) privEl.value = pctStr;
+    if (grpEl) grpEl.value = pctStr;
+    syncSmartChimeSliderLabels();
+  }
   const concVal = concSlider && concSlider.value !== ''
     ? (() => {
         const raw = Number(concSlider.value);
@@ -831,13 +826,13 @@ function collectWakeSlidersPayload(forceSyncMode = true) {
         maxWakePerHour: hourLimit,
       },
       ...(stickerProb !== null ? { sticker: { sendProbability: stickerProb } } : {}),
+      ...(syncMergedStickerProb ? { smartChime: { privateAutoStickerProb: stickerProb, groupAutoStickerProb: stickerProb } } : {}),
       ...(concVal !== null ? { maxConcurrentTurns: concVal } : {}),
       activePreset: '',
       forceSyncSessions: forceSyncMode,
     },
   };
 }
-
 let __v2WakeSlidersAutoSaveTimer = null;
 function cancelWakeSlidersAutoSave() {
   if (__v2WakeSlidersAutoSaveTimer) {
@@ -887,7 +882,6 @@ function scheduleWakeSlidersAutoSave() {
     }
   }, 260);
 }
-
 document.getElementById('v2ProbSlider')?.addEventListener('input', function () {
   const recInput = document.getElementById('v2RecProb');
   if (recInput) recInput.value = (Number(this.value) / 100).toFixed(2);
@@ -895,7 +889,6 @@ document.getElementById('v2ProbSlider')?.addEventListener('input', function () {
   if (typeof updateV2PromptOverheadCard === 'function') updateV2PromptOverheadCard();
 });
 document.getElementById('v2ProbSlider')?.addEventListener('change', scheduleWakeSlidersAutoSave);
-
 document.getElementById('v2HourLimitSlider')?.addEventListener('input', function () {
   const hourInput = document.getElementById('v2MaxWakeHour');
   if (hourInput) hourInput.value = String(this.value);
@@ -903,20 +896,24 @@ document.getElementById('v2HourLimitSlider')?.addEventListener('input', function
   if (typeof updateV2PromptOverheadCard === 'function') updateV2PromptOverheadCard();
 });
 document.getElementById('v2HourLimitSlider')?.addEventListener('change', scheduleWakeSlidersAutoSave);
-
 document.getElementById('v2StickerProbSlider')?.addEventListener('input', function () {
+  const pct = Math.max(0, Math.min(100, Math.round(Number(this.value) || 0)));
   const spInput = document.getElementById('v2StickerSendProb');
-  if (spInput) spInput.value = (Number(this.value) / 100).toFixed(2);
+  if (spInput) spInput.value = (pct / 100).toFixed(2);
+  if (document.documentElement?.dataset?.devMode !== '1') {
+    const privEl = document.getElementById('v2ScPrivStickerProb');
+    const grpEl = document.getElementById('v2ScGroupStickerProb');
+    if (privEl) privEl.value = String(pct);
+    if (grpEl) grpEl.value = String(pct);
+  }
   syncWakeSliderLabels();
   if (typeof updateV2PromptOverheadCard === 'function') updateV2PromptOverheadCard();
 });
 document.getElementById('v2StickerProbSlider')?.addEventListener('change', scheduleWakeSlidersAutoSave);
-
 document.getElementById('v2ConcurrencySlider')?.addEventListener('input', function () {
   syncWakeSliderLabels();
 });
 document.getElementById('v2ConcurrencySlider')?.addEventListener('change', scheduleWakeSlidersAutoSave);
-
 (function bindSmartChimeControls() {
   const sliderIds = [
     'v2ScChimeProb',
@@ -975,7 +972,6 @@ document.getElementById('v2ConcurrencySlider')?.addEventListener('change', sched
   document.getElementById('v2AutoAsrEnabled')?.addEventListener('change', scheduleQuickSave);
   syncSmartChimeSliderLabels();
 })();
-
 document.getElementById('v2ApplyWakeSlidersBtn')?.addEventListener('click', async function () {
   if (__v2WakeSlidersAutoSaveTimer) {
     clearTimeout(__v2WakeSlidersAutoSaveTimer);
@@ -1023,84 +1019,80 @@ document.getElementById('v2ApplyWakeSlidersBtn')?.addEventListener('click', asyn
     this.disabled = false;
   }
 });
+// Prevent a contact-list response already in flight from resurrecting cleared entries.
+const contactCacheViewEpoch = { qq: 0, wechat: 0 };
 
-/**
- * 同步服务端白名单快照；若当前没有未保存草稿，则同步刷新输入框。
- */
-function applySavedWhitelistSnapshot(w) {
-  if (!w || typeof w !== 'object') return;
-  const ownerStr = w.ownerQQ != null ? String(w.ownerQQ).trim() : '';
-  const gArr = (w.allow?.groups || []).map((x) => String(x).trim()).filter(Boolean);
-  const pArr = (w.allow?.private || []).map((x) => String(x).trim()).filter(Boolean);
-  wlSavedState = {
-    ownerQQ: ownerStr,
-    groups: new Set(gArr),
-    privates: new Set(pArr),
-    loaded: true,
+function invalidateContactCacheView(platform, scope) {
+  contactCacheViewEpoch[platform]++;
+  const drop = (map) => {
+    for (const [key, entry] of map) {
+      const entryPlatform = entry?.platform || (String(key).startsWith('wechat:') ? 'wechat' : 'qq');
+      if (entryPlatform === platform) map.delete(key);
+    }
   };
-  if (!wlDraftDirty) {
-    const ownerEl = document.getElementById('obOwnerQQ');
-    const gEl = document.getElementById('obAllowGroups');
-    const pEl = document.getElementById('obAllowPrivate');
-    if (ownerEl && document.activeElement !== ownerEl) ownerEl.value = ownerStr;
-    if (gEl && document.activeElement !== gEl) gEl.value = gArr.join(', ');
-    if (pEl && document.activeElement !== pEl) pEl.value = pArr.join(', ');
-  }
-}
-
-function setsEqual(a, b) {
-  if (a.size !== b.size) return false;
-  for (const item of a) {
-    if (!b.has(item)) return false;
-  }
-  return true;
-}
-
-function computeWlDirty() {
-  if (!wlSavedState.loaded) return false;
-  const curOwner = String(document.getElementById('obOwnerQQ')?.value || '').trim();
-  const curGroups = parseCsvIdSet('obAllowGroups');
-  const curPrivates = parseCsvIdSet('obAllowPrivate');
-  return curOwner !== wlSavedState.ownerQQ
-    || !setsEqual(curGroups, wlSavedState.groups)
-    || !setsEqual(curPrivates, wlSavedState.privates);
-}
-
-function syncWlSaveBar() {
-  const bar = document.getElementById('wlSaveBar');
-  const hint = document.getElementById('wlDirtyHint');
-  const dirty = computeWlDirty();
-  wlDraftDirty = dirty;
-  if (!bar) return;
-  if (typeof window !== 'undefined' && typeof window.__lgAnimateSaveBarFlag === 'function') {
-    window.__lgAnimateSaveBarFlag(bar, 'is-dirty', dirty);
-  } else {
-    bar.classList.toggle('is-dirty', dirty);
-  }
-  if (dirty && hint) {
-    const gCnt = parseCsvIdSet('obAllowGroups').size;
-    const pCnt = parseCsvIdSet('obAllowPrivate').size;
-    const curOwner = String(document.getElementById('obOwnerQQ')?.value || '').trim();
-    hint.textContent = `白名单有未保存修改 · 已启用 ${gCnt} 个群、${pCnt} 位好友${curOwner ? ` · 管理员 ${curOwner}` : ''}`;
-  }
-}
-
-function revertWhitelistDraft() {
-  const ownerEl = document.getElementById('obOwnerQQ');
-  const gEl = document.getElementById('obAllowGroups');
-  const pEl = document.getElementById('obAllowPrivate');
-  if (ownerEl) ownerEl.value = wlSavedState.ownerQQ || '';
-  if (gEl) gEl.value = [...wlSavedState.groups].join(', ');
-  if (pEl) pEl.value = [...wlSavedState.privates].join(', ');
-  wlDraftDirty = false;
-  syncWlSaveBar();
+  if (scope !== 'contacts') drop(obLoadedGroupsMeta);
+  if (scope !== 'groups') drop(obLoadedFriendsMeta);
   if (typeof evaluateObQuotaRisk === 'function') evaluateObQuotaRisk();
   if (typeof renderUnifiedSessionsTable === 'function') renderUnifiedSessionsTable();
-  if (typeof syncDrawerWhitelistButton === 'function') syncDrawerWhitelistButton();
-  showConsoleToast('↩ 已恢复未保存的白名单与管理员修改');
 }
-
+const contactCachePanelVersion = new WeakMap();
+function renderContactCacheState(panel, paused) {
+  const platform = panel.dataset.contactCachePanel;
+  const state = paused?.[platform];
+  const el = panel.querySelector('[data-contact-cache-state]');
+  if (el && state) {
+    el.textContent = `好友同步：${state.contacts ? '已暂停' : '开启'}；群聊同步：${state.groups ? '已暂停' : '开启'}。`;
+  }
+}
+document.querySelectorAll('[data-contact-cache-panel]').forEach(panel => {
+  panel.addEventListener('toggle', async () => {
+    if (!panel.open) return;
+    const version = contactCachePanelVersion.get(panel) || 0;
+    try {
+      const result = await api('/api/contacts/cache');
+      if (result?.ok && version === (contactCachePanelVersion.get(panel) || 0)) renderContactCacheState(panel, result.paused);
+    } catch {}
+  });
+});
+async function handleContactCacheAction(button) {
+  const panel = button.closest('[data-contact-cache-panel]');
+  const platform = panel?.dataset.contactCachePanel;
+  const scopeEl = panel?.querySelector('[data-contact-cache-scope]');
+  const status = panel?.querySelector('[data-contact-cache-status]');
+  const scope = scopeEl?.value;
+  const action = button.dataset.contactCacheAction;
+  if (!['qq', 'wechat'].includes(platform) || !['all', 'contacts', 'groups'].includes(scope) || !['clear', 'resume'].includes(action) || panel.getAttribute('aria-busy') === 'true') return;
+  const label = platform === 'qq' ? 'QQ' : '微信';
+  const range = { all: '好友和群聊', contacts: '好友', groups: '群聊' }[scope];
+  const controls = panel.querySelectorAll('button, select');
+  panel.setAttribute('aria-busy', 'true');
+  for (const control of controls) control.disabled = true;
+  try {
+    if (action === 'clear' && !await uiConfirm(`清理插件本地的 ${label}${range}缓存，并暂停同步？不会修改好友关系、群成员身份、聊天记录、身份绑定或白名单。`)) return;
+    const result = await api(`/api/contacts/cache/${action}`, 'POST', { platform, scope });
+    if (!result?.ok) throw new Error(result?.error || '操作未完成');
+    contactCachePanelVersion.set(panel, (contactCachePanelVersion.get(panel) || 0) + 1);
+    renderContactCacheState(panel, result.paused);
+    if (action === 'clear') invalidateContactCacheView(platform, scope);
+    if (platform === 'wechat' && typeof loadWechatDiscoveredChats === 'function') {
+      // The paged endpoint only reads local data; don't request a full sync.
+      void loadWechatDiscoveredChats({ page: 1 });
+    }
+    if (status) status.textContent = action === 'clear'
+      ? `已清理 ${label}${range}缓存并暂停同步。`
+      : `已恢复 ${label}${range}同步，可手动重新拉取名单。`;
+  } catch (error) {
+    if (status) status.textContent = `操作失败：${error?.message || '请重试'}`;
+  } finally {
+    panel.removeAttribute('aria-busy');
+    for (const control of controls) control.disabled = false;
+  }
+}
+document.querySelectorAll('[data-contact-cache-action]').forEach(button => {
+  button.addEventListener('click', () => void handleContactCacheAction(button));
+});
 async function fetchContactsQuietly({ manual = false } = {}) {
+  const requestEpoch = { ...contactCacheViewEpoch };
   const btn = document.getElementById('obLoadContactsBtn');
   const msg = document.getElementById('obContactsMsg');
   if (manual && btn) btn.disabled = true;
@@ -1117,12 +1109,12 @@ async function fetchContactsQuietly({ manual = false } = {}) {
       }
       return;
     }
-
     const namePatch = {};
     for (const g of (r.groups || [])) {
       const gid = String(g.group_id || '').trim();
       if (!gid) continue;
       const plat = g.platform === 'wechat' ? 'wechat' : 'qq';
+      if (requestEpoch[plat] !== contactCacheViewEpoch[plat]) continue;
       const metaKey = g.contactKey || `${plat}:${gid}`;
       obLoadedGroupsMeta.set(metaKey, g);
       if (g.group_name) {
@@ -1134,6 +1126,7 @@ async function fetchContactsQuietly({ manual = false } = {}) {
       const uid = String(f.user_id || '').trim();
       if (!uid) continue;
       const plat = f.platform === 'wechat' ? 'wechat' : 'qq';
+      if (requestEpoch[plat] !== contactCacheViewEpoch[plat]) continue;
       if (plat === 'qq' && r.self && String(r.self.user_id) === uid) continue;
       if (plat === 'wechat' && r.wechatSelf && String(r.wechatSelf.user_id) === uid) continue;
       const metaKey = f.contactKey || `${plat}:${uid}`;
@@ -1147,14 +1140,15 @@ async function fetchContactsQuietly({ manual = false } = {}) {
     if (typeof applyLiveSessionNames === 'function' && Object.keys(namePatch).length > 0) {
       applyLiveSessionNames(namePatch);
     }
-
+    if (typeof refreshModelScopeNamesOnly === 'function') {
+      refreshModelScopeNamesOnly();
+    }
     // 新用户尚未配置任何白名单且暂无会话时，自动切到「全部」视图方便直接拨开关勾选
     if (typeof maybeSwitchSessionsFilterForEmptySetup === 'function') {
       maybeSwitchSessionsFilterForEmptySetup();
     }
     if (typeof evaluateObQuotaRisk === 'function') evaluateObQuotaRisk();
     if (typeof renderUnifiedSessionsTable === 'function') renderUnifiedSessionsTable();
-
     if (manual && msg) {
       const gLen = r.groups?.length || 0;
       const fLen = r.friends?.length || 0;
@@ -1170,91 +1164,6 @@ async function fetchContactsQuietly({ manual = false } = {}) {
     if (manual && btn) btn.disabled = false;
   }
 }
-
-async function saveWhitelistChanges() {
-  const saveBtn = document.getElementById('wlSaveBtn');
-  const legacyBtn = document.getElementById('obSaveWhitelistBtn');
-  const barMsg = document.getElementById('wlSaveMsg');
-  const legacyMsg = document.getElementById('obWhitelistMsg');
-  if (saveBtn) saveBtn.disabled = true;
-  if (legacyBtn) legacyBtn.disabled = true;
-
-  const splitIds = (v) => String(v || '').split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean);
-  const ownerRaw = String(document.getElementById('obOwnerQQ')?.value || '').trim();
-  const groupsList = splitIds(document.getElementById('obAllowGroups')?.value);
-  const privateList = splitIds(document.getElementById('obAllowPrivate')?.value);
-  const payload = {
-    ownerQQ: ownerRaw || null,
-    allow: {
-      groups: groupsList,
-      private: privateList,
-    },
-  };
-
-  try {
-    const r = await api('/api/whitelist', 'POST', payload);
-    if (r && r.ok) {
-      wlDraftDirty = false;
-      applySavedWhitelistSnapshot({
-        ownerQQ: r.ownerQQ !== undefined ? r.ownerQQ : (ownerRaw || null),
-        allow: r.allow || { groups: groupsList, private: privateList },
-      });
-      const bar = document.getElementById('wlSaveBar');
-      if (bar) {
-        if (typeof window !== 'undefined' && typeof window.__lgAnimateSaveBarFlag === 'function') {
-          window.__lgAnimateSaveBarFlag(bar, 'is-saved', true);
-        } else {
-          bar.classList.add('is-saved');
-        }
-      }
-      syncWlSaveBar();
-      if (barMsg) { barMsg.textContent = '✅ 白名单与管理员已保存生效'; barMsg.className = 'meta ok'; }
-      if (legacyMsg) { legacyMsg.textContent = '✅ 白名单与管理员已保存生效'; legacyMsg.className = 'meta ok'; }
-      if (bar) {
-        setTimeout(() => {
-          if (typeof window !== 'undefined' && typeof window.__lgAnimateSaveBarFlag === 'function') {
-            window.__lgAnimateSaveBarFlag(bar, 'is-saved', false);
-          } else {
-            bar.classList.remove('is-saved');
-          }
-          if (barMsg) barMsg.textContent = '';
-        }, 1600);
-      }
-      showConsoleToast('✅ 白名单与管理员已保存');
-      await refresh();
-      if (typeof loadOnboardingConfig === 'function') void loadOnboardingConfig();
-      if (typeof renderUnifiedSessionsTable === 'function') renderUnifiedSessionsTable();
-      if (typeof syncDrawerWhitelistButton === 'function') syncDrawerWhitelistButton();
-    } else {
-      const errText = '❌ ' + (r?.error || '保存失败');
-      if (barMsg) { barMsg.textContent = errText; barMsg.className = 'meta err'; }
-      if (legacyMsg) { legacyMsg.textContent = errText; legacyMsg.className = 'meta err'; }
-      showConsoleToast(errText);
-    }
-  } catch (err) {
-    const errText = '❌ ' + (err?.message ?? err);
-    if (barMsg) { barMsg.textContent = errText; barMsg.className = 'meta err'; }
-    if (legacyMsg) { legacyMsg.textContent = errText; legacyMsg.className = 'meta err'; }
-  } finally {
-    if (saveBtn) saveBtn.disabled = false;
-    if (legacyBtn) legacyBtn.disabled = false;
-  }
-}
-
-document.getElementById('obLoadContactsBtn')?.addEventListener('click', () => void fetchContactsQuietly({ manual: true }));
-document.getElementById('obSaveWhitelistBtn')?.addEventListener('click', () => void saveWhitelistChanges());
-document.getElementById('wlSaveBtn')?.addEventListener('click', () => void saveWhitelistChanges());
-document.getElementById('wlRevertBtn')?.addEventListener('click', revertWhitelistDraft);
-
-['obOwnerQQ', 'obAllowGroups', 'obAllowPrivate'].forEach((inputId) => {
-  document.getElementById(inputId)?.addEventListener('input', () => {
-    syncWlSaveBar();
-    if (typeof evaluateObQuotaRisk === 'function') evaluateObQuotaRisk();
-    if (typeof renderUnifiedSessionsTable === 'function') renderUnifiedSessionsTable();
-    if (typeof syncDrawerWhitelistButton === 'function') syncDrawerWhitelistButton();
-  });
-});
-
 document.getElementById('openExternalBrowser').addEventListener('click', async function () {
   const btn = this;
   btn.disabled = true;
@@ -1343,7 +1252,6 @@ document.getElementById('openExternalBrowser').addEventListener('click', async f
   const bannerDetailBtn = document.getElementById('updateBannerDetailBtn');
   const bannerDismissBtn = document.getElementById('updateBannerDismissBtn');
   const notifyOwnerChk = document.getElementById('updNotifyOwnerChk');
-
   const DISMISS_STORAGE_KEY = 'hakimi_dismissed_update_key';
   let cachedLocal = null;
   let updateInProgress = false;
@@ -1354,14 +1262,12 @@ document.getElementById('openExternalBrowser').addEventListener('click', async f
   let stableBranchName = 'main';
   let betaBranchName = 'beta';
   let remoteBranchAvailable = true;
-
   function readDismissedUpdateKey() {
     try { return String(localStorage.getItem(DISMISS_STORAGE_KEY) || ''); } catch { return ''; }
   }
   function saveDismissedUpdateKey(k) {
     try { localStorage.setItem(DISMISS_STORAGE_KEY, String(k || '')); } catch {}
   }
-
   function syncChannelUi(updCfg = null) {
     if (updCfg && typeof updCfg === 'object') {
       const betaOn = typeof updCfg.betaEnabled === 'boolean'
@@ -1397,9 +1303,7 @@ document.getElementById('openExternalBrowser').addEventListener('click', async f
         : `GitHub 远端最新版本 (${curBranch})`;
     }
   }
-
   const UPD_STEP_ORDER = ['download', 'sync', 'mcp', 'restart'];
-
   function mapBackendStageToStep(stage) {
     const s = String(stage || '').toLowerCase();
     if (s === 'prepare' || s === 'remote' || s === 'download') return 'download';
@@ -1408,7 +1312,6 @@ document.getElementById('openExternalBrowser').addEventListener('click', async f
     if (s === 'restart' || s === 'done') return 'restart';
     return '';
   }
-
   function formatUpdSpeed(bps) {
     const n = Number(bps) || 0;
     if (n <= 0) return '0 B/s';
@@ -1416,7 +1319,6 @@ document.getElementById('openExternalBrowser').addEventListener('click', async f
     if (n >= 1024) return `${Math.round(n / 1024)} KB/s`;
     return `${Math.round(n)} B/s`;
   }
-
   function formatUpdBytes(bytes) {
     const n = Number(bytes) || 0;
     if (n <= 0) return '';
@@ -1424,7 +1326,6 @@ document.getElementById('openExternalBrowser').addEventListener('click', async f
     if (n >= 1024) return `${Math.round(n / 1024)} KB`;
     return `${Math.round(n)} B`;
   }
-
   // 更新液态玻璃进度条数值、实时网速、阶段文案与 4 步进度指示点
   function setUpdateProgress(percent, stageText, { state = 'running', step = '', speedText = '', stalled = false } = {}) {
     if (!progressWrapEl) return;
@@ -1460,7 +1361,6 @@ document.getElementById('openExternalBrowser').addEventListener('click', async f
       });
     }
   }
-
   function resetUpdateProgress() {
     if (!progressWrapEl) return;
     progressWrapEl.hidden = true;
@@ -1477,7 +1377,6 @@ document.getElementById('openExternalBrowser').addEventListener('click', async f
       progressFillEl.classList.remove('is-done', 'is-error');
     }
   }
-
   function fmtVer(ver) {
     const clean = String(ver || '2.0.0').trim().replace(/^v/i, '').split('+')[0];
     if (!clean) return '2.0';
@@ -1485,7 +1384,6 @@ document.getElementById('openExternalBrowser').addEventListener('click', async f
     const parts = clean.split('.');
     return (parts.length === 3 && parts[2] === '0') ? (parts[0] + '.' + parts[1]) : (clean || '2.0');
   }
-
   function renderLocalInfo(info, dataDir) {
     if (!info) return;
     cachedLocal = info;
@@ -1513,7 +1411,6 @@ document.getElementById('openExternalBrowser').addEventListener('click', async f
       btnLabel.textContent = brandVerTxt;
     }
   }
-
   async function runUpdateCheck({ silent = false, channelOverride = '' } = {}) {
     const reqChannel = channelOverride === 'beta' || channelOverride === 'stable' ? channelOverride : '';
     if (!silent) {
@@ -1540,7 +1437,6 @@ document.getElementById('openExternalBrowser').addEventListener('click', async f
       const isBetaChan = (r.channel || activeChannel) === 'beta';
       const chanPrefix = isBetaChan ? 'Beta ' : '';
       const locDisp = r.local?.displayVersion || fmtVer(r.local?.version);
-
       if (r.branchExists === false) {
         remoteBranchAvailable = false;
         currentRemoteUpdateKey = '';
@@ -1558,7 +1454,6 @@ document.getElementById('openExternalBrowser').addEventListener('click', async f
         }
         return;
       }
-
       remoteBranchAvailable = true;
       if (!updateInProgress) applyBtn.disabled = false;
       const rem = r.remote || {};
@@ -1664,7 +1559,6 @@ document.getElementById('openExternalBrowser').addEventListener('click', async f
       if (!silent) checkBtn.disabled = false;
     }
   }
-
   betaToggleChk?.addEventListener('change', async () => {
     if (updateInProgress) {
       betaToggleChk.checked = activeChannel === 'beta';
@@ -1695,7 +1589,6 @@ document.getElementById('openExternalBrowser').addEventListener('click', async f
     }
     void runUpdateCheck({ silent: false, channelOverride: nextChannel });
   });
-
   saveBetaBranchBtn?.addEventListener('click', async () => {
     if (updateInProgress) return;
     const nextBetaBranch = String(betaBranchInputEl?.value || '').trim() || 'beta';
@@ -1718,7 +1611,6 @@ document.getElementById('openExternalBrowser').addEventListener('click', async f
       saveBetaBranchBtn.disabled = false;
     }
   });
-
   openBtn.addEventListener('click', async () => {
     document.getElementById('lgVolumetric')?.classList?.remove('is-playing');
     if (!updateInProgress) resetUpdateProgress();
@@ -1736,7 +1628,6 @@ document.getElementById('openExternalBrowser').addEventListener('click', async f
     }
     if (!updateInProgress) void runUpdateCheck({ silent: false });
   });
-
   closeBtn.addEventListener('click', () => overlay.classList.remove('open'));
   overlay.addEventListener('click', (ev) => {
     if (ev.target === overlay) overlay.classList.remove('open');
@@ -1766,7 +1657,6 @@ document.getElementById('openExternalBrowser').addEventListener('click', async f
       }
     } catch {}
   });
-
   applyBtn.addEventListener('click', async () => {
     if (!remoteBranchAvailable) return;
     updateInProgress = true;
@@ -1784,10 +1674,11 @@ document.getElementById('openExternalBrowser').addEventListener('click', async f
     setUpdateProgress(displayPct, `正在连接更新服务（${isBetaApply ? `Beta: ${targetApplyBranch}` : `正式版: ${targetApplyBranch}`}）…`, { state: 'running', step: 'download', speedText: '连接测速中…' });
     statusMsgEl.textContent = `⏳ 正在从 GitHub (${targetApplyBranch}) 下载最新代码、校验完整性并同步插件目录（约需 5~25 秒，请勿关闭）…`;
     statusMsgEl.className = 'meta';
-
     let pollStopped = false;
+    let progressPollInFlight = false;
     const progressPollTimer = setInterval(async () => {
-      if (pollStopped) return;
+      if (pollStopped || progressPollInFlight || document.hidden) return;
+      progressPollInFlight = true;
       try {
         const pr = await api('/api/system/update-progress');
         const p = pr?.progress;
@@ -1831,7 +1722,6 @@ document.getElementById('openExternalBrowser').addEventListener('click', async f
         }
       } catch {}
     }, 350);
-
     try {
       let r = await api('/api/system/update-apply', 'POST', {
         restart: true,
@@ -2066,7 +1956,7 @@ async function runPeriodicConsolePoll() {
   if (document.hidden || pollBusy) return;
   pollBusy = true;
   try {
-    const tasks = [refresh(), refreshSocialStatus()];
+    const tasks = [refresh()];
     if (currentConsolePage === 'overview' && typeof refreshOverviewLivePreview === 'function') {
       tasks.push(refreshOverviewLivePreview());
     }

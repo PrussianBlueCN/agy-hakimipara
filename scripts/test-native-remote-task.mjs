@@ -156,7 +156,7 @@ test('RemoteTask-2: 进程内秒回确认 + Standby Pool 0ms 零建连接管 + �
   await new Promise((r) => setTimeout(r, 15));
   assert.equal(sent.length, 3);
   assert.equal(sent[2].key, 'qq:private:10001');
-  assert.equal(sent[2].msg, '端口运行正常，内存占用 118MB。');
+  assert.equal(sent[2].msg, '[T1] 端口运行正常，内存占用 118MB。');
 });
 
 test('RemoteTask-3: || 首泡流式抢跑 + 完结 0-Token 直发回传 + 微信单行净化 + taskToken 自动脱敏', async () => {
@@ -228,13 +228,14 @@ test('RemoteTask-3: || 首泡流式抢跑 + 完结 0-Token 直发回传 + 微信
   assert.match(wechatSent[0].msg, /已接单 \[T1\]/);
   assert.equal(wechatSent[1].msg, '正在扫描配置文件与日志…');
   assert.equal(wechatSent[1].stageAtSend, 1, '首泡应在流式中途抢先发出');
+  assert.match(wechatSent[2].msg, /^\[T1\] /);
   assert.equal(wechatSent[2].msg.includes('\n'), false, '微信输出应自动压平为单行');
   assert.equal(wechatSent[2].msg.includes('rtk_'), false, 'taskToken 必须自动脱敏');
   assert.equal(wechatSent[2].msg.includes('[REDACTED_TASK_TOKEN]'), true);
   assert.equal(wechatSent[2].msg.includes('［CQ:face'), true);
 });
 
-test('RemoteTask-4: 内存 Promise 秒级拍板闭环：私聊免前缀直回 + 群聊多任务 #答 D2 精确路由', async () => {
+test('RemoteTask-4: 私聊普通消息不代答，显式 /答 与群聊多任务 #答 D2 仍可精确即时拍板', async () => {
   const sent = [];
   const runner = createRemoteTaskRunner({
     getCfg: () => ({ ownerQQ: '10001', remoteTask: { enabled: true } }),
@@ -262,13 +263,21 @@ test('RemoteTask-4: 内存 Promise 秒级拍板闭环：私聊免前缀直回 + 
   assert.equal(runner.hasPendingDecision('qq:private:10001'), true);
   assert.match(sent[sent.length - 1].msg, /请选择数据库备份策略/);
 
+  for (const plainContent of ['2', '同意', '今天吃什么']) {
+    const chat = await runner.tryHandleIncomingMessage({
+      key: 'qq:private:10001', kind: 'private', incomingChannel: 'qq',
+      userId: '10001', plainContent, isOwner: true,
+    });
+    assert.equal(chat.handled, false);
+    assert.equal(runner.hasPendingDecision('qq:private:10001'), true);
+  }
   const wakeT0 = Date.now();
   const replyRes = await runner.tryHandleIncomingMessage({
     key: 'qq:private:10001',
     kind: 'private',
     incomingChannel: 'qq',
     userId: '10001',
-    plainContent: '2',
+    plainContent: '/答 D1 2',
     isOwner: true,
   });
   const decisionOut = await askPromise;
@@ -438,12 +447,19 @@ test('RemoteTask-5: taskToken 严格鉴权 + MCP 作用域隔离 + 跨群因果�
   await new Promise((r) => setTimeout(r, 5));
   assert.match(sent[sent.length - 1].msg, /污染态高危动作确认/);
 
+  const ordinary = await runner.tryHandleIncomingMessage({
+    key: 'qq:private:10001', kind: 'private', incomingChannel: 'qq',
+    userId: '10001', plainContent: '1', isOwner: true,
+  });
+  assert.equal(ordinary.handled, false, '普通数字不能批准跨群发送');
+  assert.equal(runner.hasPendingDecision('qq:private:10001'), true);
+  assert.equal(sent.filter((s) => s.key === 'qq:group:777888').length, beforeCount);
   await runner.tryHandleIncomingMessage({
     key: 'qq:private:10001',
     kind: 'private',
     incomingChannel: 'qq',
     userId: '10001',
-    plainContent: '2',
+    plainContent: '/答 D1 2',
     isOwner: true,
   });
   const deniedOut = await gatedDeniedPromise;
@@ -462,7 +478,7 @@ test('RemoteTask-5: taskToken 严格鉴权 + MCP 作用域隔离 + 跨群因果�
     kind: 'private',
     incomingChannel: 'qq',
     userId: '10001',
-    plainContent: '1',
+    plainContent: '#答 D2 1',
     isOwner: true,
   });
   const allowedOut = await gatedAllowedPromise;
@@ -905,7 +921,7 @@ test('RemoteTask-8: 沙盒精准隔离端到端回归：真实 stateDir 下 /agy
     assert.deepEqual(finalIds, ['cat-group-session-01', 'cat-group-session-02']);
     assert.equal(unregisterCatClientConversation(tmpStateDir, 'not-exist'), false);
   } finally {
-    fs.rmSync(tmpRoot, { recursive: true, force: true });
+    fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
   }
 });
 
@@ -916,6 +932,7 @@ test('RemoteTask-9: agy-cli 模式直跑（零调用桌面端 LS + || 首泡流�
   const cliCalls = [];
 
   const cfg = {
+    ownerQQ: '10001',
     agy: { backendMode: 'agy-cli', binaryPath: '/usr/local/bin/agy', effort: 'medium' },
     remoteTask: { enabled: true, model: 'pro', streamFirstBubble: true },
   };
@@ -969,7 +986,7 @@ test('RemoteTask-9: agy-cli 模式直跑（零调用桌面端 LS + || 首泡流�
   assert.equal(cliCalls.length, 1);
   assert.equal(cliCalls[0].model, 'pro');
   assert.equal(sent.some((s) => s.msg === '收到台湾机任务'), true, 'agy-cli 模式应支持 || 首泡流式抢跑');
-  assert.equal(sent.some((s) => s.msg === 'CLI 远程派活执行完毕。'), true, 'agy-cli 模式应完整回传剩余正文');
+  assert.equal(sent.some((s) => s.msg === '[T1] CLI 远程派活执行完毕。'), true, 'agy-cli 模式应完整回传剩余正文');
 
   // 2) auto 模式下桌面端 LS 不可用时自动无缝回退至 agy-cli
   cfg.agy.backendMode = 'auto';
@@ -987,4 +1004,424 @@ test('RemoteTask-9: agy-cli 模式直跑（零调用桌面端 LS + || 首泡流�
   assert.equal(lsCalls, 1, 'auto 模式应先尝试桌面端 LS');
   assert.equal(cliCalls.length, 2, '桌面端 LS 未运行时 auto 模式应自动回退至 agy-cli');
   assert.equal(cliCalls[1].model, 'flash');
+});
+
+test('RemoteTask-10: 引用回复任务气泡免 /agy 前缀自动续派、运行中未建连追补排队继承 conversationId 及引用取消', async () => {
+  let msgSeq = 5000;
+  const sent = [];
+  const execCalls = [];
+  let releaseFirstTurn;
+  let releaseThirdTurn;
+
+  const runner = createRemoteTaskRunner({
+    ROOT: process.cwd(),
+    workspaceDir: process.cwd(),
+    getCfg: () => ({
+      ownerQQ: '10001',
+      remoteTask: { enabled: true, model: 'pro', allowChatDispatch: true },
+    }),
+    sendToQQ: async (key, msg, opts = {}) => {
+      msgSeq += 1;
+      const mid = String(msgSeq);
+      sent.push({ key, msg, mid });
+      opts?.onSentMessageId?.(mid);
+      return true;
+    },
+    createStandbyCascadeFn: async () => null,
+    executeClientLsTurnFn: async (opts) => {
+      execCalls.push({
+        turn: execCalls.length + 1,
+        conversationId: opts.conversationId || '',
+        promptText: opts.promptText,
+      });
+      if (execCalls.length === 1) {
+        await new Promise((resolve) => { releaseFirstTurn = resolve; });
+        opts.onConversationId?.('conv-quote-inherit-01');
+        return { response: '第一轮分析完成', conversationId: 'conv-quote-inherit-01', aborted: false };
+      }
+      if (execCalls.length === 2) {
+        return { response: '追补修复完成', conversationId: opts.conversationId || 'conv-quote-inherit-01', aborted: false };
+      }
+      await new Promise((resolve) => {
+        releaseThirdTurn = resolve;
+        opts.signal?.addEventListener('abort', () => resolve(), { once: true });
+      });
+      return { response: '', conversationId: opts.conversationId || 'conv-quote-inherit-01', aborted: Boolean(opts.signal?.aborted) };
+    },
+  });
+
+  // 1) 发起任务 T1（此时 T1 还在运行中且尚未拿到 conversationId）
+  const r1 = await runner.tryHandleIncomingMessage({
+    key: 'qq:private:10001',
+    kind: 'private',
+    incomingChannel: 'qq',
+    userId: '10001',
+    plainContent: '/agy 检查部署配置',
+    isOwner: true,
+  });
+  assert.equal(r1.handled, true);
+  assert.equal(runner.getStatusSnapshot().tasks[0]?.taskId, 'T1');
+  const t1AckMid = sent.find((s) => s.msg.includes('T1'))?.mid;
+  assert.ok(t1AckMid, '应通过 onSentMessageId 记录 T1 确认气泡的 message_id');
+
+  // 2) T1 尚未拿到 conversationId 时，主人直接引用 T1 气泡追补（不带 /agy）
+  const r2 = await runner.tryHandleIncomingMessage({
+    key: 'qq:private:10001',
+    kind: 'private',
+    incomingChannel: 'qq',
+    userId: '10001',
+    plainContent: '顺便把超时改成 30 秒',
+    isOwner: true,
+    quotedMessageId: t1AckMid,
+  });
+  assert.equal(r2.handled, true, '引用任务气泡免 /agy 应自动命中续派');
+  assert.equal(runner.getStatusSnapshot().tasks.some((t) => t.taskId === 'T2'), true);
+  assert.equal(execCalls.length, 1, 'T2 应在 T1 完成前串行排队，不能并发抢跑');
+
+  // 放行 T1，验证 T2 继承 T1 新生成的 conversationId
+  releaseFirstTurn();
+  for (let i = 0; i < 40; i += 1) {
+    if (execCalls.length >= 2 && runner.getStatusSnapshot().tasks.find((t) => t.taskId === 'T2')?.status === 'completed') break;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.equal(execCalls.length, 2);
+  assert.equal(execCalls[1].conversationId, 'conv-quote-inherit-01', 'T2 必须继承父任务 T1 结束后获得的 conversationId');
+
+  assert.equal(runner.getStatusSnapshot().tasks.find(t => t.taskId === 'T2')?.dialogId, 'T1');
+  // 3) 第三次执行属于新对话 T2，引用对应气泡只中止这轮。
+  const beforeThird = sent.length;
+  const r3 = await runner.tryHandleIncomingMessage({
+    key: 'qq:private:10001',
+    kind: 'private',
+    incomingChannel: 'qq',
+    userId: '10001',
+    plainContent: '/agy 重跑全量测试',
+    isOwner: true,
+  });
+  assert.equal(r3.handled, true);
+  assert.equal(runner.getStatusSnapshot().tasks.some((t) => t.taskId === 'T3'), true);
+  assert.equal(runner.getStatusSnapshot().tasks.find(t => t.taskId === 'T3')?.dialogId, 'T2');
+  const t3AckMid = sent.slice(beforeThird).find(s => s.msg.includes('[T2]'))?.mid;
+  assert.ok(t3AckMid);
+
+  const rCancel = await runner.tryHandleIncomingMessage({
+    key: 'qq:private:10001',
+    kind: 'private',
+    incomingChannel: 'qq',
+    userId: '10001',
+    plainContent: '别跑了',
+    isOwner: true,
+    quotedMessageId: t3AckMid,
+  });
+  assert.equal(rCancel.handled, true);
+  releaseThirdTurn?.();
+  await new Promise((r) => setTimeout(r, 20));
+  const t3Snap = runner.getStatusSnapshot().tasks.find((t) => t.taskId === 'T3');
+  assert.equal(t3Snap?.status, 'cancelled', '引用运行中任务气泡说「别跑了」应直接取消该任务');
+  assert.equal(runner.getStatusSnapshot().tasks.find(t => t.taskId === 'T2')?.status, 'completed');
+});
+
+test('RemoteTask-11: 拒绝旧版主人聊天入口及会话令牌代用，主人显式命令保留结果回写与状态查询', async () => {
+  const sent = [];
+  const delivered = [];
+  const cfg = {
+    ownerQQ: '10001',
+    remoteTask: { enabled: true, model: 'pro', allowChatDispatch: true },
+  };
+
+  const runner = createRemoteTaskRunner({
+    ROOT: process.cwd(),
+    workspaceDir: process.cwd(),
+    getCfg: () => cfg,
+    sendToQQ: async (key, msg) => {
+      sent.push({ key, msg });
+      return true;
+    },
+    onTaskResultDelivered: (task, summary) => {
+      delivered.push({ taskId: task.taskId, status: task.status, summary });
+    },
+    createStandbyCascadeFn: async () => null,
+    executeClientLsTurnFn: async () => ({
+      response: '已排查完毕：配置端口为 8080，未发现冲突。',
+      conversationId: 'conv-owner-chat-01',
+      aborted: false,
+    }),
+  });
+
+  // 1) 通过路由挂载测试真实鉴权与群聊拦截
+  const { createRemoteTaskRoutes } = await import('../src/routes/remote-task.js');
+  const routeHandler = createRemoteTaskRoutes({
+    remoteTaskRunner: runner,
+    getCfg: () => cfg,
+    agentTokenOk: (key, tok) => tok === 'valid-agent-tok' && Boolean(key),
+    isOwnerPrivateSessionKey: (key) => key === 'private:10001' || key === 'qq:private:10001',
+  });
+  const callOwnerChat = async (agentTok, body, endpoint = 'owner-chat') => {
+    const out = {};
+    const handled = await routeHandler(
+      { method: 'POST', headers: { 'x-agent-token': agentTok } },
+      {},
+      new URL('http://127.0.0.1/api/remote-task/agent/' + endpoint),
+      {
+        readBody: async () => body,
+        sendJson: (data, status = 200) => { out.status = status; out.data = data; },
+      },
+    );
+    assert.equal(handled, true);
+    return out;
+  };
+
+  // 1a) 群聊请求 → 403 硬拒绝
+  const resGroup = await callOwnerChat('valid-agent-tok', { key: 'group:20002', action: 'dispatch', task: '查日志' });
+  assert.equal(resGroup.status, 403);
+
+  // 1b) 无效 agentToken → 403
+  const resBadTok = await callOwnerChat('wrong-tok', { key: 'private:10001', action: 'dispatch', task: '查日志' });
+  assert.equal(resBadTok.status, 403);
+
+  // 1c) 即使导入旧版开启配置，主人的有效聊天令牌也不能启动或控制任务。
+  for (const action of ['dispatch', 'status', 'cancel']) {
+    const res = await callOwnerChat('valid-agent-tok', {
+      key: 'private:10001', action, task: '检查当前端口占用情况', taskId: 'T1',
+    });
+    assert.equal(res.status, 403);
+    assert.equal(res.data?.ok, false);
+  }
+  const badTask = await callOwnerChat('valid-agent-tok', {
+    action: 'list_contacts', taskToken: 'valid-agent-tok',
+  }, 'call');
+  assert.equal(badTask.status, 403);
+  assert.equal(badTask.data?.ok, false);
+  assert.equal(runner.getStatusSnapshot().tasks.length, 0);
+  assert.equal(delivered.length, 0);
+  assert.equal(sent.length, 0);
+
+  // 2) 同一主人主动发送命令，可正常执行并回写结果。
+  const fromOwner = plainContent => runner.tryHandleIncomingMessage({
+    key: 'qq:private:10001', kind: 'private', incomingChannel: 'qq',
+    userId: '10001', isOwner: true, plainContent,
+  });
+  assert.equal((await fromOwner('/agy 新建 检查当前端口占用情况')).handled, true);
+
+  for (let i = 0; i < 40; i += 1) {
+    if (delivered.length > 0) break;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.equal(delivered.length, 1, '任务完成后应回调 onTaskResultDelivered 回写主人私聊上下文');
+  assert.equal(delivered[0].taskId, 'T1');
+  assert.equal(delivered[0].status, 'completed');
+  assert.match(delivered[0].summary, /8080/);
+  assert.ok(sent.some(s => s.key === 'qq:private:10001' && s.msg.includes('8080')));
+
+  const beforeStatus = sent.length;
+  assert.equal((await fromOwner('/agy 状态 T1')).handled, true);
+  assert.ok(sent.slice(beforeStatus).some(s => s.key === 'qq:private:10001' && s.msg.includes('T1')));
+  assert.equal(runner.getStatusSnapshot().tasks.length, 1);
+
+  // 3) 显式关闭时也拒绝旧版入口。
+  cfg.remoteTask.allowChatDispatch = false;
+  const resOff = await callOwnerChat('valid-agent-tok', { key: 'private:10001', action: 'dispatch', task: '再查一次' });
+  assert.equal(resOff.status, 403);
+  assert.equal(runner.getStatusSnapshot().tasks.length, 1);
+});
+
+test('RemoteTask-12: 旧 /mt 不接管聊天，resume 仅定位，引用定位消息、引用结果和显式编号才续接', async t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hakimi-dialog-test-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const key = 'qq:private:10001';
+  const cfg = { ownerQQ: '10001', remoteTask: { enabled: true, model: 'pro' } };
+  const stateFile = path.join(tmp, 'remote-tasks.json');
+  fs.writeFileSync(stateFile, JSON.stringify({
+    version: 1, taskSeq: 0, tasks: [], savedAt: Date.now(),
+    multiturnSessions: [{
+      sessionKey: key, userId: '10001', model: 'pro', active: true, paused: false,
+      taskId: 'T8', rootTaskId: 'T8', conversationId: 'conv-legacy-mt', updatedAt: Date.now(),
+    }],
+  }));
+  const sent = [];
+  const execCalls = [];
+  const runner = createRemoteTaskRunner({
+    ROOT: tmp, stateDir: tmp, workspaceDir: tmp,
+    getCfg: () => cfg,
+    sendToQQ: async (target, msg, opts = {}) => {
+      const mid = String(8500 + sent.length);
+      sent.push({ target, msg, mid });
+      opts.onSentMessageId?.(mid);
+      return true;
+    },
+    createStandbyCascadeFn: async () => null,
+    executeClientLsTurnFn: async opts => {
+      const turn = execCalls.length + 1;
+      const previous = opts.conversationId || '';
+      const conversationId = previous || 'conv-dialog-' + turn;
+      execCalls.push({ previous, conversationId, prompt: opts.promptText });
+      opts.onConversationId?.(conversationId);
+      return { response: '执行完毕-' + turn, conversationId, aborted: false };
+    },
+  });
+  const chat = (plainContent, quotedMessageId = null, group = false) => runner.tryHandleIncomingMessage({
+    key: group ? 'qq:group:90001' : key, kind: group ? 'group' : 'private',
+    incomingChannel: 'qq', userId: '10001', isOwner: true, plainContent, quotedMessageId,
+  });
+  const noCapture = async (text, group = false) => {
+    const count = execCalls.length;
+    const before = sent.length;
+    assert.equal((await chat(text, null, group)).handled, false, text);
+    assert.equal(sent.length, before, text);
+    assert.equal(execCalls.length, count, text);
+    assert.equal(runner.getStatusSnapshot().tasks.length, count, text);
+  };
+  const run = async (text, expectedDialog, quote = null) => {
+    const index = execCalls.length + 1;
+    const start = sent.length;
+    assert.equal((await chat(text, quote)).handled, true, text);
+    const task = () => runner.getStatusSnapshot().tasks.find(x => x.taskId === 'T' + index);
+    for (let i = 0; i < 60 && task()?.status !== 'completed'; i++) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.equal(task()?.status, 'completed', text);
+    assert.equal(task().dialogId, expectedDialog, text);
+    assert.equal(execCalls.length, index, text);
+    const result = sent.slice(start).find(s => s.target === key && s.msg.includes('执行完毕-' + index));
+    assert.ok(result, text);
+    assert.ok(result.msg.includes('[' + expectedDialog + ']'), result.msg);
+    return result.mid;
+  };
+
+  await noCapture('晚饭吃什么呀');
+  for (const prefix of ['/', '#', '!']) {
+    for (const suffix of ['', '-pause', '-continue', '-resume', '-cancel', '-new', '-status', '-end']) {
+      await noCapture(prefix + 'mt' + suffix + (['', '-new', '-continue'].includes(suffix) ? ' 检查数据库' : ''));
+    }
+  }
+  await noCapture('/mt 群里跑个分析', true);
+  await noCapture('今天群里聊什么', true);
+  await noCapture('结束任务');
+  const first = await run('/agy 检查数据库连接池', 'T1');
+  await run('/agy 查看磁盘使用情况', 'T2');
+  assert.deepEqual(execCalls.map(c => c.previous), ['', '']);
+
+  const beforeList = sent.length;
+  assert.equal((await chat('/agy resume')).handled, true);
+  const list = sent.slice(beforeList);
+  const overview1 = list.find(s => s.msg.includes('T1'));
+  const overview2 = list.find(s => s.msg.includes('T2'));
+  assert.ok(overview1 && overview2);
+  assert.notEqual(overview1.mid, overview2.mid, '每段对话独立气泡，可直接引用');
+  assert.doesNotMatch(list.map(s => s.msg).join('\n'), /conv-dialog|conv-legacy|rtk_/);
+  assert.equal((await chat('私聊的概况不能在群里引用续接', overview2.mid, true)).handled, false);
+  assert.equal((await chat('/agy resumeT2')).handled, true);
+  const selection = sent.at(-1);
+  assert.match(selection.msg, /T2/);
+  assert.doesNotMatch(selection.msg, /conv-dialog|conv-legacy|rtk_/);
+  assert.equal(execCalls.length, 2, '查看列表和定位不应重放指令');
+  await noCapture('再检查一次');
+  await noCapture('你觉得呢');
+  await run('/agy 查看内存', 'T3');
+  assert.equal(execCalls[2].previous, '', '即使刚定位过，普通 /agy 仍然新建');
+  await run('再看磁盘空间', 'T2', selection.mid);
+  assert.equal(execCalls[3].previous, 'conv-dialog-2');
+  await run('/agy T1 再查连接上限', 'T1');
+  assert.equal(execCalls[4].previous, 'conv-dialog-1');
+  await run('再检查一下慢查询', 'T1', first);
+  assert.equal(execCalls[5].previous, 'conv-dialog-1');
+  await run('检查磁盘剩余空间', 'T2', overview2.mid);
+  assert.equal(execCalls[6].previous, 'conv-dialog-2');
+  assert.match(execCalls[3].prompt, /再看磁盘空间/);
+  assert.match(execCalls[4].prompt, /再查连接上限/);
+  assert.match(execCalls[5].prompt, /再检查一下慢查询/);
+  for (const call of execCalls) assert.doesNotMatch(call.prompt, /晚饭吃什么|你觉得呢|今天群里聊什么/);
+  await run('/agy 检查 CPU 占用', 'T4');
+  await run('/agy 查看机器负载', 'T5');
+  for (const count of [undefined, 3, 5]) {
+    cfg.remoteTask.resumeCount = count;
+    const beforeRecent = sent.length;
+    assert.equal((await chat('/agy resume')).handled, true);
+    const recent = sent.slice(beforeRecent).map(s => s.msg.match(/^(T\d+) · /)?.[1]);
+    assert.deepEqual(recent, ['T5', 'T4', 'T2', 'T1', 'T3'].slice(0, count ?? 4),
+      '多轮续接只列一条概况，按最近活跃顺序逐条发送，默认四条');
+  }
+  await noCapture('结束');
+  runner.flushState();
+  assert.equal(JSON.parse(fs.readFileSync(stateFile, 'utf8')).multiturnSessions?.length ?? 0, 0);
+});
+
+test('RemoteTask-13: 兼容上游 AGY 关键词识别，但即使导入旧开关也不能从闲聊直接派活或进入连续模式', async () => {
+  const { normalizeAgyKeywordToCommand } = await import('../src/remote-task-runner.js');
+  assert.equal(normalizeAgyKeywordToCommand('AGY 帮我看下日志'), '/agy 帮我看下日志');
+  assert.equal(normalizeAgyKeywordToCommand('agy：检查端口占用'), '/agy 检查端口占用');
+  assert.equal(normalizeAgyKeywordToCommand('让AGY把测试跑一下'), '/agy 把测试跑一下');
+  assert.equal(normalizeAgyKeywordToCommand('帮我叫agy修一下那个bug'), '/agy 修一下那个bug');
+  assert.equal(normalizeAgyKeywordToCommand('AGY 状态'), '/agy 状态');
+  assert.equal(normalizeAgyKeywordToCommand('agy 取消 T2'), '/agy 取消 T2');
+  assert.equal(normalizeAgyKeywordToCommand('AGY 连续 排查内存泄漏'), '/mt 排查内存泄漏');
+  assert.equal(normalizeAgyKeywordToCommand('AGY 暂停'), '/mt-pause');
+  assert.equal(normalizeAgyKeywordToCommand('AGY 接回 顺便改配置'), '/mt-continue 顺便改配置');
+  assert.equal(normalizeAgyKeywordToCommand('AGY 结束'), '/mt-end');
+  // 闲聊讨论 AGY 绝不误触
+  assert.equal(normalizeAgyKeywordToCommand('AGY 额度够用吗'), '');
+  assert.equal(normalizeAgyKeywordToCommand('AGY 怎么样'), '');
+  assert.equal(normalizeAgyKeywordToCommand('agy好卡啊'), '');
+  assert.equal(normalizeAgyKeywordToCommand('今天天气不错'), '');
+
+  const sent = [];
+  const execCalls = [];
+  const cfg = {
+    ownerQQ: '10001',
+    remoteTask: { enabled: true, model: 'pro', allowKeywordTrigger: true, allowChatDispatch: true },
+  };
+  const runner = createRemoteTaskRunner({
+    ROOT: process.cwd(),
+    workspaceDir: process.cwd(),
+    getCfg: () => cfg,
+    sendToQQ: async (key, msg) => { sent.push({ key, msg }); return true; },
+    createStandbyCascadeFn: async () => null,
+    executeClientLsTurnFn: async (opts) => {
+      execCalls.push(opts.promptText);
+      return { response: '显式命令任务执行完成', conversationId: 'conv-kw-01', aborted: false };
+    },
+  });
+
+  // 1) 非管理员群友发 "AGY 帮我查日志" 绝不触发派活
+  const rNonAdmin = await runner.tryHandleIncomingMessage({
+    key: 'qq:group:999002',
+    kind: 'group',
+    incomingChannel: 'qq',
+    userId: '20002',
+    plainContent: 'AGY 帮我查日志',
+    isOwner: false,
+  });
+  assert.equal(rNonAdmin.handled, false);
+  assert.equal(execCalls.length, 0);
+
+  // 2) 主人聊天中可出现明确委派句、连续模式关键词或普通讨论。
+  const fromOwner = plainContent => runner.tryHandleIncomingMessage({
+    key: 'qq:private:10001',
+    kind: 'private',
+    incomingChannel: 'qq',
+    userId: '10001',
+    plainContent,
+    isOwner: true,
+  });
+  for (const text of ['让AGY帮我查日志', 'AGY 查一下端口', 'AGY 连续 排查内存泄漏',
+    'AGY 暂停', 'AGY 接回', 'AGY 结束', 'AGY 状态', 'AGY 额度够吗', '今天天气不错']) {
+    assert.equal((await fromOwner(text)).handled, false, text);
+  }
+  assert.equal(execCalls.length, 0);
+  assert.equal(sent.length, 0);
+  assert.equal(runner.getStatusSnapshot().tasks.length, 0);
+  assert.equal(Object.hasOwn(runner.getStatusSnapshot(), 'multiturnSessions'), false);
+
+  // 3) 主人显式命令仍然有效，后续不带前缀的普通聊天不自动续接。
+  assert.equal((await fromOwner('/agy --flash 帮我查日志')).handled, true);
+  for (let i = 0; i < 30 && execCalls.length === 0; i += 1) {
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.equal(execCalls.length, 1);
+  assert.match(execCalls[0], /帮我查日志/);
+  assert.equal(runner.getStatusSnapshot().tasks[0].model, 'flash');
+  assert.equal((await fromOwner('AGY 取消 T1')).handled, false);
+  assert.equal((await fromOwner('再查一下端口')).handled, false);
+  assert.equal(runner.getStatusSnapshot().tasks.length, 1);
+  assert.equal(execCalls.length, 1);
 });

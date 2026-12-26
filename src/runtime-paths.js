@@ -12,13 +12,27 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 /** 插件/代码包根目录（只读模板、静态控制台页面、MCP 脚本与内置贴纸所在位置） */
 export const CODE_ROOT = path.resolve(__dirname, '..');
+
+// 历代原厂预设（统一 BOM/换行后计算），避免把手改过的文件当成默认模板，同时允许未手改的旧版模板自动升级。
+const LEGACY_STOCK_AGENTS_SHA256_SET = new Set([
+  'cd3ac4a9039b4b08c296ef3d3560fbc956acd5b9c63d31a22b1d03eea0ac02a6',
+  '7f643b1cc651f21fd747c881f0591e229ffe67fd046ba84cd3e4f5772845b4e4',
+  '803990863a38209ad5f6f5087eacc6a88b71be8d388035cc8f15177e7ed00c8c',
+  '497d25f60be9e1de22882ac57c641c58ba30f4cd36ba13905a345229a65bee73',
+]);
+function isLegacyStockAgentsPrompt(text) {
+  const normalized = text.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
+  return LEGACY_STOCK_AGENTS_SHA256_SET.has(createHash('sha256').update(normalized).digest('hex'));
+}
 
 /** 读取用户自定义的跨盘数据目录指针（~/.gemini/agy-hakimipara-datadir.json） */
 export function readDataDirRedirect(homeDir = os.homedir()) {
@@ -88,7 +102,7 @@ function isNodeVersionStringCompatible(verStr) {
   const parts = String(verStr || '').trim().replace(/^v/i, '').split('.').map(Number);
   const maj = parts[0] || 0;
   const min = parts[1] || 0;
-  return maj > 22 || (maj === 22 && min >= 5);
+  return maj > 22 || (maj === 22 && min >= 13);
 }
 
 function defaultProbeNodeSqliteCapable(candidatePath, statObj) {
@@ -217,6 +231,103 @@ export function resolveNodeRuntimeExecutable({
   };
 }
 
+// Windows 上的共享冲突通常是短暂的。只重试这些错误，不吞掉不同版本的守卫文件。
+const RUNTIME_REPLACE_RETRY_CODES = new Set(['EBUSY', 'EPERM', 'EACCES']);
+const RUNTIME_REPLACE_RETRY_DELAYS_MS = [20, 50, 100, 200];
+
+function syncRuntimeFileIfChanged(target, content) {
+  const expected = Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8');
+  for (let retry = 0; ; retry += 1) {
+    let stagedFile;
+    try {
+      try {
+        // 每次重试重新比对：另一启动入口可能已完成同一份同步。
+        if (fs.readFileSync(target).equals(expected)) return;
+      } catch (err) {
+        if (err?.code !== 'ENOENT') throw err;
+      }
+      // 先写同目录下的独立临时文件，再原子替换，不直接截断正在被使用的目标。
+      stagedFile = `${target}.${process.pid}.${randomUUID()}.tmp`;
+      fs.writeFileSync(stagedFile, expected, { flag: 'wx', mode: 0o600 });
+      fs.renameSync(stagedFile, target);
+      return;
+    } catch (err) {
+      if (!RUNTIME_REPLACE_RETRY_CODES.has(err?.code) || retry >= RUNTIME_REPLACE_RETRY_DELAYS_MS.length) {
+        if (RUNTIME_REPLACE_RETRY_CODES.has(err?.code)) {
+          try {
+            if (fs.readFileSync(target).equals(expected)) return;
+          } catch {}
+        }
+        if (err?.code === 'ENOSPC' && fs.existsSync(target)) return;
+        throw err;
+      }
+    } finally {
+      if (stagedFile) {
+        try { fs.unlinkSync(stagedFile); } catch { /* 清理失败不覆盖原错误 */ }
+      }
+    }
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, RUNTIME_REPLACE_RETRY_DELAYS_MS[retry]);
+  }
+}
+
+function readRuntimeTextIfExists(target) {
+  for (let retry = 0; ; retry += 1) {
+    try {
+      return fs.readFileSync(target, 'utf8');
+    } catch (err) {
+      if (err?.code === 'ENOENT') return null;
+      if (!RUNTIME_REPLACE_RETRY_CODES.has(err?.code) || retry >= RUNTIME_REPLACE_RETRY_DELAYS_MS.length) {
+        throw err;
+      }
+    }
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, RUNTIME_REPLACE_RETRY_DELAYS_MS[retry]);
+  }
+}
+
+function writeRuntimeFileIfMissing(target, content, { mode = 0o600, ignoreEnospc = false } = {}) {
+  const expected = Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8');
+  if (fs.existsSync(target)) return;
+  for (let retry = 0; ; retry += 1) {
+    let stagedFile;
+    try {
+      if (fs.existsSync(target)) return;
+      stagedFile = `${target}.${process.pid}.${randomUUID()}.tmp`;
+      fs.writeFileSync(stagedFile, expected, { flag: 'wx', mode });
+      try {
+        fs.linkSync(stagedFile, target);
+        return;
+      } catch (linkErr) {
+        if (linkErr?.code === 'EEXIST') return;
+        if (linkErr?.code === 'EXDEV' || linkErr?.code === 'ENOTSUP' || linkErr?.code === 'ENOSYS') {
+          try {
+            fs.writeFileSync(target, expected, { flag: 'wx', mode });
+          } catch (wxErr) {
+            if (wxErr?.code === 'EEXIST') return;
+            throw wxErr;
+          }
+          return;
+        }
+        throw linkErr;
+      }
+    } catch (err) {
+      if (err?.code === 'EEXIST') return;
+      if (err?.code === 'ENOSPC' && (ignoreEnospc || fs.existsSync(target))) return;
+      if (RUNTIME_REPLACE_RETRY_CODES.has(err?.code)) {
+        if (fs.existsSync(target)) return;
+        if (retry < RUNTIME_REPLACE_RETRY_DELAYS_MS.length) {
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, RUNTIME_REPLACE_RETRY_DELAYS_MS[retry]);
+          continue;
+        }
+      }
+      throw err;
+    } finally {
+      if (stagedFile) {
+        try { fs.unlinkSync(stagedFile); } catch { /* 清理失败不覆盖原错误 */ }
+      }
+    }
+  }
+}
+
 /**
  * 确保运行时数据目录、默认 config.json、默认角色卡与隔离 cat-workspace 已就绪。
  * 幂等安全：已存在的用户文件绝不覆盖（仅刷新隔离沙箱的 MCP 脚本路径与守卫钩子，确保插件搬迁后仍指向最新代码）。
@@ -235,7 +346,7 @@ export function ensureRuntimeInitialized(dataDir = resolveDataDir(), runtimeOpts
     if (!raw.consolePort || raw.consolePort === 3100) {
       raw.consolePort = 3120;
     }
-    fs.writeFileSync(cfgPath, `${JSON.stringify(raw, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+    writeRuntimeFileIfMissing(cfgPath, `${JSON.stringify(raw, null, 2)}\n`, { mode: 0o600 });
   }
 
   // 2. 初始化默认角色卡（仅在目标不存在时复制，保留用户自定义修改）
@@ -247,7 +358,7 @@ export function ensureRuntimeInitialized(dataDir = resolveDataDir(), runtimeOpts
       if (!entry.isFile() || !entry.name.endsWith('.md')) continue;
       const dstFile = path.join(dstRolesDir, entry.name);
       if (!fs.existsSync(dstFile)) {
-        fs.copyFileSync(path.join(srcRolesDir, entry.name), dstFile);
+        writeRuntimeFileIfMissing(dstFile, fs.readFileSync(path.join(srcRolesDir, entry.name)), { mode: 0o644 });
       }
     }
   }
@@ -261,12 +372,21 @@ export function ensureRuntimeInitialized(dataDir = resolveDataDir(), runtimeOpts
         ? '星空猫娘'
         : (fs.existsSync(path.join(dstRolesDir, '小猫.md')) ? '小猫' : ''));
     if (defaultRole) {
-      fs.writeFileSync(roleStatePath, `${JSON.stringify({ role: defaultRole, mode: 'active' }, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+      writeRuntimeFileIfMissing(roleStatePath, `${JSON.stringify({ role: defaultRole, mode: 'active' }, null, 2)}\n`, { mode: 0o600 });
     }
   }
   const modeStatePath = path.join(dataDir, 'state', 'mode.json');
   if (!fs.existsSync(modeStatePath)) {
-    fs.writeFileSync(modeStatePath, `${JSON.stringify({ mode: 'reserved2' }, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+    writeRuntimeFileIfMissing(modeStatePath, `${JSON.stringify({ mode: 'reserved2' }, null, 2)}\n`, { mode: 0o600 });
+  }
+
+  // 2b. 初始化默认内置形象图 assets/cat-avatar.png（仅在数据目录缺失时同步一份，保留用户自定义替换）
+  const srcAvatar = path.join(CODE_ROOT, 'assets', 'cat-avatar.png');
+  const dstAssetsDir = path.join(dataDir, 'assets');
+  const dstAvatar = path.join(dstAssetsDir, 'cat-avatar.png');
+  if (path.resolve(dataDir) !== path.resolve(CODE_ROOT) && fs.existsSync(srcAvatar) && !fs.existsSync(dstAvatar)) {
+    fs.mkdirSync(dstAssetsDir, { recursive: true });
+    writeRuntimeFileIfMissing(dstAvatar, fs.readFileSync(srcAvatar), { mode: 0o644, ignoreEnospc: true });
   }
 
   // 3. 初始化/同步隔离沙箱工作区 cat-workspace（同步系统协议 AGENTS.md，绝不触碰 roles/ 用户角色卡）
@@ -284,9 +404,9 @@ export function ensureRuntimeInitialized(dataDir = resolveDataDir(), runtimeOpts
         && fs.readdirSync(presetBackupDir).some((name) => name.includes('.AGENTS.md.'));
       if (!hasUserAgentsBackup) {
         const nextText = fs.readFileSync(srcAgentsMd, 'utf8');
-        const curText = fs.existsSync(dstAgentsMd) ? fs.readFileSync(dstAgentsMd, 'utf8') : '';
-        if (nextText !== curText) {
-          fs.writeFileSync(dstAgentsMd, nextText, 'utf8');
+        const curText = readRuntimeTextIfExists(dstAgentsMd);
+        if (curText === null || (nextText !== curText && isLegacyStockAgentsPrompt(curText))) {
+          syncRuntimeFileIfChanged(dstAgentsMd, nextText);
         }
       }
     } catch (err) {
@@ -299,11 +419,7 @@ export function ensureRuntimeInitialized(dataDir = resolveDataDir(), runtimeOpts
     const srcFile = path.join(CODE_ROOT, 'cat-workspace', '.agents', 'plugins', 'qq-cat-runtime', fn);
     const dstFile = path.join(dstPluginDir, fn);
     if (fs.existsSync(srcFile)) {
-      try {
-        fs.copyFileSync(srcFile, dstFile);
-      } catch (err) {
-        if (err?.code !== 'ENOSPC' || !fs.existsSync(dstFile)) throw err;
-      }
+      syncRuntimeFileIfChanged(dstFile, fs.readFileSync(srcFile));
     }
   }
 
@@ -315,31 +431,45 @@ export function ensureRuntimeInitialized(dataDir = resolveDataDir(), runtimeOpts
       QQ_CAT_DATA_DIR: dataDir,
       ...nodeRuntime.env,
     };
-    const mcpConfig = {
-      mcpServers: {
-        onebot: {
-          command: nodeRuntime.command,
-          args: [path.join(CODE_ROOT, 'src', 'mcp-onebot-safe.js')],
-          env: { ...mcpEnv },
-        },
-        'onebot-host': {
-          command: nodeRuntime.command,
-          args: [path.join(CODE_ROOT, 'src', 'mcp-host-server.js')],
-          env: { ...mcpEnv },
-        },
-        'web-search-safe': {
-          command: nodeRuntime.command,
-          args: [path.join(CODE_ROOT, 'src', 'mcp-web-search-safe.js')],
-          env: { ...mcpEnv },
-        },
+    const mcpServers = {
+      onebot: {
+        command: nodeRuntime.command,
+        args: [path.join(CODE_ROOT, 'src', 'mcp-onebot-safe.js')],
+        env: { ...mcpEnv },
+      },
+      'onebot-host': {
+        command: nodeRuntime.command,
+        args: [path.join(CODE_ROOT, 'src', 'mcp-host-server.js')],
+        env: { ...mcpEnv },
+      },
+      'web-search-safe': {
+        command: nodeRuntime.command,
+        args: [path.join(CODE_ROOT, 'src', 'mcp-web-search-safe.js')],
+        env: { ...mcpEnv },
       },
     };
-    const dstMcpCfg = path.join(dstPluginDir, 'mcp_config.json');
-    try {
-      fs.writeFileSync(dstMcpCfg, `${JSON.stringify(mcpConfig, null, 2)}\n`, 'utf8');
-    } catch (err) {
-      if (err?.code !== 'ENOSPC' || !fs.existsSync(dstMcpCfg)) throw err;
+    const qqFbMcpEntry = path.join(dataDir, 'extensions', 'qq-file-bridge', 'mcp', 'mcp-server.mjs');
+    if (fs.existsSync(qqFbMcpEntry)) {
+      let qqFbEnabled = true;
+      try {
+        const extStateFile = path.join(dataDir, 'state', 'extensions-state.json');
+        if (fs.existsSync(extStateFile)) {
+          const extState = JSON.parse(fs.readFileSync(extStateFile, 'utf8').replace(/^\uFEFF/, ''));
+          const rec = extState?.extensions?.['qq-file-bridge'] ?? extState?.['qq-file-bridge'];
+          if (rec && rec.enabled === false) qqFbEnabled = false;
+        }
+      } catch {}
+      if (qqFbEnabled) {
+        mcpServers['qq-file-bridge'] = {
+          command: nodeRuntime.command,
+          args: [path.join(CODE_ROOT, 'src', 'mcp-qq-file-bridge-shim.mjs')],
+          env: { ...mcpEnv },
+        };
+      }
     }
+    const mcpConfig = { mcpServers };
+    const dstMcpCfg = path.join(dstPluginDir, 'mcp_config.json');
+    syncRuntimeFileIfChanged(dstMcpCfg, `${JSON.stringify(mcpConfig, null, 2)}\n`);
   }
 
   return {

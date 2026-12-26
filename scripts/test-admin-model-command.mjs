@@ -166,8 +166,35 @@ test('createAdminModelCommandHandler 完整覆盖查看、列表、编号切模�
     assert.equal(saved.agy.model, 'gemini-4-neon-medium');
     assert.equal(saved.agy.effort, 'high');
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
   }
+});
+
+test('/model uses both chat catalogs and resolves effort against the selected model family', async () => {
+  const cfg = { backend: 'agy-cli', agy: { model: 'gemini-demo-low', effort: 'low' } };
+  const api = {
+    backendMode: 'agy-cli',
+    fetchAvailableModels: async () => ({ models: [{ id: 'account-only-list' }] }),
+    fetchChatModels: async () => ({ models: [
+      { id: 'gemini-demo-low', name: 'Demo low', channels: ['api'] },
+      { id: 'gemini-demo-high', name: 'Demo high', channels: ['account'] },
+    ] }),
+  };
+  const handler = createAdminModelCommandHandler({
+    ROOT: os.tmpdir(), getCfg: () => cfg, getApi: () => api, getIsAgyBackend: () => true,
+    readConfigObject: () => structuredClone(cfg), atomicWriteJson: () => {},
+  });
+  const list = await handler('/model list');
+  assert.match(list, /gemini-demo-low.*API/);
+  assert.match(list, /gemini-demo-high.*订阅/);
+  assert.doesNotMatch(list, /account-only-list/);
+  assert.match(await handler('/model 1 3'), /Demo high \[gemini-demo-high\]/);
+  assert.equal(cfg.agy.model, 'gemini-demo-high');
+  assert.equal(cfg.agy.effort, 'high');
+  await handler('/model effort 1');
+  assert.equal(cfg.agy.model, 'gemini-demo-low');
+  api.backendMode = 'gemini-api';
+  assert.match(await handler('/model list'), /account-only-list/);
 });
 
 test('非管理员发送 /model 会被 handleAdminSlashCommand 硬拦截', async () => {

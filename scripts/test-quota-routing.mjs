@@ -185,7 +185,10 @@ for (const [policy, envKey] of [['account-only', key], ['api-first', '']]) {
     assert.throws(() => router.configure({ dailyLimit: -1 }));
     router.configure({}, key);
     router.begin('api').fail('429 requests per day');
-    assert.equal(fs.statSync(path.join(dir, 'gemini-api.key')).mode & 0o777, 0o600);
+    const keyFile = path.join(dir, 'gemini-api.key');
+    assert.equal(fs.readFileSync(keyFile, 'utf8'), key);
+    // Windows reports synthesized mode bits, not the file's NTFS ACL.
+    if (process.platform !== 'win32') assert.equal(fs.statSync(keyFile).mode & 0o777, 0o600);
     const restored = new QuotaRouting({ dir });
     assert.equal(restored.status().api, 1);
     assert.equal(restored.status().next, 'account');

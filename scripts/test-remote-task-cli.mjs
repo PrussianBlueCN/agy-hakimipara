@@ -19,7 +19,7 @@ const done = { status: 'SUCCESS', response: 'completed' };
 const limit = { status: 'ERROR', error: { message: '429 RESOURCE_EXHAUSTED per day' } };
 const ask = { status: 'SUCCESS', response: JSON.stringify({ qq_remote_task: { action:'ask_owner', question:'允许吗？', options:['允许','拒绝'] } }) };
 
-function harness(t, replies, config = {}, bot = null) {
+function harness(t, replies, config = {}, bot = null, onTaskResultDelivered = null) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rt-cli-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const sent = [], calls = [], requests = [];
@@ -46,7 +46,8 @@ function harness(t, replies, config = {}, bot = null) {
     },
   });
   api.fetchAvailableModels = async () => ({ models:[model,high,'gemini-4-carbon-medium','claude-test-low',neon].map(id=>({id})), probed:true,source:'agy-cli' });
-  const runner = createRemoteTaskRunner({ api, workspaceDir:dir, getCfg:()=>cfg, getBot:()=>bot, sendToQQ:async (...a)=>{sent.push(a);return true;} });
+  const runner = createRemoteTaskRunner({ api, workspaceDir:dir, getCfg:()=>cfg, getBot:()=>bot,
+    onTaskResultDelivered, sendToQQ:async (...a)=>{sent.push(a);return true;} });
   const dispatch = () => runner.dispatchTask({originKey:'private:12345',userId:'12345',taskText:'test'});
   return { calls, requests, dispatch, runner, sent, cfg, api, routing };
 }
@@ -274,5 +275,79 @@ test('direct HTTP chat does not substitute its key, backend or model catalog for
     assert.equal(job.channel, 'account');
     assert.equal(h.calls[0].env.GEMINI_API_KEY, undefined);
     assert.equal(h.routing.status().api, 0);
+  }
+});
+
+test('QQ 默认交付成品，引用修订只发当前轮新文件，查日志不会附带文件', { timeout: 10_000 }, async t => {
+  const cfgKey = 'qq:private:12345';
+  const uploads = [];
+  const revision = Promise.withResolvers();
+  const result = (conversation_id, name) => ({
+    ...done, conversation_id, response: '这段包含中间处理细节，不应发给 QQ',
+    prepare: out => fs.writeFileSync(path.join(out, name), 'example-' + name),
+  });
+  const h = harness(t, [result('report-01', '周报.docx'), result('report-01', '修订.pdf'),
+    { ...done, conversation_id: 'logs-02', response: '日志正常' }], {},
+  { call: async (action, data) => { uploads.push({ action, ...data }); return { file_id:'stub' }; } },
+  task => { if (task.parentTaskId) revision.resolve(task); });
+  const create = text => h.runner.dispatchTask({ originKey: cfgKey, userId: '12345', taskText: text });
+  const first = create('做一份本周周报');
+  await first.promise;
+  assert.equal(first.status, 'completed');
+  h.runner.rememberTaskMessageId('51', first.taskId);
+  const reply = await h.runner.tryHandleIncomingMessage({ key: cfgKey, kind: 'private', userId: '12345',
+    plainContent: '换成 PDF', quotedMessageId: '51' });
+  assert.equal(reply.handled, true);
+  // The quoted-message handler returns only an acknowledgement. Completion is
+  // recorded before the task's finally block removes its delivery workspace.
+  const second = await revision.promise;
+  assert.equal(second.parentTaskId, first.taskId);
+  await second.promise;
+  assert.equal(h.runner.getStatusSnapshot().tasks[0].status, 'completed');
+  assert.equal(h.runner.getStatusSnapshot().tasks[0].dialogId, first.dialogId);
+  const third = create('查一下昨晚的错误日志');
+  await third.promise;
+  assert.equal(third.fileMode, false);
+  assert.equal(third.status, 'completed');
+  assert.equal(h.calls.length, 3);
+  assert.deepEqual(uploads.map(u => u.name), ['周报.docx', '修订.pdf']);
+  assert.ok(uploads.every(u => u.action === 'upload_private_file' && u.user_id === 12345));
+  assert.notEqual(h.calls[0].cwd, h.calls[1].cwd);
+  assert.equal(fs.existsSync(h.calls[0].cwd), false);
+  assert.equal(fs.existsSync(h.calls[1].cwd), false);
+  assert.equal(h.calls[1].args[h.calls[1].args.indexOf('--conversation') + 1], 'report-01');
+  assert.equal(h.calls[2].args.includes('--conversation'), false);
+  assert.ok(!JSON.stringify(h.sent).includes('中间处理细节'));
+  assert.ok(h.sent.some(([, text]) => text.includes('日志正常')));
+});
+
+test('任务附件意图含糊时先确认，别人的答复、普通闲聊及越界选项无效', async t => {
+  for (const choice of ['1', '2', '3']) {
+    const files = [];
+    const h = harness(t, [{ ...done, prepare(out) {
+      if (choice === '1') fs.writeFileSync(path.join(out, '成品.txt'), 'ok');
+    } }], {}, { call: async (action, data) => { files.push([action, data]); return {}; } });
+    const originKey = 'qq:group:45678';
+    const task = h.runner.dispatchTask({ originKey, userId: '12345', taskText: '发给我' });
+    assert.equal(h.calls.length, 0);
+    assert.equal(h.runner.getStatusSnapshot().pendingDecisions.length, 1);
+    const answer = (plainContent, userId = '12345') => h.runner.tryHandleIncomingMessage({
+      key: originKey, kind: 'group', userId, plainContent,
+    });
+    h.cfg.remoteTask.extraAllowedIds = '65432';
+    assert.equal(h.runner.tryResolvePendingDecision({ sessionKey: originKey, decisionId: 'D1', answerText: '1' }), null);
+    assert.ok(h.sent.some(([, msg]) => msg.includes('/答 D1 1') && msg.includes('1、2 或 3')));
+    await answer('/答 D1 1', '65432');
+    await answer('1');
+    await answer('/答 D1 6');
+    assert.equal(h.calls.length, 0);
+    assert.equal(h.runner.getStatusSnapshot().pendingDecisions.length, 1);
+    await answer('/答 D1 ' + choice);
+    await task.promise;
+    assert.equal(task.status, choice === '3' ? 'cancelled' : 'completed');
+    assert.equal(h.calls.length, choice === '3' ? 0 : 1);
+    assert.equal(files.length, choice === '1' ? 1 : 0);
+    if (choice === '1') assert.equal(files[0][1].group_id, 45678);
+    assert.equal(h.runner.getStatusSnapshot().pendingDecisions.length, 0);
   }
 });

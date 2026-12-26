@@ -1,5 +1,7 @@
+import { readSubscriptionQuota } from './agy/cli-subscription-quota.js';
 import { GEMINI_SETTINGS, chatRoute, mergeChatCatalogs } from './agy/chat-model-routing.js';
 import { QuotaRouting } from './quota-routing.js';
+import { createAgyRpcFacades, dispatchAgyUnaryRpc } from './agy/unary-rpc-router.js';
 import { executeCliTurnWithSlot, executeAgyCliPrintTurn } from './agy/cli-turn-executor.js';
 export { executeAgyCliPrintTurn };
 import { executeClientLsTurnMethod, executeExternalApiTurnMethod } from './agy/client-ls-and-external-turns.js';
@@ -16,11 +18,16 @@ import {
   createStandbyClientLsCascade,
   discoverClientLanguageServer,
   executeClientLsTurn,
+  fetchClientLsQuotaSummary,
+  resolveQuotaModelFamily,
   formatClientModelDisplayName,
   prewarmClientLsSessionEnv,
   probeClientLsAvailableModels,
   probeTranscriptLastPromptTokens,
+  pruneRotatedArchiveQuietly,
 } from './client-ls-runner.js';
+import { archiveAndPruneRotatedSession, isProtectedSessionConversation, normalizeRotatedArchiveIds, scheduleSessionRotatedArchivePrune } from './client-ls-maintenance.js';
+import { buildAgyLiveStatusSnapshot } from './agy/live-status-helper.js';
 import {
   ExternalConversationStore,
   executeExternalChatTurn,
@@ -186,6 +193,9 @@ export class AgyApiClient {
     turnTimeoutMs = 600000,
     maxThinkingMs = 75_000,
     maxThinkingChars = 5500,
+    firstOutputStallTimeoutMs = undefined,
+    toolStallTimeoutMs = 150_000,
+    toolStallSlowTimeoutMs = 300_000,
     contextGuard = undefined,
     externalApi = undefined,
     maxConcurrentTurns = 2,
@@ -223,6 +233,9 @@ export class AgyApiClient {
     this.workspaceDir = path.resolve(String(workspaceDir || process.cwd()));
     this.defaultModel = String(defaultModel || DEFAULT_AGY_MODEL).trim();
     this.defaultEffort = normalizeEffortValue(defaultEffort, 'low');
+    this.firstOutputStallTimeoutMs = firstOutputStallTimeoutMs;
+    this.toolStallTimeoutMs = toolStallTimeoutMs;
+    this.toolStallSlowTimeoutMs = toolStallSlowTimeoutMs;
     this.turnTimeoutMs = Number.isFinite(Number(turnTimeoutMs)) && Number(turnTimeoutMs) > 0
       ? Number(turnTimeoutMs)
       : 600000;
@@ -235,6 +248,11 @@ export class AgyApiClient {
     this.contextGuard = normalizeContextGuardConfig(contextGuard);
     this.externalApi = normalizeExternalApiConfig(externalApi);
     this._externalConvStore = new ExternalConversationStore();
+    this._quotaSnapshot = { ok: false, remainingFraction: null, remainingPercent: null, source: '', resetTime: '', model: '', family: '', checkedAt: 0 };
+    this._quotaSnapshotsByFamily = new Map();
+    this._quotaProbePromisesByFamily = new Map();
+    this._quotaThresholdActiveByFamily = new Map();
+    this._quotaProbePromise = null;
     this.log = typeof log === 'function' ? log : () => {};
     this.resolveKey = typeof resolveKey === 'function' ? resolveKey : () => '';
     this.resolveSessionToken = typeof resolveSessionToken === 'function' ? resolveSessionToken : () => '';
@@ -394,6 +412,7 @@ export class AgyApiClient {
         lastTurnEndedAt: Number.isFinite(Number(rec.lastTurnEndedAt)) ? Number(rec.lastTurnEndedAt) : 0,
         rotationCount: Number.isFinite(Number(rec.rotationCount)) ? Number(rec.rotationCount) : 0,
         lastRotationReason: typeof rec.lastRotationReason === 'string' ? rec.lastRotationReason : '',
+        rotatedArchiveIds: normalizeRotatedArchiveIds(rec.rotatedArchiveIds),
         eventSeq: Number.isFinite(Number(rec.eventSeq)) ? Number(rec.eventSeq) : 0,
         createdAt: Number(rec.createdAt) || Date.now(),
         updatedAt: Number(rec.updatedAt) || Date.now(),
@@ -424,6 +443,7 @@ export class AgyApiClient {
         lastTurnEndedAt: s.lastTurnEndedAt || 0,
         rotationCount: s.rotationCount || 0,
         lastRotationReason: s.lastRotationReason || '',
+        ...(s.rotatedArchiveIds?.length ? { rotatedArchiveIds: s.rotatedArchiveIds.slice(-50) } : {}),
         eventSeq: s.eventSeq || 0,
         createdAt: s.createdAt || Date.now(),
         updatedAt: s.updatedAt || Date.now(),
@@ -520,8 +540,22 @@ export class AgyApiClient {
   }
 
   setContextGuard(nextCfg) {
+    const prevPrune = this.contextGuard?.pruneRotatedArchives === true;
     this.contextGuard = normalizeContextGuardConfig(nextCfg);
+    if (this.contextGuard.pruneRotatedArchives === true && !this._hasCustomSpawn && (!prevPrune || nextCfg?.keepRotatedArchives !== undefined)) {
+      for (const s of this._sessions.values()) if (s.rotatedArchiveIds?.length) void this._scheduleRotatedArchivePrune(s);
+    }
     return { ...this.contextGuard };
+  }
+
+  _scheduleRotatedArchivePrune(session) {
+    if (this._hasCustomSpawn) return Promise.resolve();
+    const isProtected = (cid) => isProtectedSessionConversation(cid, this._sessions, this._standbyClientLsCascades);
+    return scheduleSessionRotatedArchivePrune({
+      session, getContextGuard: () => this.contextGuard, isProtected,
+      pruneFn: this._pruneRotatedArchive || pruneRotatedArchiveQuietly,
+      fetchImpl: this._fetch, homeDir: this._homeDir, log: this.log, saveState: () => this._saveState(),
+    });
   }
 
   getContextGuard() {
@@ -664,9 +698,13 @@ export class AgyApiClient {
       if (String(oldConvId).startsWith('ext-')) {
         this._externalConvStore.delete(oldConvId);
       } else if (!this._hasCustomSpawn) {
-        void archiveClientConversationQuietly(oldConvId, {
-          fetchImpl: this._fetch,
-          homeDir: this._homeDir,
+        void archiveAndPruneRotatedSession({
+          session: s, convId: oldConvId,
+          archiveFn: this._archiveRotatedConversation || archiveClientConversationQuietly,
+          pruneFn: this._pruneRotatedArchive || pruneRotatedArchiveQuietly,
+          getContextGuard: () => this.contextGuard,
+          isProtected: (cid) => isProtectedSessionConversation(cid, this._sessions, this._standbyClientLsCascades),
+          fetchImpl: this._fetch, homeDir: this._homeDir, log: this.log, saveState: () => this._saveState(),
         });
       }
     }
@@ -767,13 +805,19 @@ export class AgyApiClient {
         void active.cancelClientLs().catch(() => {});
       }
       if (active.donePromise) {
+        let stopTimer = null;
         try {
           await Promise.race([
             active.donePromise,
-            new Promise((resolve) => setTimeout(resolve, 3500)),
+            new Promise((resolve) => {
+              stopTimer = setTimeout(resolve, 3500);
+              stopTimer.unref?.();
+            }),
           ]);
         } catch {
           // ignore
+        } finally {
+          if (stopTimer) clearTimeout(stopTimer);
         }
       }
     } else {
@@ -784,8 +828,17 @@ export class AgyApiClient {
     return { removed, stopped };
   }
 
-  _killProcess(child) {
-    if (!child || child.killed) return;
+  _killProcess(child, { force = false } = {}) {
+    if (!child || child.exitCode !== null || child.signalCode !== null) return;
+    if (force || child._hakimiSigtermSent) {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+      return;
+    }
+    child._hakimiSigtermSent = true;
     try {
       child.kill('SIGTERM');
     } catch {
@@ -812,11 +865,53 @@ export class AgyApiClient {
     return chatRoute(status, this._chatCatalogs, model, effort, this._chatRejected);
   }
 
+  // Synchronous preview only. The scheduler and UI must not reserve turns or
+  // trigger model/credential discovery when checking the next chat channel.
+  getChatRoutingStatus(model = this.defaultModel, effort = this.defaultEffort, cb = this.getCircuitStatus()) {
+    const status = this.routing.status(cb.open);
+    const direct = isExternalChatBackendMode(this.backendMode);
+    const plan = direct ? null : this.chatPlan(model || this.defaultModel, effort, status);
+    let fallbackBackend = '', fallbackReason = '';
+    // An AGY subscription snapshot cannot override a usable Gemini CLI route.
+    if (plan && plan.next !== 'api' && !plan.modelBlocked) {
+      const fallback = this.getFallbackExternalBackend();
+      if (fallback && cb.open && cb.kind === 'rate_limit') {
+        fallbackBackend = fallback;
+        fallbackReason = 'rate_limit';
+      } else if (fallback && plan.next === 'account' && this._isQuotaThresholdTriggered(null, model)) {
+        fallbackBackend = fallback;
+        fallbackReason = 'threshold';
+      }
+    }
+    const external = direct ? this.backendMode : fallbackBackend;
+    const resolvedModel = external
+      ? (external === 'openai-compat' ? this.externalApi.openaiModel : this.externalApi.geminiModel) || this.defaultModel
+      : plan.targets[plan.next] || '';
+    return {
+      ...status, next: external ? 'external' : plan.next,
+      resolvedModel, channels: plan?.channels || [], modelBlocked: plan?.modelBlocked || false,
+      fallbackBackend, fallbackReason,
+    };
+  }
+
+  getSubscriptionQuota(model = this.defaultModel) {
+    if (isExternalChatBackendMode(this.backendMode)) return null;
+    return readSubscriptionQuota(this, model);
+  }
+
+  // The standalone slot scheduler can be used without a quota router.
+  // In that case the fixed backend alone determines whether LS standby applies.
+  _sessionScheduleRoute(session, nowMs = Date.now()) {
+    if (this.routing == null) return { next: isExternalChatBackendMode(this.backendMode) ? 'external' : 'account' };
+    return this.getChatRoutingStatus(session?.model, session?.effort, this.getCircuitStatus(nowMs));
+  }
+
   async refreshChatCatalogs(force = false) {
     if (isExternalChatBackendMode(this.backendMode)) return;
     // Injected turn runners must not launch a real CLI for discovery.
     if (this._hasCustomSpawn && !this._hasCustomExecFile) return;
-    const key = JSON.stringify([this.routing.generation, this.backendMode, this.binaryPath, this.botAgyHome, this._clientLsStatus?.connected]);
+    const generation = this.routing.generation;
+    const key = JSON.stringify([generation, this.backendMode, this.binaryPath, this.botAgyHome, this._clientLsStatus?.connected]);
     if (this._chatCatalogKey === key) {
       if (this._chatLoading) return this._chatLoading;
       if (!force && Date.now() < this._chatRefreshAt) return;
@@ -828,7 +923,7 @@ export class AgyApiClient {
       this.fetchAvailableModels({ force: force || changed }).catch(() => null),
       hasKey ? this._probeCliModels(true).catch(() => null) : null,
     ]).then(([account, api]) => {
-      if (this._chatLoading !== loading) return;
+      if (this._chatLoading !== loading || this.routing.generation !== generation) return;
       this._chatCatalogs = {
         account: account?.probed && account.models.length ? account.models : null,
         api: api?.length ? api : null,
@@ -845,11 +940,25 @@ export class AgyApiClient {
   }
 
   async fetchChatModels({ force = false } = {}) {
+    if (isExternalChatBackendMode(this.backendMode)) return this.fetchAvailableModels({ force });
     await this.refreshChatCatalogs(force);
     const status = this.routing.status(this.getCircuitStatus().open);
     const models = mergeChatCatalogs(this._chatCatalogs, status, this._chatRejected);
     if (!models.length) return this.fetchAvailableModels();
     return { models, source: this._modelsSource || 'agy-cli', probed: true };
+  }
+
+  _invalidateModelCatalogs() {
+    this._modelsCache = null;
+    this._modelsFetchedAt = 0;
+    this._modelsInFlight = null;
+    this._modelsSource = 'fallback';
+    this._modelsProbed = false;
+    this._chatLoading = null;
+    this._chatRefreshAt = 0;
+    this._chatCatalogKey = '';
+    this._chatCatalogs = {};
+    this._chatRejected = new Set();
   }
 
   async _probeCliModels(useApi = false) {
@@ -894,23 +1003,21 @@ export class AgyApiClient {
       return this._modelsInFlight;
     }
 
+    const mode = this.backendMode;
+    const cached = !force && this._modelsCache;
     const run = (async () => {
-      if (isExternalChatBackendMode(this.backendMode)) {
-        const extModels = await probeExternalChatModels(this.externalApi, this.backendMode, {
+      if (isExternalChatBackendMode(mode)) {
+        const extModels = await probeExternalChatModels(this.externalApi, mode, {
           fetchImpl: this._fetch,
         });
-        this._modelsSource = extModels.source;
-        this._modelsProbed = Boolean(extModels.probed);
-        this._modelsCache = extModels.models.map((m) => ({ ...m }));
-        this._modelsFetchedAt = Date.now();
         return {
-          models: this._modelsCache.map((m) => ({ ...m })),
+          models: extModels.models,
           source: extModels.source,
           probed: Boolean(extModels.probed),
         };
       }
       // 在 auto / client-ls 模式下只要桌面客户端在线（且非单测注入的 mock CLI），优先从客户端 LS 实时探测该账号真实开放的模型列表
-      if (!this._hasCustomSpawn && !this._hasCustomExecFile && this.backendMode !== 'agy-cli') {
+      if (!this._hasCustomSpawn && !this._hasCustomExecFile && mode !== 'agy-cli') {
         const ls = await this.refreshClientLsStatus({ force });
         if (ls.connected) {
           let probedList = [];
@@ -925,67 +1032,34 @@ export class AgyApiClient {
               .filter((m) => !/^gpt(?:-|_|$)|\bgpt-oss\b/i.test(String(m?.id || '').trim()));
           } catch {}
           if (probedList.length > 0) {
-            this._modelsSource = 'client-ls';
-            this._modelsProbed = true;
-            this._modelsCache = probedList;
-            this._modelsFetchedAt = Date.now();
-            return {
-              models: this._modelsCache.map((m) => ({ ...m })),
-              source: 'client-ls',
-              probed: true,
-            };
+            return { models: probedList, source: 'client-ls', probed: true };
           }
-          if (this.backendMode === 'client-ls' || !this._binaryExists()) {
-            this._modelsSource = 'client-ls';
-            this._modelsProbed = false;
-            this._modelsCache = FALLBACK_AGY_MODELS.map((m) => ({ ...m }));
-            this._modelsFetchedAt = Date.now();
-            return {
-              models: this._modelsCache.map((m) => ({ ...m })),
-              source: 'client-ls',
-              probed: false,
-            };
-          }
-        } else if (this.backendMode === 'client-ls' || !this._binaryExists()) {
-          this._modelsSource = 'fallback';
-          this._modelsProbed = false;
-          this._modelsCache = FALLBACK_AGY_MODELS.map((m) => ({ ...m }));
-          this._modelsFetchedAt = Date.now();
-          return {
-            models: this._modelsCache.map((m) => ({ ...m })),
-            source: 'fallback',
-            probed: false,
-          };
+        }
+        if (mode === 'client-ls' || !this._binaryExists()) {
+          return { models: FALLBACK_AGY_MODELS, source: ls.connected ? 'client-ls' : 'fallback', probed: false };
         }
       }
       try {
         const parsed = await this._probeCliModels();
         if (parsed.length > 0) {
-          this._modelsCache = parsed;
-          this._modelsFetchedAt = Date.now();
-          this._modelsSource = 'agy-cli';
-          this._modelsProbed = true;
-          return {
-            models: parsed.map((m) => ({ ...m })),
-            source: 'agy-cli',
-            probed: true,
-          };
+          return { models: parsed, source: 'agy-cli', probed: true };
         }
         throw new Error('agy models returned no parseable models');
       } catch (error) {
         this.log(`[agy-client] 拉取 agy models 失败，使用内置清单: ${error?.message ?? error}`);
-        this._modelsSource = 'fallback';
-        this._modelsProbed = false;
-        if (!this._modelsCache || force) {
-          this._modelsCache = FALLBACK_AGY_MODELS.map((m) => ({ ...m }));
-          this._modelsFetchedAt = Date.now();
-        }
-        return {
-          models: this._modelsCache.map((m) => ({ ...m })),
-          source: 'fallback',
-        };
+        return { models: cached || FALLBACK_AGY_MODELS, source: 'fallback', probed: false };
       }
-    })();
+    })().then(result => {
+      // A slow HTTP probe that finishes after a backend switch must never
+      // populate the subscription catalog used by the task runner.
+      if (this._modelsInFlight === run) {
+        this._modelsCache = result.models.map(m => ({ ...m }));
+        this._modelsSource = result.source;
+        this._modelsProbed = result.probed;
+        if (result.models !== cached) this._modelsFetchedAt = Date.now();
+      }
+      return { ...result, models: result.models.map(m => ({ ...m })) };
+    });
 
     this._modelsInFlight = run;
     try {
@@ -1070,9 +1144,14 @@ export class AgyApiClient {
     const m = String(mode || '').trim();
     if (AGY_BACKEND_MODES.includes(m) && m !== this.backendMode) {
       this.backendMode = m;
-      this._modelsCache = null;
-      this._modelsFetchedAt = 0;
+      this._invalidateModelCatalogs();
       this._reviewBackendSlots();
+      if (
+        (m === 'openai-compat' && this.externalApi?.openaiApiKey)
+        || (m === 'gemini-api' && this.externalApi?.geminiApiKey)
+      ) {
+        this.prewarmExternalConnection();
+      }
     }
     return this.backendMode;
   }
@@ -1081,9 +1160,14 @@ export class AgyApiClient {
     this.externalApi = replace
       ? normalizeExternalApiConfig(patch)
       : normalizeExternalApiConfig(patch, this.externalApi);
-    this._modelsCache = null;
-    this._modelsFetchedAt = 0;
+    this._invalidateModelCatalogs();
     this._reviewBackendSlots();
+    if (
+      (this.backendMode === 'openai-compat' && this.externalApi?.openaiApiKey)
+      || (this.backendMode === 'gemini-api' && this.externalApi?.geminiApiKey)
+    ) {
+      this.prewarmExternalConnection();
+    }
     return this.getExternalApiConfig({ maskSecret: true });
   }
 
@@ -1096,12 +1180,85 @@ export class AgyApiClient {
     return resolveConfiguredFallbackProvider(this.externalApi);
   }
 
+  getQuotaThresholdPercent() {
+    const n = Number(this.externalApi?.quotaThresholdPercent ?? 0);
+    return Number.isFinite(n) ? Math.min(99, Math.max(0, Math.round(n))) : 0;
+  }
+
+  _getQuotaSnapshotForModel(model = '') {
+    const targetModel = String(model || this.defaultModel || '').trim();
+    const family = resolveQuotaModelFamily(targetModel);
+    const byFamily = this._quotaSnapshotsByFamily?.get(family) || null;
+    const legacy = this._quotaSnapshot;
+    const legacyFamily = legacy?.family || (legacy?.model ? resolveQuotaModelFamily(legacy.model) : '');
+    if (legacy?.checkedAt > 0 && (!legacyFamily || legacyFamily === family) && (!byFamily || legacy.checkedAt >= (byFamily.checkedAt || 0))) {
+      return legacy;
+    }
+    return byFamily || { ok: false, remainingFraction: null, remainingPercent: null, source: '', resetTime: '', model: targetModel, family, checkedAt: 0 };
+  }
+
+  _storeQuotaSnapshot(family, snap) {
+    this._quotaSnapshotsByFamily.set(family, snap);
+    if (family === resolveQuotaModelFamily(this.defaultModel || '') || !this._quotaSnapshot?.checkedAt) this._quotaSnapshot = snap;
+    return snap;
+  }
+
+  _isQuotaThresholdTriggered(snapshot = null, model = '') {
+    const targetModel = String(model || snapshot?.model || this.defaultModel || '').trim();
+    const family = snapshot?.family || resolveQuotaModelFamily(targetModel);
+    const threshold = this.getQuotaThresholdPercent();
+    if (threshold <= 0 || !this.getFallbackExternalBackend()) {
+      this._quotaThresholdActiveByFamily.set(family, false);
+      return false;
+    }
+    const rawPct = (snapshot || this._getQuotaSnapshotForModel(targetModel))?.remainingPercent;
+    if (typeof rawPct !== 'number' || !Number.isFinite(rawPct)) {
+      this._quotaThresholdActiveByFamily.set(family, false);
+      return false;
+    }
+    // 统一按整数百分比口径比较，切回增加 3% 滞回缓冲防临界值反复横跳重置会话
+    const pct = Math.round(rawPct);
+    const wasActive = Boolean(this._quotaThresholdActiveByFamily.get(family));
+    const nextActive = wasActive ? pct < Math.min(100, threshold + 3) : pct <= threshold;
+    this._quotaThresholdActiveByFamily.set(family, nextActive);
+    return nextActive;
+  }
+
+  async refreshQuotaFallbackState({ force = false, model = '' } = {}) {
+    const targetModel = String(model || this.defaultModel || '').trim();
+    const family = resolveQuotaModelFamily(targetModel);
+    if (this._hasCustomSpawn) return this._getQuotaSnapshotForModel(targetModel);
+    const cached = this._getQuotaSnapshotForModel(targetModel);
+    if (!force && cached?.checkedAt > 0 && (Date.now() - cached.checkedAt) < 60_000) return cached;
+    const inflight = this._quotaProbePromisesByFamily.get(family);
+    if (inflight && !force) return inflight;
+    const mkEmpty = () => ({ ok: false, remainingFraction: null, remainingPercent: null, source: '', resetTime: '', model: targetModel, family, checkedAt: Date.now() });
+    const run = (async () => {
+      try {
+        const ep = await discoverClientLanguageServer({ force: false, fetchImpl: this._fetch, homeDir: this._homeDir });
+        if (!ep) return this._storeQuotaSnapshot(family, mkEmpty());
+        const q = await fetchClientLsQuotaSummary(ep, { modelLabel: targetModel, fetchImpl: this._fetch });
+        return this._storeQuotaSnapshot(family, {
+          ok: Boolean(q?.ok), remainingFraction: q?.remainingFraction ?? null, remainingPercent: q?.remainingPercent ?? null,
+          source: q?.source || '', resetTime: q?.resetTime || '', model: targetModel, family, checkedAt: Date.now(),
+        });
+      } catch {
+        return this._storeQuotaSnapshot(family, mkEmpty());
+      }
+    })().finally(() => {
+      if (this._quotaProbePromisesByFamily.get(family) === run) this._quotaProbePromisesByFamily.delete(family);
+      if (this._quotaProbePromise === run) this._quotaProbePromise = null;
+    });
+    this._quotaProbePromisesByFamily.set(family, run);
+    this._quotaProbePromise = run;
+    return run;
+  }
+
   setBotAgyHome(nextHome = '') {
     const normalized = String(nextHome || '').trim() ? path.resolve(String(nextHome).trim()) : '';
     if (this.botAgyHome === normalized) return this.botAgyHome;
     this.botAgyHome = normalized;
-    this._modelsCache = null;
-    this._modelsFetchedAt = 0;
+    this._invalidateModelCatalogs();
     for (const [sid, entry] of [...this._warmPool.entries()]) {
       if (!entry?.busy) {
         this._closeWarmProcess(sid);
@@ -1143,17 +1300,29 @@ export class AgyApiClient {
   _reviewBackendSlots() {
     // 后端切换会改变前台上限和后台保留名额。仅复查已排队任务，不抢占运行中的回合。
     if (!this._globalSlotWaiters?.length) return;
-    if (this._circuitUntil > Date.now() && !this._canBypassCircuitViaExternal()) return;
+    if (this._circuitUntil > Date.now() && !this.routing?.status(true).apiReady && !this._canBypassCircuitViaExternal()) return;
     this._drainEligibleSlotWaiters();
   }
 
-  async _selectTurnBackend() {
+  async _selectTurnBackend(model = '') {
     if (this.backendMode === 'openai-compat') return 'openai-compat';
     if (this.backendMode === 'gemini-api') return 'gemini-api';
     const cb = this.getCircuitStatus();
     const quotaFallback = this.getFallbackExternalBackend();
     if (cb.open && cb.kind === 'rate_limit' && quotaFallback) {
       return quotaFallback;
+    }
+    // 额度百分比主动阈值切换：当配置了阈值（如 <=20%）且具备备用 API 时，优先检查 AGY 剩余额度
+    if (
+      quotaFallback
+      && this.getQuotaThresholdPercent() > 0
+      && !this._hasCustomSpawn
+    ) {
+      const snap = await this.refreshQuotaFallbackState({ force: false, model });
+      if (this._isQuotaThresholdTriggered(snap, model)) {
+        this.log(`[agy-client] AGY 剩余额度 ${snap.remainingPercent}% ≤ 阈值 ${this.getQuotaThresholdPercent()}%，本轮主动切换至备用 ${quotaFallback}`);
+        return quotaFallback;
+      }
     }
     if (this.backendMode === 'client-ls') return 'client-ls';
     if (this.backendMode === 'agy-cli') return 'agy-cli';
@@ -1181,93 +1350,12 @@ export class AgyApiClient {
       || (this.backendMode === 'client-ls' && (this._hasCustomSpawn || !this._clientLsStatus?.connected))
       || this._circuitUntil > Date.now()) return false;
     const session = this._sessions.get(sessionId);
-    return Boolean(session && session.lastBackend === this.backendMode && !session.running && !session.queue.length);
+    return Boolean(session && session.lastBackend === this.backendMode && !session.running && !session.queue.length
+      && this._sessionScheduleRoute(session).next === 'account');
   }
 
   getLiveStatus() {
-    let activeTurns = 0;
-    const sessions = [];
-    for (const s of this._sessions.values()) {
-      if (s.running) activeTurns += 1;
-      sessions.push({
-        sessionId: s.sessionId,
-        key: this._resolveSessionKey(s.sessionId),
-        conversationId: s.conversationId || null,
-        lastBackend: s.lastBackend || null,
-        model: s.model || this.defaultModel,
-        effort: s.effort ?? this.defaultEffort,
-        running: Boolean(s.running),
-        queued: s.queue.length,
-        currentTool: s.currentTool || null,
-        updatedAt: s.updatedAt,
-      });
-    }
-    sessions.sort((a, b) => b.updatedAt - a.updatedAt);
-    const cliOk = this._binaryExists();
-    const lsOk = Boolean(this._clientLsStatus?.connected);
-    const cbStatus = this.getCircuitStatus();
-    const extMasked = maskExternalApiConfig(this.externalApi);
-    const quotaRouting = this.routing.status(cbStatus.open);
-    if (isExternalChatBackendMode(this.backendMode)) quotaRouting.next = 'external';
-    else {
-      const plan = this.chatPlan(this.defaultModel, this.defaultEffort, quotaRouting);
-      quotaRouting.next = plan.next;
-      quotaRouting.modelBlocked = plan.modelBlocked;
-      quotaRouting.resolvedModel = plan.targets[plan.next] || '';
-      quotaRouting.channels = plan.channels;
-    }
-    const quotaFallbackBackend = (quotaRouting.next !== 'api' && !isExternalChatBackendMode(this.backendMode) && cbStatus.open && cbStatus.kind === 'rate_limit')
-      ? this.getFallbackExternalBackend()
-      : '';
-    let resolvedBackend;
-    if (isExternalChatBackendMode(this.backendMode)) {
-      resolvedBackend = this.backendMode;
-    } else if (quotaFallbackBackend) {
-      resolvedBackend = quotaFallbackBackend;
-    } else if (this._hasCustomSpawn) {
-      resolvedBackend = 'agy-cli';
-    } else {
-      resolvedBackend = this.backendMode === 'client-ls'
-        ? 'client-ls'
-        : (this.backendMode === 'agy-cli' ? 'agy-cli' : (lsOk || !cliOk ? 'client-ls' : 'agy-cli'));
-    }
-    const effectiveDefaultModel = resolvedBackend === 'openai-compat'
-      ? (this.externalApi.openaiModel || this.defaultModel)
-      : (resolvedBackend === 'gemini-api'
-          ? (this.externalApi.geminiModel || this.defaultModel)
-          : this.defaultModel);
-    return {
-      backend: resolvedBackend,
-      backendMode: this.backendMode,
-      clientLsConnected: lsOk,
-      clientLsAddress: this._clientLsStatus?.address || '',
-      clientLsVersion: this._clientLsStatus?.lsVersion || '',
-      binaryPath: this.binaryPath,
-      binaryExists: cliOk,
-      botAgyHome: this.botAgyHome || '',
-      botAgyHomeIsolated: Boolean(this.botAgyHome),
-      workspaceDir: this.workspaceDir,
-      defaultModel: effectiveDefaultModel,
-      agyDefaultModel: this.defaultModel,
-      defaultEffort: this.defaultEffort,
-      modelsSource: this._modelsSource,
-      externalApi: extMasked,
-      quotaFallbackActive: Boolean(quotaFallbackBackend),
-      quotaFallbackBackend: quotaFallbackBackend || '',
-      activeTurns,
-      backgroundRunningSlots: this._backgroundRunningSlots,
-      slotPressure: {
-        foregroundCap: this._effectiveTotalSlotCap(),
-        backgroundCap: this._maxBackgroundSlots(),
-        waiting: this._globalSlotWaiters.filter(w => !w.settled && !w.isBackground).length,
-        waitingBackground: this._globalSlotWaiters.filter(w => !w.settled && w.isBackground).length,
-      },
-      warmPoolSize: this._warmPool.size,
-      maxConcurrentTurns: this.maxConcurrentTurns,
-      quotaRouting,
-      circuitBreaker: cbStatus,
-      sessions,
-    };
+    return buildAgyLiveStatusSnapshot(this);
   }
 
   // ── 跨会话全局并发信号量 + 429/403 上游熔断器 + stream-json 常驻热进程池 ─────────
@@ -1318,6 +1406,10 @@ export class AgyApiClient {
     }
     this._circuitKind = 'rate_limit';
     this._circuitReason = String(errText || '').slice(0, 180);
+    const fallbackProvider = this.getFallbackExternalBackend();
+    if (fallbackProvider) {
+      prewarmExternalChatEndpoint(this.externalApi, fallbackProvider);
+    }
     this.log(
       `[circuit-breaker] ⚡ Antigravity 配额耗尽/429 冷却 ${Math.round(dur / 1000)}s，期间自动由备用外部 API 接管: ${this._circuitReason}`,
     );
@@ -1717,13 +1809,11 @@ export class AgyApiClient {
 
   prewarmSessionForUpcomingTurn(sessionId, { nowMs = Date.now(), reason = 'debounce_prewarm' } = {}) {
     const target = this._sessions.get(String(sessionId || ''));
-    if (!isExternalChatBackendMode(this.backendMode) && this.chatPlan(target?.model || this.defaultModel, target?.effort ?? this.defaultEffort).next !== 'account') {
+    const route = this._sessionScheduleRoute(target, nowMs);
+    if (route.next === 'api' || !route.next) {
       return { prewarmed: false, prepared: false, reason: 'quota_routing' };
     }
-    const activeFallbackExt = (!isExternalChatBackendMode(this.backendMode) && this.getCircuitStatus(nowMs).open)
-      ? this.getFallbackExternalBackend()
-      : '';
-    const extTarget = isExternalChatBackendMode(this.backendMode) ? this.backendMode : activeFallbackExt;
+    const extTarget = isExternalChatBackendMode(this.backendMode) ? this.backendMode : route.fallbackBackend;
     if (extTarget) {
       const warmPromise = prewarmExternalChatConnection(this.externalApi, extTarget, {
         fetchImpl: this._fetch,
@@ -1757,10 +1847,6 @@ export class AgyApiClient {
    * 使 rotateSessionConversation 或首轮 _runTurnViaClientLs 可直接原子晋升接管，消除冷启动毛刺。
    */
   prepareStandbySession(sessionId, { reason = 'prewash', allowFreshSession = false } = {}) {
-    const target = this._sessions.get(String(sessionId || ''));
-    if (!isExternalChatBackendMode(this.backendMode) && this.chatPlan(target?.model || this.defaultModel, target?.effort ?? this.defaultEffort).next !== 'account') {
-      return { prewarmed: false, prepared: false, reason: 'quota_routing' };
-    }
     if (isExternalChatBackendMode(this.backendMode)) {
       return { prepared: false, reason: 'external_api_stateless' };
     }
@@ -1768,6 +1854,9 @@ export class AgyApiClient {
     if (!sid) return { prepared: false, reason: 'missing_session_id' };
     const s = this._sessions.get(sid);
     if (!s) return { prepared: false, reason: 'session_not_found' };
+    if (this._sessionScheduleRoute(s).next !== 'account') {
+      return { prewarmed: false, prepared: false, reason: 'quota_routing' };
+    }
     if (!s.conversationId && !s.convTurns && !allowFreshSession) {
       return { prepared: false, reason: 'already_fresh' };
     }
@@ -1854,6 +1943,12 @@ export class AgyApiClient {
               log: this.log,
             });
             if (this._standbyClientLsInFlight.get(sid) !== inFlight || this._sessions.get(sid) !== s) {
+              if (created?.cascadeId && !this._hasCustomSpawn) {
+                void archiveClientConversationQuietly(created.cascadeId, {
+                  fetchImpl: this._fetch,
+                  homeDir: this._homeDir,
+                });
+              }
               return { ok: false, reason: 'superseded', cascadeId: '' };
             }
             if (created?.ok && created.cascadeId) {
@@ -2000,288 +2095,15 @@ export class AgyApiClient {
 
   // ── DSH-Compatible RPC Facades ──────────────────────────────────────────────
 
+  _rpcFacades = createAgyRpcFacades(this, { slotHeadStartMs: SLOT_HEAD_START_MS });
+  agentPresets = this._rpcFacades.agentPresets;
+  settings = this._rpcFacades.settings;
+  workspace = this._rpcFacades.workspace;
+  sessions = this._rpcFacades.sessions;
+
   async callUnary(method, payload = {}, _signal) {
-    const endpoint = String(method || '').replace(/\./g, '/');
-
-    if (endpoint === 'session/modelCatalog' || endpoint === 'session/models') {
-      const { models } = await this.fetchAvailableModels();
-      const efforts = AGY_ACCEPTED_EFFORT_OPTIONS.map((id) => ({
-        id,
-        name: EFFORT_LABELS[id]?.name || id,
-        description: EFFORT_LABELS[id]?.description || '',
-      }));
-      const catId = this.backendMode === 'openai-compat'
-        ? 'openai-compat'
-        : (this.backendMode === 'gemini-api' ? 'gemini-api' : 'antigravity');
-      const catName = this.backendMode === 'openai-compat'
-        ? 'OpenAI 兼容 API'
-        : (this.backendMode === 'gemini-api' ? 'Google Gemini API' : 'Antigravity CLI (Ultra)');
-      return this._ok({
-        groups: [
-          {
-            id: catId,
-            name: catName,
-            models: models.map((m) => ({
-              id: m.id,
-              name: m.name,
-              group: m.group,
-              reasoning: {
-                defaultEffort: AGY_ACCEPTED_EFFORT_OPTIONS.includes(this.defaultEffort) ? this.defaultEffort : 'medium',
-                efforts,
-              },
-            })),
-          },
-        ],
-      });
-    }
-
-    if (endpoint === 'session/projections') {
-      const sid = String(payload?.sessionId || '');
-      const session = this._sessions.get(sid);
-      if (!session) return this._ok(null);
-      return this._ok({
-        asOfSeq: session.eventSeq || 0,
-        values: {
-          inbox: {
-            'next-turn': session.queue.map((q) => ({ id: q.requestId })),
-            'next-step': [],
-          },
-          modelSelection: {
-            lastUsed: {
-              provider: 'antigravity',
-              model: session.model || this.defaultModel,
-              reasoningEffort: session.effort,
-            },
-          },
-        },
-      });
-    }
-
-    if (endpoint === 'session/cancel') {
-      const sid = String(payload?.sessionId || '');
-      if (!sid) return this._err('session/invalid', 'sessionId is required');
-      const res = await this.stopSessionWork(sid);
-      return this._ok({ cancelled: true, ...res });
-    }
-
-    if (endpoint === 'session/list') return this.sessions.list(payload);
-    if (endpoint === 'session/create') return this.sessions.create(payload);
-    if (endpoint === 'session/selectModel') return this.sessions.selectModel(payload);
-    if (endpoint === 'session/prompt') return this.sessions.prompt(payload);
-    if (endpoint === 'workspace/create') return this.workspace.create(payload);
-    if (endpoint === 'workspace/rename') return this.workspace.rename(payload);
-    if (endpoint === 'workspace/archiveSession') return this.workspace.archiveSession(payload);
-    if (endpoint === 'agentPresets/list') return this.agentPresets.list(payload);
-    if (endpoint === 'settings/describe') return this.settings.describe(payload);
-    if (endpoint === 'settings/update') return this.settings.update(payload);
-
-    return this._err('method/not-found', `unsupported agy-client method: ${method}`);
+    return dispatchAgyUnaryRpc(this, method, payload);
   }
-
-  agentPresets = {
-    list: async () => this._ok({
-      presets: [
-        { id: 'qq-chat-v2', name: 'QQ 二代仿真猫猫 (AGY)', isDefault: false },
-        { id: 'qq-chat', name: 'QQ 聊天猫猫 (AGY)', isDefault: false },
-        { id: 'standard', name: '标准模式 (AGY)', isDefault: true },
-      ],
-    }),
-  };
-
-  settings = {
-    describe: async () => {
-      const namespaces = [
-        {
-          ns: 'agent-presets',
-          user: { default: 'standard' },
-          value: { default: 'standard' },
-        },
-      ];
-      for (const [ns, data] of this._settings.entries()) {
-        if (ns === 'agent-presets') continue;
-        namespaces.push({
-          ns,
-          user: { ...data },
-          value: { ...data },
-        });
-      }
-      return this._ok({ namespaces });
-    },
-    update: async (payload = {}) => {
-      const ns = String(payload?.ns || '').trim();
-      if (!ns) return this._err('settings/invalid', 'ns is required');
-      const patch = payload?.patch && typeof payload.patch === 'object' ? payload.patch : {};
-      const prev = this._settings.get(ns) || {};
-      const next = { ...prev, ...patch };
-      this._settings.set(ns, next);
-      return this._ok({ ns, value: next });
-    },
-  };
-
-  workspace = {
-    create: async (payload = {}) => {
-      const rawPath = String(payload?.path || this.workspaceDir);
-      const normPath = path.resolve(rawPath);
-      const existing = this._workspacesByPath.get(normPath);
-      if (existing) {
-        return this._ok({ created: false, workspace: { ...existing } });
-      }
-      const ws = {
-        workspaceId: `agy-ws-${this._workspacesById.size + 1}`,
-        path: normPath,
-        title: String(payload?.title || 'QQ 聊天'),
-      };
-      this._workspacesById.set(ws.workspaceId, ws);
-      this._workspacesByPath.set(normPath, ws);
-      return this._ok({ created: true, workspace: { ...ws } });
-    },
-    rename: async (payload = {}) => {
-      const workspaceId = String(payload?.workspaceId || '');
-      const title = String(payload?.title || '');
-      const ws = this._workspacesById.get(workspaceId);
-      if (ws) ws.title = title;
-      return this._ok({ workspace: ws ? { ...ws } : { workspaceId, title } });
-    },
-    archiveSession: async (payload = {}) => {
-      const sessionId = String(payload?.sessionId || '');
-      if (!sessionId) return this._err('session/invalid', 'sessionId is required');
-      await this.stopSessionWork(sessionId);
-      const prev = this._sessions.get(sessionId);
-      if (prev?.conversationId) {
-        if (String(prev.conversationId).startsWith('ext-')) {
-          this._externalConvStore.delete(prev.conversationId);
-        } else if (!this._hasCustomSpawn) {
-          void archiveClientConversationQuietly(prev.conversationId, {
-            fetchImpl: this._fetch,
-            homeDir: this._homeDir,
-          });
-        }
-      }
-      this._desiredFollows.delete(sessionId);
-      this._sessions.delete(sessionId);
-      this._saveState();
-      await this.flushStateAsync();
-      return this._ok({ archived: true, sessionId });
-    },
-  };
-
-  sessions = {
-    list: async () => {
-      const items = [];
-      for (const s of this._sessions.values()) {
-        items.push({
-          sessionId: s.sessionId,
-          workspaceId: s.workspaceId,
-          cwd: s.cwd || this.workspaceDir,
-          agentPreset: s.agentPreset,
-          origin: 'root',
-          conversationId: s.conversationId || null,
-          model: s.model || this.defaultModel,
-          effort: s.effort ?? this.defaultEffort,
-        });
-      }
-      return this._ok({ items });
-    },
-    create: async (payload = {}) => {
-      const workspaceId = String(payload?.workspaceId || 'ws-default');
-      const ws = this._workspacesById.get(workspaceId);
-      const sessionId = String(payload?.sessionId || `agy-session-${randomUUID()}`);
-      const session = this._ensureSessionRecord(sessionId, {
-        workspaceId,
-        cwd: ws?.path || this.workspaceDir,
-        agentPreset: payload?.agentPreset || 'qq-chat-v2',
-      });
-      return this._ok({
-        sessionId: session.sessionId,
-        session: {
-          sessionId: session.sessionId,
-          workspaceId: session.workspaceId,
-          agentPreset: session.agentPreset,
-        },
-      });
-    },
-    selectModel: async (payload = {}) => {
-      const sessionId = String(payload?.sessionId || '');
-      if (!sessionId) return this._err('session/invalid', 'sessionId is required');
-      const session = this._ensureSessionRecord(sessionId);
-      const provider = String(payload?.provider || 'antigravity');
-      const hasExplicitModel = typeof payload?.model === 'string' && payload.model.trim().length > 0;
-      const nextModel = hasExplicitModel
-        ? payload.model.trim()
-        : (session.model || this.defaultModel);
-      const nextEffort = payload?.reasoningEffort !== undefined
-        ? normalizeEffortValue(payload.reasoningEffort, 'none')
-        : (session.effort ?? this.defaultEffort);
-      const prevModel = session.model || '';
-      const prevEffort = session.effort || '';
-      const prevBoundModel = session.conversationModel || prevModel;
-
-      session.model = nextModel;
-      session.effort = nextEffort;
-      session.updatedAt = Date.now();
-      if (prevModel !== nextModel || prevEffort !== nextEffort) {
-        const warmEntry = this._warmPool.get(sessionId);
-        if (warmEntry && !warmEntry.busy) this._closeWarmProcess(sessionId);
-        if (this._standbyWarmPool.has(sessionId)) this._closeStandbyWarmProcess(sessionId);
-      }
-      if (
-        hasExplicitModel
-        && session.conversationId
-        && prevBoundModel
-        && prevBoundModel !== nextModel
-        && (session.lastBackend === 'client-ls' || !this._hasCustomSpawn)
-      ) {
-        this.rotateSessionConversation(sessionId, `切换模型 ${prevBoundModel} -> ${nextModel}`);
-      }
-      this._saveState();
-
-      this._emitSessionEvent(sessionId, 'model/selection', {
-        provider,
-        model: nextModel,
-        reasoningEffort: nextEffort === 'none' ? undefined : nextEffort,
-      });
-
-      return this._ok({
-        sessionId,
-        selected: {
-          provider,
-          model: nextModel,
-          reasoningEffort: nextEffort === 'none' ? null : nextEffort,
-        },
-      });
-    },
-    prompt: async (payload = {}) => {
-      const sessionId = String(payload?.sessionId || '');
-      if (!sessionId) return this._err('session/invalid', 'sessionId is required');
-      const promptText = promptContentToText(payload?.content ?? payload?.text ?? '');
-      if (!promptText) return this._err('session/empty-prompt', 'prompt content is empty');
-      const promptPreview = typeof payload?.promptPreview === 'string' ? payload.promptPreview.trim() : '';
-      const requestId = typeof payload?.requestId === 'string' && payload.requestId
-        ? payload.requestId
-        : randomUUID();
-      const lookupContinuation = payload.lookupContinuation === true && SLOT_HEAD_START_MS.has(payload.priority);
-      const isBg = payload?.priority === 'background' || (Boolean(payload?.silent) && !lookupContinuation);
-      const session = this._ensureSessionRecord(sessionId);
-      session.queue.push({
-        requestId,
-        promptText,
-        promptPreview,
-        silent: Boolean(payload?.silent), lookupContinuation,
-        priority: isBg ? 'background' : (SLOT_HEAD_START_MS.has(payload.priority) ? payload.priority : 'interactive'),
-        enqueuedAt: Date.now(),
-        wakeTiming: payload.wakeTiming,
-        hasWakeImages: payload.hasWakeImages === true,
-        guidedWake: payload.guidedWake === true,
-      });
-      session.updatedAt = Date.now();
-      this._drainSessionQueue(sessionId);
-      return this._ok({
-        accepted: true,
-        requestId,
-        sessionId,
-      });
-    },
-  };
 
   // ── Event Multiplexer ───────────────────────────────────────────────────────
 
@@ -2437,7 +2259,7 @@ export class AgyApiClient {
     }
     // 1. 熔断器前置快速拦截（防止遇到 429 / 403 时多群并发重试撞击风控墙；若已配置 429 外部备用后端则无感放行）
     const cb = this.getCircuitStatus();
-    if (cb.open && !this.routing.status(true).apiReady && !this._canBypassCircuitViaExternal(cb)) {
+    if (cb.open && !this.routing?.status(true).apiReady && !this._canBypassCircuitViaExternal(cb)) {
       const waitSec = Math.max(1, Math.ceil(cb.remainingMs / 1000));
       const turnNum = (session.turnSeq = (session.turnSeq || 0) + 1);
       const cbTurnId = `t-cb-${turnNum}`;
@@ -2482,7 +2304,7 @@ export class AgyApiClient {
       const standby = usingLs && !this._hasCustomSpawn && !session.conversationId
         && !this._standbyClientLsCascades?.has(session.sessionId)
         && this._standbyClientLsInFlight?.get(session.sessionId);
-      if (standby) {
+      if (standby && this._sessionScheduleRoute(session).next === 'account') {
         if (job.clock) job.clock.standbyWaitAt = Date.now();
         const cancelled = new Promise(resolve => { cancelWaitFn = resolve; });
         // On failed preparation the ordinary cold-start path still runs.
@@ -2547,7 +2369,8 @@ export class AgyApiClient {
 
   _switchChannel(session, job, next) {
     job.switched = true;
-    job.route = this.routing.begin(next);
+    job.nextChannel = next;
+    job.route = null; // Reserve only after selecting the actual execution backend.
     return this._runTurnWithSlot(session, job, true);
   }
 

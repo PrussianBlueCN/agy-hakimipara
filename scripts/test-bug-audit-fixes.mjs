@@ -258,7 +258,7 @@ try {
   // 校验 Bug #3：首泡与尾泡各发一次，尾泡自动剥离已抢发的前缀
   const privTexts = sentBubbles.filter((b) => b.key === 'qq:private:10001').map((b) => b.text);
   assert.ok(privTexts.includes('正在核查研发群构建记录…'), '应发出 || 前的流式首泡');
-  assert.ok(privTexts.includes('研发群最新反馈：CI 已全部通过，今晚部署提速补丁。'), '完结时应仅发 || 后的剩余正文');
+  assert.ok(privTexts.includes('[T1] 研发群最新反馈：CI 已全部通过，今晚部署提速补丁。'), '完结时应仅发 || 后的剩余正文');
   assert.equal(
     privTexts.filter((t) => t.includes('正在核查研发群构建记录…')).length,
     1,

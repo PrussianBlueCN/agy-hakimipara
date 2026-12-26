@@ -11,9 +11,60 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const COMPANION_MODULES = Object.freeze({
+  'src/client-ls-runner.js': {
+    before: [
+      'src/client-ls/model-catalog-and-bootstrap.js',
+    ],
+  },
+  'src/whale-wechat-adapter.js': {
+    before: [
+      'src/whale/id-store-and-config.js',
+      'src/whale/outbox-and-transport.js',
+      'src/whale/extension-and-admin-dispatch.js',
+      'src/whale/send-permission-and-status.js',
+    ],
+  },
+  'src/trpg-dice.js': {
+    before: [
+      'src/trpg/store-and-sheets.js',
+    ],
+  },
+  'src/bili-client.js': {
+    before: [
+      'src/bili/helpers-and-wbi.js',
+    ],
+  },
+  'src/douyin-cdp.js': {
+    before: [
+      'src/douyin/cdp-helpers-and-capture.js',
+    ],
+  },
+  'src/remote-task-runner.js': {
+    before: [
+      'src/remote-task/command-and-prompt.js',
+    ],
+  },
+  'src/extensions-loader.js': {
+    after: [
+      'src/extensions/loader-helpers.js',
+    ],
+  },
+  'src/bridge/mux-and-notice-runtime.js': {
+    after: [
+      'src/bridge/mux-pending-and-notices.js',
+    ],
+  },
+  'src/bridge/wake-prompt-and-scheduler.js': {
+    after: [
+      'src/bridge/wake-scheduler-runtime.js',
+    ],
+  },
   'src/memory-sqlite.js': {
     after: [
       'src/memory/affection-and-profiles.js',
+      'src/memory/recall-scope.js',
+      'src/memory/lexical-recall.js',
+      'src/memory/hybrid-recall.js',
       'src/memory/self-promises-and-history.js',
       'src/memory/schema-and-migrations.js',
       'src/memory/wiki-dlq-and-relations.js',
@@ -21,6 +72,9 @@ const COMPANION_MODULES = Object.freeze({
       'src/memory/star-map-and-backfill.js',
       'src/memory/recall-explainer.js',
       'src/memory/sleep-consolidation.js',
+      'src/memory/linked-groups.js',
+      'src/memory/embedding-sync.js',
+      'src/memory/prompt-injection.js',
     ],
   },
   'src/mcp-onebot-safe.js': {
@@ -35,6 +89,11 @@ const COMPANION_MODULES = Object.freeze({
       'src/onebot/presets-and-local-discovery.js',
     ],
   },
+  'src/routes/console-admin.js': {
+    after: [
+      'src/routes/slang-admin-routes.js',
+    ],
+  },
   'src/routes/social-v2-core.js': {
     after: [
       'src/routes/social-v2-route-helpers.js',
@@ -43,7 +102,13 @@ const COMPANION_MODULES = Object.freeze({
   },
   'src/routes/social-v2-media.js': {
     after: [
+      'src/routes/social-v2-wechat-file.js',
       'src/routes/social-v2-wait-and-inspect.js',
+    ],
+  },
+  'scripts/install-local.mjs': {
+    before: [
+      'src/install-manifest.js',
     ],
   },
   'public/views/liquid-glass.js': {
@@ -69,12 +134,40 @@ const COMPANION_MODULES = Object.freeze({
   'public/views/memory.js': {
     after: [
       'public/views/memory-starmap.js',
+      'public/views/memory-growth.js',
       'public/views/memory-audit-wiki.js',
+    ],
+  },
+  'public/views/persona.js': {
+    after: [
+      'public/views/persona-soul-market.js',
+      'public/views/persona-companion-and-pet.js',
     ],
   },
   'public/views/router.js': {
     before: [
       'public/views/overview-dashboard.js',
+      'public/views/navigation-motion.js',
+    ],
+    after: [
+      'public/views/console-search.js',
+    ],
+  },
+  'public/views/onboarding.js': {
+    after: [
+      'public/views/onboarding-presets-and-doctor.js',
+      'public/views/onboarding-wechat.js',
+    ],
+  },
+  'public/styles/components.css': {
+    after: [
+      'public/styles/components-market-and-views.css',
+      'public/styles/components-sections.css',
+    ],
+  },
+  'public/styles/liquid-glass.css': {
+    after: [
+      'public/styles/liquid-glass-dark.css',
     ],
   },
 });

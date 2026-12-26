@@ -154,6 +154,10 @@ export function normalizeContextGuardConfig(raw = {}) {
     ...(src.qqGroupsOnly === true ? { qqGroupsOnly: true } : {}),
     ...(src.warmGroupGrace === true ? { warmGroupGrace: true } : {}),
     ...(src.coldGroupRotation === true ? { coldGroupRotation: true } : {}),
+    ...(src.pruneRotatedArchives === true ? { pruneRotatedArchives: true } : {}),
+    ...(src.pruneRotatedArchives === true || src.keepRotatedArchives !== undefined
+      ? { keepRotatedArchives: clampInt(src.keepRotatedArchives, 3, 0, 20) }
+      : {}),
     maxContextTokens: clampInt(src.maxContextTokens, DEFAULT_CONTEXT_GUARD.maxContextTokens, 15000, 500000),
     maxTurnsPerConv: clampInt(src.maxTurnsPerConv, DEFAULT_CONTEXT_GUARD.maxTurnsPerConv, 3, 500),
     idleResetMinutes: clampInt(src.idleResetMinutes, DEFAULT_CONTEXT_GUARD.idleResetMinutes, 0, 1440),
@@ -176,7 +180,7 @@ export function normalizeContextGuardConfig(raw = {}) {
 export function resolveEffectiveContextGuard(cg, sessionId) {
   const norm = normalizeContextGuardConfig(cg || {});
   const sid = String(sessionId || '').trim();
-  const isPrivate = /^(?:(?:qq|wechat):)?private:/i.test(sid);
+  const isPrivate = /^(?:(?:qq|wechat):)?private:/i.test(sid) || /^bili-dm:\d{1,20}$/i.test(sid);
   if (norm.qqGroupsOnly && !/^(?:qq:)?group:\d+$/.test(sid)) {
     return { ...norm, enabled: false, compressMode: 'zero_token', isPrivateOverride: false };
   }
@@ -346,7 +350,7 @@ export function validateSafeAgyBinaryPath(rawPath, { checkExists = false } = {})
   if (/^(?:\\\\|\/\/)/.test(trimmed)) {
     return { ok: false, error: '安全拦截：不允许配置网络共享路径 (UNC)' };
   }
-  const baseName = path.basename(trimmed).toLowerCase();
+  const baseName = path.win32.basename(trimmed).toLowerCase();
   if (!ALLOWED_AGY_BINARY_NAMES.has(baseName)) {
     return { ok: false, error: '安全拦截：binaryPath 仅允许指向官方 agy / antigravity 可执行文件' };
   }

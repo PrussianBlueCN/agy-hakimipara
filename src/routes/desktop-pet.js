@@ -24,7 +24,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { buildOwnerRecentCrossChannelDialog, DESKTOP_PET_SESSION_KEY, parsePetReplyEmotion } from '../desktop-pet.js';
+import { buildOwnerRecentCrossChannelDialog, DESKTOP_PET_SESSION_KEY, parsePetReplyEmotion, resolveOwnerChannelPersonaSignature } from '../desktop-pet.js';
 import { buildPrivateCrossGroupMemory } from '../bm25-search.js';
 import { isGroupSessionKey, parsePlatformKey } from '../platform-key.js';
 import { launchSystemBrowserUrl } from '../mcp-console-app.js';
@@ -163,14 +163,24 @@ function callSidecarAdmin(manifest, { method = 'GET', pathName = '/admin/status'
       headers,
     }, (res) => {
       let raw = '';
+      let done = false;
+      const settle = (val) => {
+        if (done) return;
+        done = true;
+        resolve(val);
+      };
       res.setEncoding('utf8');
       res.on('data', (c) => { raw += c; });
+      res.on('error', () => settle(null));
+      res.on('aborted', () => settle(null));
+      res.on('close', () => { if (!res.complete) settle(null); });
       res.on('end', () => {
-        if (res.statusCode !== 200) return resolve(null);
-        try { resolve(raw ? JSON.parse(raw) : null); } catch { resolve(null); }
+        if (res.statusCode !== 200) return settle(null);
+        try { settle(raw ? JSON.parse(raw) : null); } catch { settle(null); }
       });
     });
     req.on('error', () => resolve(null));
+    req.on('close', () => resolve(null));
     req.setTimeout(timeoutMs, () => {
       req.destroy();
       resolve(null);
@@ -382,11 +392,7 @@ export function createDesktopPetRoutes(ctx) {
         }
         const removed = uninstallCrossPetArtPack({ stateDir: ctx.STATE_DIR });
         const artAfter = inspectCrossPetArtPack(ctx.STATE_DIR, { strictStateOnly: strictArt });
-        if (!artAfter.installed && petRuntime.readConfig().skin === 'crosspet-hagemi') {
-          petRuntime.updateConfig({ skin: 'gemini-rig' });
-        } else {
-          petRuntime.syncManifest?.();
-        }
+        petRuntime.syncManifest?.();
         ctx.appendActivity?.(`[desktop:pet] 已卸载本地 CrossPet 立绘包，释放 ${Math.round((removed.freedBytes || 0) / 1024)}KB`);
         sendJson({
           ...removed,
@@ -613,9 +619,9 @@ export function createDesktopPetRoutes(ctx) {
       let persona = null;
       try {
         const roleName = String(
-          (typeof ctx.resolveSessionRole === 'function' ? ctx.resolveSessionRole(DESKTOP_PET_SESSION_KEY) : '')
-          || ctx.readRoleState?.()?.role
-          || '',
+          typeof ctx.resolveSessionRole === 'function'
+            ? (ctx.resolveSessionRole(DESKTOP_PET_SESSION_KEY) || '')
+            : (ctx.readRoleState?.()?.role || ''),
         ).trim();
         const rawHint = roleName
           ? String(
@@ -646,6 +652,14 @@ export function createDesktopPetRoutes(ctx) {
         ownerQq: snap?.interop?.ownerQq || String(ctx.cfg?.ownerQQ || '').trim(),
         ownerWechatId: snap?.interop?.ownerWechatId || String(ctx.cfg?.wechat?.ownerWechatId || '').trim(),
       };
+      const resolveChannelPersona = (typeof ctx.resolveSessionRole === 'function' || typeof ctx.readRoleState === 'function' || ctx.ownerContext)
+        ? (chKey) => resolveOwnerChannelPersonaSignature(chKey, {
+          resolveSessionRole: ctx.resolveSessionRole,
+          readRoleState: ctx.readRoleState,
+          ownerContext: ctx.ownerContext,
+        })
+        : null;
+      const petPersonaSig = resolveChannelPersona ? resolveChannelPersona(DESKTOP_PET_SESSION_KEY) : '';
       const lines = [];
       try {
         if (ctx.socialV2?.conversations instanceof Map) {
@@ -655,6 +669,7 @@ export function createDesktopPetRoutes(ctx) {
             ownerQq: ownerInterop.ownerQq,
             ownerWechatId: ownerInterop.ownerWechatId,
             isOwnerPrivateSessionKey: ctx.isOwnerPrivateSessionKey,
+            resolveChannelPersona,
             sanitize: typeof ctx.sanitizeUntrustedText === 'function' ? ctx.sanitizeUntrustedText : ((s) => String(s ?? '')),
             maxPerChannel: 5,
             maxTotal: 6,
@@ -695,6 +710,11 @@ export function createDesktopPetRoutes(ctx) {
             const c = String(h?.content || '').trim();
             if (c) lines.push(`[猫的记忆·${h.category || '记录'}] ${c.slice(0, 140)}`);
           }
+          if (typeof ctx.sqliteMemory.buildRoleBondPromptLines === 'function') {
+            const petRole = typeof ctx.resolveSessionRole === 'function' ? ctx.resolveSessionRole(DESKTOP_PET_SESSION_KEY) : '';
+            const bondLines = ctx.sqliteMemory.buildRoleBondPromptLines({ roleName: petRole, scope: DESKTOP_PET_SESSION_KEY, isPrivate: true, ownerInterop });
+            for (const bl of bondLines) lines.push(bl.replace(/^-\s*/, ''));
+          }
         }
       } catch {}
       try {
@@ -712,7 +732,9 @@ export function createDesktopPetRoutes(ctx) {
               (ownerInterop.ownerQq && (gKey === `private:${ownerInterop.ownerQq}` || gKey === `qq:private:${ownerInterop.ownerQq}`))
               || (ownerInterop.ownerWechatId && gKey === `wechat:private:${ownerInterop.ownerWechatId}`)
             ) {
-              privateEntries.push({ key: gKey, state: gState, isOwner: true });
+              if (!petPersonaSig || !resolveChannelPersona || resolveChannelPersona(gKey) === petPersonaSig) {
+                privateEntries.push({ key: gKey, state: gState, isOwner: true });
+              }
             }
           }
           const cross = buildPrivateCrossGroupMemory({
@@ -813,9 +835,14 @@ export function createDesktopPetRoutes(ctx) {
       let replyText = rawReplyText;
       let savedMemories = [];
       if (petCfg.syncMemoryWithChat !== false) {
+        if (typeof ctx.sqliteMemory?.applyRoleBondTagsForSession === 'function') {
+          const petRole = typeof ctx.resolveSessionRole === 'function' ? ctx.resolveSessionRole(DESKTOP_PET_SESSION_KEY) : '';
+          ctx.sqliteMemory.applyRoleBondTagsForSession(DESKTOP_PET_SESSION_KEY, rawReplyText, { roleName: petRole, nowMs: now });
+        }
+        const cleanedRawReply = String(rawReplyText).replace(/\s*[\[【]\s*(?:手账|角色手账|角色日记|羁绊印象|专属称呼|diary|impression)\s*[:：]\s*[^\]】\r\n]{2,280}\s*[\]】]\s*/gi, ' ').trim();
         const memOut = persistPetSharedMemories({
           userText,
-          replyText: rawReplyText,
+          replyText: cleanedRawReply,
           explicitMemories,
           now,
           ownerUidStr,
@@ -1009,21 +1036,6 @@ export function createDesktopPetRoutes(ctx) {
         await sendImageFile({ req, res, path: avatarPath, mimeType: ct, cacheControl: 'no-cache' });
       } catch (err) {
         sendJson({ ok: false, error: '读取头像失败' }, err.code === 'ENOENT' ? 404 : 500);
-      }
-      return true;
-    }
-
-    if (req.method === 'GET' && url.pathname.startsWith('/api/pet/aboutme/')) {
-      const fileName = decodeURIComponent(url.pathname.slice('/api/pet/aboutme/'.length));
-      try {
-        const asset = await petRuntime.resolveAboutmeGeminiAsset(fileName);
-        res.writeHead(200, {
-          'content-type': asset.mimeType,
-          'cache-control': 'public, max-age=86400',
-        });
-        res.end(asset.buffer);
-      } catch (err) {
-        sendJson({ ok: false, error: err?.message ?? String(err) }, 404);
       }
       return true;
     }

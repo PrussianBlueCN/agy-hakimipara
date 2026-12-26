@@ -10,16 +10,78 @@
  * 2. `public`（公开日常层）：
  *    - 存放脱敏的日常设定、近期公开趣事与群聊好玩见闻（写入时强制通过 SENSITIVE_RE 拦截任何本机路径或密钥凭据）；
  *    - 猫猫在群里水群遇到的趣事可写入此层（标注来源群号），主人在桌面客户端可直接询问「今天群里聊什么好玩的了」。
+ *    - 空间见闻不开放给普通会话列表，仅在当前 QQ 群仍有作者、且本轮话题相关时提供一条。
  */
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { SENSITIVE_RE } from './sensitive.js';
-import { rankByBm25, selectHybridMemories } from './bm25-search.js';
+import { passesMemoryQueryGate, rankByBm25, selectHybridMemories, tokenizeDetailed } from './bm25-search.js';
+import { parsePlatformKey } from './platform-key.js';
 
 export const SHARED_MEMORY_VISIBILITY = Object.freeze(['owner', 'public']);
-export const SHARED_MEMORY_CATEGORIES = Object.freeze(['preference', 'event', 'note', 'group_fun']);
+export const SHARED_MEMORY_CATEGORIES = Object.freeze(['preference', 'event', 'note', 'group_fun', 'qzone']);
+
+function normalizeCategory(category, source, fallback) {
+  const value = SHARED_MEMORY_CATEGORIES.includes(category) ? category : fallback;
+  // 旧版刷空间写入的 daily 曾回退为 group_fun。其他来源和手工分类保持原样。
+  return source === 'qzone_plaza' && (value === 'group_fun' || category === 'daily') ? 'qzone' : value;
+}
+
+// 与空间 feed.uin 的校验一致。只有宿主采集的明确作者可用于分群，不从文案、备注或来源标签猜人。
+function sightingAuthor(category, source, raw) {
+  return category === 'qzone' && source === 'qzone_plaza'
+    && typeof raw === 'string' && /^[1-9]\d{4,12}$/.test(raw) ? raw : '';
+}
+
+function isGroupSighting(item) {
+  return item.visibility === 'public' && item.category === 'qzone' && Boolean(item.qzoneAuthorQq);
+}
+
+function ownerAccess(granted, sessionKey) {
+  // 控制台和桌面端本地管理调用没有聊天会话；传入会话时，群身份不能当作主人私聊。
+  return granted === true && (sessionKey === undefined || (typeof sessionKey === 'string'
+    && /^(?:desktop:pet|(?:(?:qq|wechat):)?private:[1-9]\d{0,23}|wechat:private:wxid_[A-Za-z0-9_-]+|bili-(?:dm|inbox):[1-9]\d{0,19})$/.test(sessionKey)));
+}
+
+function sightingPromptText(item) {
+  return item.content.replace(/\[CQ:at,[^\]]+\]/gi, '好友').replace(/[0-9０-９]{5,}/g, '[号码已隐去]');
+}
+
+// MCP 的列表和写入回执也会直接成为模型上下文，不能携带宿主用来匹配群成员的标识。
+export function sharedMemoryItemForModel(item) {
+  if (item?.category !== 'qzone') return item;
+  const visible = { ...item, content: sightingPromptText(item) };
+  delete visible.qzoneAuthorQq;
+  return visible;
+}
+
+// 置顶、时间顺序、泛泛的“最近有什么动态”或共同的单字都不能触发空间见闻。
+const GENERIC_SIGHTING_TERM = /^(?:qq|空间|动态|见闻|好友|朋友|最近|周末|今晚|昨天|明天|大家|一起|一起去|去吃|看到|说说|分享|发了|有什么|看看|好看|怎么样|刷空|发动|[0-9_]+)$/i;
+
+function relevantGroupSighting(entries, sessionKey, memberIds, query) {
+  if (typeof sessionKey !== 'string' || !(memberIds instanceof Set) || !memberIds.size) return null;
+  const session = parsePlatformKey(sessionKey);
+  if (session?.platform !== 'qq' || session.kind !== 'group' || session.key !== sessionKey) return null;
+  if (typeof query !== 'string' || !passesMemoryQueryGate(query)) return null;
+  const pool = entries.filter(item => isGroupSighting(item) && memberIds.has(item.qzoneAuthorQq));
+  if (!pool.length) return null;
+  const { wordTokens, bigramTokens } = tokenizeDetailed(query);
+  const topics = wordTokens.size ? wordTokens : bigramTokens;
+  const matches = rankByBm25(pool, query, {
+    getText: sightingPromptText, getDocumentKey: item => item, minScore: 0.08, minEvidenceC: 0.32,
+  });
+  return matches.find(hit => hit.matchedTerms.some(term => topics.has(term) && !GENERIC_SIGHTING_TERM.test(term)))?.item || null;
+}
+
+// 旧 Bridge 保存时只保留已知字段，将未知分类改成 note。独立保存空间记录的摘要，
+// 仅恢复除分类外完全未变的记录。来源可由管理员自定义，不能用作版本标记。
+function sightingFingerprint({ id, visibility, source, content, pinned, createdAt, updatedAt }) {
+  return crypto.createHash('sha256').update(JSON.stringify([
+    id, visibility, source, content, pinned, createdAt, updatedAt,
+  ])).digest('hex');
+}
 
 export const DEFAULT_SHARED_MEMORY_CONFIG = Object.freeze({
   enabled: true,
@@ -65,7 +127,9 @@ function normalizeEntry(raw) {
   const content = cleanText(raw.content, 360);
   if (!content) return null;
   const visibility = raw.visibility === 'public' ? 'public' : 'owner';
-  const category = SHARED_MEMORY_CATEGORIES.includes(raw.category) ? raw.category : 'note';
+  const source = cleanText(raw.source || 'desktop', 48) || 'desktop';
+  const category = normalizeCategory(raw.category, source, 'note');
+  const qzoneAuthorQq = sightingAuthor(raw.category, source, raw.qzoneAuthorQq);
   const createdAt = Number.isFinite(Number(raw.createdAt)) && Number(raw.createdAt) > 0 ? Number(raw.createdAt) : Date.now();
   const updatedAt = Number.isFinite(Number(raw.updatedAt)) && Number(raw.updatedAt) > 0 ? Number(raw.updatedAt) : createdAt;
   return {
@@ -74,8 +138,9 @@ function normalizeEntry(raw) {
       : `sm_${crypto.randomBytes(6).toString('hex')}`,
     visibility,
     category,
+    ...(qzoneAuthorQq ? { qzoneAuthorQq } : {}),
     content,
-    source: cleanText(raw.source || 'desktop', 48) || 'desktop',
+    source,
     pinned: Boolean(raw.pinned),
     createdAt,
     updatedAt,
@@ -91,6 +156,17 @@ export function createSharedMemoryStore({ filePath, getConfig = () => DEFAULT_SH
   const GROUP_WRITE_WINDOW_MS = 180_000;
   const GROUP_WRITE_MAX_PER_WINDOW = 2;
 
+  const indexPath = `${filePath}.qzone-index.json`;
+  function readSightingIndex() {
+    try {
+      const stat = fs.lstatSync(indexPath);
+      if (!stat.isFile() || stat.size > 64 * 1024) return null;
+      const data = JSON.parse(fs.readFileSync(indexPath, 'utf8'));
+      if (data?.version === 1 && Array.isArray(data.fingerprints)) return new Set(data.fingerprints);
+    } catch { /* 缺失或不可读的兼容索引不影响主账本 */ }
+    return null;
+  }
+
   function loadAll() {
     if (cache) return cache;
     try {
@@ -100,7 +176,12 @@ export function createSharedMemoryStore({ filePath, getConfig = () => DEFAULT_SH
       }
       const raw = JSON.parse(fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, ''));
       const list = Array.isArray(raw?.entries) ? raw.entries : (Array.isArray(raw) ? raw : []);
-      cache = list.map(normalizeEntry).filter(Boolean);
+      const index = raw?.qzoneIndexVersion == null ? readSightingIndex() : null;
+      cache = list.map(row => {
+        const entry = normalizeEntry(row);
+        if (entry && row.category === 'note' && index?.has(sightingFingerprint(entry))) entry.category = 'qzone';
+        return entry;
+      }).filter(Boolean);
     } catch {
       // 若磁盘原文件非空但 JSON 损坏，先自动留存备份，绝不静默覆盖丢失用户原有记忆
       try {
@@ -113,23 +194,27 @@ export function createSharedMemoryStore({ filePath, getConfig = () => DEFAULT_SH
     return cache;
   }
 
-  function saveAll(entries) {
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    if (fs.existsSync(filePath) && fs.lstatSync(filePath).isSymbolicLink()) {
+  function writeJson(target, data) {
+    if (fs.existsSync(target) && fs.lstatSync(target).isSymbolicLink()) {
       throw new Error('拒绝写入符号链接文件');
     }
-    const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(3).toString('hex')}.tmp`;
+    const tmp = `${target}.${process.pid}.${crypto.randomBytes(3).toString('hex')}.tmp`;
     try {
-      fs.writeFileSync(
-        tmp,
-        `${JSON.stringify({ version: 1, updatedAt: Date.now(), entries }, null, 2)}\n`,
-        { encoding: 'utf8', mode: 0o600 },
-      );
-      try { fs.chmodSync(tmp, 0o600); } catch {}
-      fs.renameSync(tmp, filePath);
-      cache = entries;
+      fs.writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
+      fs.renameSync(tmp, target);
     } finally {
       try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch {}
+    }
+  }
+
+  function saveAll(entries) {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    // 新版账本的分类始终权威。旧版重新保存会移除版本标记，此时才需要读取索引。
+    writeJson(filePath, { version: 1, qzoneIndexVersion: 1, updatedAt: Date.now(), entries });
+    cache = entries;
+    const fingerprints = entries.filter(e => e.category === 'qzone').map(sightingFingerprint);
+    if (fingerprints.length || fs.existsSync(indexPath)) {
+      try { writeJson(indexPath, { version: 1, fingerprints }); } catch { /* 索引不可写时仍保留主账本 */ }
     }
   }
 
@@ -162,14 +247,16 @@ export function createSharedMemoryStore({ filePath, getConfig = () => DEFAULT_SH
    * - canReadOwner === true（桌面客户端 / 控制台 / 主人 QQ 私聊 / 主人 B 站私信）：可读 owner + public
    * - canReadOwner === false（公开 QQ 群聊 / 普通私聊）：物理过滤仅返回 public
    */
-  function query({ canReadOwner = false, visibility = 'all', category = 'all', keyword = '', limit = 50 } = {}) {
+  function query({ canReadOwner = false, sessionKey, visibility = 'all', category = 'all', keyword = '', limit = 50 } = {}) {
     const all = loadAll();
+    const owner = ownerAccess(canReadOwner, sessionKey);
     const rawKw = String(keyword || '').trim();
     const kw = rawKw.toLowerCase();
     const maxOut = Math.min(200, Math.max(1, Number(limit) || 50));
 
     const scopeFiltered = all.filter((item) => {
-      if (!canReadOwner && item.visibility !== 'public') return false;
+      // 工具调用的关键词由模型填写，不能作为真实聊天话题或成员身份的依据。
+      if (!owner && (item.visibility !== 'public' || item.category === 'qzone')) return false;
       if (visibility === 'owner' || visibility === 'public') {
         if (item.visibility !== visibility) return false;
       }
@@ -219,6 +306,7 @@ export function createSharedMemoryStore({ filePath, getConfig = () => DEFAULT_SH
     visibility = 'owner',
     category = 'note',
     source = 'desktop',
+    qzoneAuthorQq,
     pinned = false,
     canWriteOwner = false,
   } = {}) {
@@ -246,16 +334,21 @@ export function createSharedMemoryStore({ filePath, getConfig = () => DEFAULT_SH
       }
     }
 
-    const finalCat = SHARED_MEMORY_CATEGORIES.includes(category)
-      ? category
-      : (!canWriteOwner ? 'group_fun' : 'note');
     const finalPinned = canWriteOwner ? Boolean(pinned) : false;
     const finalSource = cleanText(source || 'desktop', 48) || 'desktop';
+    const finalCat = normalizeCategory(category, finalSource, canWriteOwner ? 'note' : 'group_fun');
+    const author = sightingAuthor(category, finalSource, qzoneAuthorQq);
+    if (!canWriteOwner && finalCat === 'qzone' && finalSource !== 'qzone_plaza') {
+      throw new Error('普通聊天会话不能写入空间见闻');
+    }
     const now = Date.now();
 
     const list = [...loadAll()];
     const dupIdx = list.findIndex(
-      (e) => e.visibility === finalVis && e.content.toLowerCase() === cleaned.toLowerCase(),
+      // 空间动态与群聊可能恰好同文，不能通过去重改写彼此的来源和分类。
+      (e) => e.visibility === finalVis && (e.category === 'qzone') === (finalCat === 'qzone')
+        && (finalCat !== 'qzone' || (e.qzoneAuthorQq || '') === author)
+        && e.content.toLowerCase() === cleaned.toLowerCase(),
     );
 
     let groupBucketForCommit = null;
@@ -284,6 +377,7 @@ export function createSharedMemoryStore({ filePath, getConfig = () => DEFAULT_SH
         id: `sm_${crypto.randomBytes(6).toString('hex')}`,
         visibility: finalVis,
         category: finalCat,
+        ...(author ? { qzoneAuthorQq: author } : {}),
         content: cleaned,
         source: finalSource,
         pinned: finalPinned,
@@ -325,6 +419,10 @@ export function createSharedMemoryStore({ filePath, getConfig = () => DEFAULT_SH
     if (cur.visibility === 'owner' && !canWriteOwner) {
       throw new Error('无权修改主人私密记忆');
     }
+    const nextCategory = normalizeCategory(patch.category, cur.source, cur.category);
+    if (!canWriteOwner && (cur.category === 'qzone' || nextCategory === 'qzone')) {
+      throw new Error('普通聊天会话不能修改空间见闻');
+    }
     if (!canWriteOwner && !cfg.allowCatWritePublic) {
       throw new Error('控制台已关闭聊天侧改写公开共享记忆权限');
     }
@@ -345,10 +443,11 @@ export function createSharedMemoryStore({ filePath, getConfig = () => DEFAULT_SH
       ...cur,
       content: nextContent,
       visibility: nextVis,
-      category: patch.category && SHARED_MEMORY_CATEGORIES.includes(patch.category) ? patch.category : cur.category,
+      category: nextCategory,
       pinned: patch.pinned !== undefined && canWriteOwner ? Boolean(patch.pinned) : cur.pinned,
       updatedAt: Date.now(),
     };
+    if (nextCategory !== 'qzone') delete updated.qzoneAuthorQq;
     list[idx] = updated;
     saveAll(list);
     return { ok: true, entry: { ...updated } };
@@ -362,6 +461,9 @@ export function createSharedMemoryStore({ filePath, getConfig = () => DEFAULT_SH
     if (hit.visibility === 'owner' && !canWriteOwner) {
       return { ok: false, error: '无权删除主人私密记忆' };
     }
+    if (hit.category === 'qzone' && !canWriteOwner) {
+      return { ok: false, error: '普通聊天会话不能删除空间见闻' };
+    }
     const next = list.filter((e) => e.id !== targetId);
     saveAll(next);
     return { ok: true, removed: { ...hit } };
@@ -369,52 +471,58 @@ export function createSharedMemoryStore({ filePath, getConfig = () => DEFAULT_SH
 
   function clear({ visibility = 'all', category = 'all', canWriteOwner = false } = {}) {
     if (!canWriteOwner) throw new Error('仅主人或控制台可批量清空共享记忆');
+    if ((visibility !== 'all' && !SHARED_MEMORY_VISIBILITY.includes(visibility))
+      || (category !== 'all' && !SHARED_MEMORY_CATEGORIES.includes(category))) {
+      return { ok: false, removedCount: 0, error: '共享记忆筛选范围无效，未清空任何记录' };
+    }
     const list = loadAll();
-    const matchTarget = (e) => {
-      const visMatch = (visibility === 'owner' || visibility === 'public') ? e.visibility === visibility : true;
-      const catMatch = (category && category !== 'all' && SHARED_MEMORY_CATEGORIES.includes(category))
-        ? e.category === category
-        : true;
-      return visMatch && catMatch;
-    };
+    const matchTarget = (e) => (visibility === 'all' || e.visibility === visibility)
+      && (category === 'all' || e.category === category);
     const next = list.filter((e) => !matchTarget(e));
     const removedCount = list.length - next.length;
     saveAll(next);
     return { ok: true, removedCount };
   }
 
-  /**
-   * 生成唤醒注入提示词片段（严格按目标会话身份过滤可见性）
-   * @param {{ isOwnerSession: boolean, isGroupSession: boolean }} ctx
-   */
-  function buildPromptInjection({ isOwnerSession = false, isGroupSession = false, contextQuery = '' } = {}) {
+  function hasQzoneSightings() {
+    return loadAll().some(isGroupSighting);
+  }
+
+  /** 成员集合和本轮话题只能由宿主提供，不能来自模型请求中的筛选条件。 */
+  function buildPromptInjection({
+    isOwnerSession = false, isGroupSession = false, sessionKey, contextQuery = '', onlyRelevant = false,
+    qzoneMemberIds, qzoneQuery = contextQuery,
+  } = {}) {
     const cfg = normalizeSharedMemoryConfig(getConfig());
     if (!cfg.enabled || cfg.promptInjectMax <= 0) return '';
-    if (isOwnerSession && !cfg.injectOwnerPrivate) return '';
-    if (isGroupSession && !cfg.injectGroupPublic) return '';
-    if (!isOwnerSession && !isGroupSession) return '';
+    const owner = !isGroupSession && ownerAccess(isOwnerSession, sessionKey);
+    if (owner ? !cfg.injectOwnerPrivate : (isGroupSession !== true || !cfg.injectGroupPublic)) return '';
 
-    const visiblePool = loadAll().filter((item) => {
-      if (!isOwnerSession && item.visibility !== 'public') return false;
-      return true;
-    });
-    if (!visiblePool.length) return '';
-
+    const entries = loadAll();
+    const visiblePool = owner ? entries : entries.filter(item => item.visibility === 'public' && item.category !== 'qzone');
     const cleanQuery = String(contextQuery || '').trim();
-    const items = selectHybridMemories(visiblePool, {
+    const items = onlyRelevant && !cleanQuery ? [] : selectHybridMemories(visiblePool, {
       queryText: cleanQuery,
       limit: cfg.promptInjectMax,
       getText: (it) => it.content,
       // 未改动的条目保持对象身份，仅复用 BM25 分词统计，不缓存权限或召回结果。
       getDocumentKey: (it) => it,
-      isPinned: (it) => Boolean(it.pinned),
+      isPinned: onlyRelevant ? () => false : (it) => Boolean(it.pinned),
       getTime: (it) => Number(it.updatedAt) || 0,
       ...(cleanQuery ? {
         chitchatGate: true,
-        minEvidenceC: 0.28,
+        minEvidenceC: onlyRelevant ? 0.32 : 0.28,
         skipRecencyFillOnNonEmptyQuery: true,
       } : {}),
     });
+    // 群内空间见闻不走普通的置顶与最近补位，最多顺带提一条，不挤掉常驻置顶。
+    if (!owner && (items.length < cfg.promptInjectMax || onlyRelevant || !items.at(-1)?.pinned)) {
+      const sighting = relevantGroupSighting(entries, sessionKey, qzoneMemberIds, qzoneQuery);
+      if (sighting) {
+        if (items.length >= cfg.promptInjectMax) items.pop();
+        items.push(sighting);
+      }
+    }
     if (!items.length) return '';
 
     const catLabel = {
@@ -422,14 +530,17 @@ export function createSharedMemoryStore({ filePath, getConfig = () => DEFAULT_SH
       event: '近期动态',
       note: '记忆',
       group_fun: '群聊见闻',
+      qzone: '空间见闻',
     };
     const lines = items.map((it) => {
       const tag = it.visibility === 'owner' ? '[主人专属]' : '[公开日常]';
       const cName = catLabel[it.category] || '记忆';
-      return `- ${tag}(${cName}) ${it.content}`;
+      const content = it.category === 'qzone' ? sightingPromptText(it) : it.content;
+      if (!owner && it.category === 'qzone') return `- [本群可提及](空间见闻) ${content}（仅作本轮话题背景，不转存或转发）`;
+      return `- ${tag}(${cName}) ${content}`;
     });
 
-    const header = isOwnerSession
+    const header = owner
       ? '【跨端共享记忆（与桌面端、桌宠及主人私聊实时互通，可直接承接以下背景；当前聊天会话读写共享记忆请用 qq_shared_memory_list / qq_shared_memory_add，勿调 desktop_*）】'
       : '【跨端日常记忆（仅公开日常部分，可自然融入群聊，勿刻意背诵；记录群聊趣事请用 qq_shared_memory_add，勿调 desktop_*）】';
     return `${header}\n${lines.join('\n')}\n\n`;
@@ -441,6 +552,7 @@ export function createSharedMemoryStore({ filePath, getConfig = () => DEFAULT_SH
     updateById,
     removeById,
     clear,
+    hasQzoneSightings,
     buildPromptInjection,
   };
 }

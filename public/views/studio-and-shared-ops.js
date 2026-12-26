@@ -10,17 +10,31 @@ function fillSharedMemoryForm(cfg) {
   smFormInitialized = true;
 }
 
+const smFilterScopes = {
+  all: { label: '全部' },
+  owner: { label: '主人私密', visibility: 'owner' },
+  public: { label: '公开日常', visibility: 'public' },
+  group_fun: { label: '群聊见闻', category: 'group_fun' },
+  qzone: { label: '空间见闻', category: 'qzone' },
+};
+
+// 旧 Bridge 会忽略未知分类，尤其不能把空间清空请求发给旧的通用清空接口。
+function smAdminPath(action, category) {
+  return `/api/shared-memory/admin/${category === 'qzone' ? 'qzone/' : ''}${action}`;
+}
+
 async function refreshSharedMemory({ fillForm = false } = {}) {
   const box = document.getElementById('smEntryList');
   if (!box) return;
   const reqFilter = smCurrentFilter;
   const seq = ++smListReqSeq;
   try {
+    const { visibility, category } = smFilterScopes[reqFilter];
     const q = new URLSearchParams();
-    if (reqFilter === 'owner' || reqFilter === 'public') q.set('visibility', reqFilter);
-    else if (reqFilter === 'group_fun') q.set('category', 'group_fun');
+    if (visibility) q.set('visibility', visibility);
+    if (category) q.set('category', category);
     q.set('limit', '100');
-    const r = await api('/api/shared-memory/admin/list?' + q.toString());
+    const r = await api(smAdminPath('list', category) + '?' + q.toString());
     if (seq !== smListReqSeq || reqFilter !== smCurrentFilter) return;
     if (!r || !r.ok) {
       box.innerHTML = `<span class="meta err">读取失败：${esc(r?.error || '未知错误')}</span>`;
@@ -37,8 +51,10 @@ async function refreshSharedMemory({ fillForm = false } = {}) {
       event: '📅 近期动态',
       note: '📌 备忘笔记',
       group_fun: '🐾 群聊见闻',
+      qzone: '✨ 空间见闻',
     };
-    box.replaceChildren();
+    const frag = typeof document.createDocumentFragment === 'function' ? document.createDocumentFragment() : box;
+    if (frag === box) box.replaceChildren();
     for (const it of items) {
       const row = document.createElement('div');
       row.className = 'sm-entry-item' + (it.pinned ? ' is-pinned' : '');
@@ -115,7 +131,12 @@ async function refreshSharedMemory({ fillForm = false } = {}) {
 
       actions.append(pinBtn, visBtn, delBtn);
       row.append(left, actions);
-      box.appendChild(row);
+      frag.appendChild(row);
+    }
+    if (frag !== box) {
+      withPreservedScroll(box, () => {
+        box.replaceChildren(frag);
+      });
     }
   } catch (err) {
     if (seq !== smListReqSeq || reqFilter !== smCurrentFilter) return;
@@ -160,10 +181,11 @@ document.getElementById('smAddBtn')?.addEventListener('click', async function ()
   }
   this.disabled = true;
   try {
-    const r = await api('/api/shared-memory/admin/upsert', 'POST', {
+    const category = document.getElementById('smNewCat').value;
+    const r = await api(smAdminPath('upsert', category), 'POST', {
       content,
       visibility: document.getElementById('smNewVis').value,
-      category: document.getElementById('smNewCat').value,
+      category,
       pinned: document.getElementById('smNewPinned').checked,
       source: 'console',
     });
@@ -201,22 +223,14 @@ document.querySelectorAll('#smFilterTabs [data-sm-filter]').forEach((btn) => {
 
 document.getElementById('smRefreshBtn')?.addEventListener('click', () => void refreshSharedMemory({ fillForm: false }));
 document.getElementById('smClearBtn')?.addEventListener('click', async () => {
-  const visLabel = smCurrentFilter === 'owner'
-    ? '主人私密'
-    : smCurrentFilter === 'public'
-      ? '公开日常'
-      : smCurrentFilter === 'group_fun'
-        ? '群聊见闻'
-        : '全部';
-  if (!(await uiConfirm(`确定要清空「${visLabel}」跨端共享记忆吗？`))) return;
-  const payload = smCurrentFilter === 'group_fun'
-    ? { visibility: 'all', category: 'group_fun' }
-    : { visibility: (smCurrentFilter === 'owner' || smCurrentFilter === 'public') ? smCurrentFilter : 'all', category: 'all' };
-  const r = await api('/api/shared-memory/admin/clear', 'POST', payload);
+  if (!Object.hasOwn(smFilterScopes, smCurrentFilter)) return;
+  const { label, visibility = 'all', category = 'all' } = smFilterScopes[smCurrentFilter];
+  if (!(await uiConfirm(`确定要清空「${label}」跨端共享记忆吗？`))) return;
+  const r = await api(smAdminPath('clear', category), 'POST', { visibility, category });
   if (r.ok) {
     showConsoleToast(`已清空 ${r.removedCount || 0} 条共享记忆`);
     await refreshSharedMemory();
-  }
+  } else showConsoleToast(r.error || '清空失败');
 });
 
 let __cgAutoSaveTimer = null;
@@ -523,30 +537,15 @@ document.getElementById('extReloadBtn')?.addEventListener('click', async functio
     void copyGroupId(this);
   });
 
-  // 未重启旧后台进程时的浅色二维码热回退：若 /feedback-qq-qr-light.jpg 返回 404，按需懒加载 /views/feedback-qr-light.js
-  let qrFallbackLoading = false;
-  const applyLightQrFallback = () => {
-    const uri = window.__FEEDBACK_QR_LIGHT_DATA_URI;
-    if (!uri) return;
-    document.querySelectorAll('img.feedback-qr-img.is-light').forEach((img) => {
-      if (img.src !== uri) img.src = uri;
-    });
-  };
-  const triggerLightQrFallback = () => {
-    if (window.__FEEDBACK_QR_LIGHT_DATA_URI) {
-      applyLightQrFallback();
-      return;
-    }
-    if (qrFallbackLoading) return;
-    qrFallbackLoading = true;
-    const s = document.createElement('script');
-    s.src = '/views/feedback-qr-light.js';
-    s.onload = applyLightQrFallback;
-    document.head.appendChild(s);
+  // 浅色二维码零脚本轻量兜底：若 /feedback-qq-qr-light.jpg 加载异常，直接回退同源 /feedback-qq-qr.jpg（无需维护 1467 行 Base64 脚本）
+  const fallbackLightQrImg = (img) => {
+    if (!img || img.dataset.qrFallbackApplied === '1') return;
+    img.dataset.qrFallbackApplied = '1';
+    img.src = '/feedback-qq-qr.jpg';
   };
   document.querySelectorAll('img.feedback-qr-img.is-light').forEach((img) => {
-    img.addEventListener('error', triggerLightQrFallback, { once: true });
-    if (img.complete && img.naturalWidth === 0) triggerLightQrFallback();
+    img.addEventListener('error', () => fallbackLightQrImg(img), { once: true });
+    if (img.complete && img.naturalWidth === 0) fallbackLightQrImg(img);
   });
 })();
 
@@ -876,8 +875,10 @@ function renderRefImages(items, stats = {}) {
   }
   grid.__appleHtmlSig = '';
   grid.__refGridSig = nextSig;
-  grid.replaceChildren(frag);
-  if (prevTop > 0) grid.scrollTop = prevTop;
+  withPreservedScroll(grid, () => {
+    grid.replaceChildren(frag);
+  });
+  if (prevTop > 0 && grid.scrollTop !== prevTop) grid.scrollTop = prevTop;
 }
 
 let studioSaved = null;
@@ -909,7 +910,7 @@ function updateStudioState() {
   const comfyTextOnly = provider === 'comfyui' && !/\{\{REF_IMAGE\}\}|"LoadImage"/.test(studioSaved.comfyuiWorkflowJson || '');
   const tips = {
     flow: '描述和参考图将发往 Google Flow。默认使用 2.1 和 1K。QQ 可以单次指定模型和分辨率，原生 2K 用 NB3。自动模式下，服务不可用时依次尝试 AGY CLI 和 Codex。审核拦截或结果不明时停止。',
-    'agy-cli': '描述和参考图先交给 AGY。超时、限流等技术故障时转交 OpenAI 一次，安全审核拦截时停止。',
+    'agy-cli': '描述和参考图先交给 AGY。确认服务不可用时尝试 Codex 一次，安全审核拦截或结果不明时停止。',
     codex: '使用服务器的 Codex 登录账号，参考图会提交给 OpenAI。',
     'openai-compat': '参考图会提交到已配置的兼容接口。',
     comfyui: comfyTextOnly ? '当前工作流仅支持文生图，参考图需配置 LoadImage。' : '本地工作流最多使用 1 张参考图。',
@@ -1022,6 +1023,7 @@ studioEl('studioPreviewBtn')?.addEventListener('click', async () => {
 
 studioEl('refOutfitAutoSave')?.addEventListener('change', updateStudioState);
 studioEl('agyStudioSettingsDetails')?.addEventListener('input', () => {
+  if (!studioSaved) return;
   studioDirty = true;
   studioEl('studioCfgMsg').textContent = '尚未保存';
   updateStudioState();
@@ -1043,6 +1045,8 @@ async function loadAgyStudioConfig() {
     if (studioDirty) return;
     if (!r?.ok || !r.config) throw new Error('加载接口失败');
     const c = r.config;
+    const msg = studioEl('studioCfgMsg');
+    if (!studioSaved && msg) msg.textContent = '';
     studioSaved = c;
     autoSelfEl.checked = c.autoSelfRefInImages !== false;
     const provEl = document.getElementById('studioProvider');
@@ -1053,7 +1057,7 @@ async function loadAgyStudioConfig() {
     const baseEl = document.getElementById('studioApiBaseUrl');
     if (baseEl) baseEl.value = c.apiBaseUrl || '';
     const modelEl = document.getElementById('studioModel');
-    if (modelEl) modelEl.value = c.model || 'gpt-image-1';
+    if (modelEl) modelEl.value = c.model || 'gpt-image-2.6-flare';
     const keyEl = document.getElementById('studioApiKey');
     if (keyEl) {
       keyEl.value = '';
@@ -1071,8 +1075,36 @@ async function loadAgyStudioConfig() {
     if (comfyNegEl) comfyNegEl.value = c.comfyuiNegativePrompt ?? '';
     const comfyWfEl = document.getElementById('studioComfyWorkflowJson');
     if (comfyWfEl) comfyWfEl.value = c.comfyuiWorkflowJson || '';
-  } catch { studioSaved = null; }
-  finally { updateStudioState(); }
+    const ig = c.imagegenGuard && typeof c.imagegenGuard === 'object' ? c.imagegenGuard : {};
+    const igWlEl = document.getElementById('studioIgWhitelistEnabled');
+    if (igWlEl) igWlEl.checked = ig.whitelistEnabled === true;
+    const igOwnerEl = document.getElementById('studioIgOwnerExempt');
+    if (igOwnerEl) igOwnerEl.checked = ig.ownerExempt !== false;
+    const igGroupsEl = document.getElementById('studioIgAllowGroups');
+    if (igGroupsEl) igGroupsEl.value = Array.isArray(ig.allowGroups) ? ig.allowGroups.join(', ') : '';
+    const igPrivEl = document.getElementById('studioIgAllowPrivate');
+    if (igPrivEl) igPrivEl.value = Array.isArray(ig.allowPrivate) ? ig.allowPrivate.join(', ') : '';
+    const igCdEl = document.getElementById('studioIgCooldownSec');
+    if (igCdEl) igCdEl.value = String(ig.sessionCooldownSec ?? 0);
+    const igHrEl = document.getElementById('studioIgHourlyLimit');
+    if (igHrEl) igHrEl.value = String(ig.sessionHourlyLimit ?? 0);
+    const igDayEl = document.getElementById('studioIgGlobalDailyLimit');
+    if (igDayEl) igDayEl.value = String(ig.globalDailyLimit ?? 0);
+    const igMemEl = document.getElementById('studioIgMemberDailyLimit');
+    if (igMemEl) igMemEl.value = String(ig.groupMemberDailyLimit ?? 0);
+    const igRulesEl = document.getElementById('studioIgPerGroupUserLimits');
+    if (igRulesEl) igRulesEl.value = String(ig.perGroupUserLimits || '');
+  } catch {
+    if (!studioDirty) {
+      studioSaved = null;
+      const msg = studioEl('studioCfgMsg');
+      if (msg) msg.textContent = '工作室设置读取失败，请刷新重试。';
+    }
+  } finally {
+    const save = studioEl('studioSaveCfgBtn');
+    if (save) save.disabled = !studioSaved;
+    updateStudioState();
+  }
 }
 
 document.getElementById('studioProvider')?.addEventListener('change', syncStudioProviderUi);
@@ -1214,6 +1246,10 @@ document.getElementById('refImageResetSelfBtn')?.addEventListener('click', async
   }
 });
 document.getElementById('studioSaveCfgBtn')?.addEventListener('click', async function () {
+  if (!studioSaved) return;
+  for (const field of document.querySelectorAll('#studioImagegenGuardDetails input[type="number"]')) {
+    if (!field.reportValidity()) return;
+  }
   const msgEl = document.getElementById('studioCfgMsg');
   this.disabled = true;
   if (msgEl) { msgEl.textContent = '保存中…'; msgEl.className = 'meta'; }
@@ -1223,13 +1259,24 @@ document.getElementById('studioSaveCfgBtn')?.addEventListener('click', async fun
       provider: document.getElementById('studioProvider')?.value || defaultStudioProvider,
       proactiveStrategy: document.getElementById('studioProactiveStrategy')?.value || 'on_request',
       apiBaseUrl: document.getElementById('studioApiBaseUrl')?.value?.trim() || '',
-      model: document.getElementById('studioModel')?.value?.trim() || 'gpt-image-1',
+      model: document.getElementById('studioModel')?.value?.trim() || 'gpt-image-2.6-flare',
       comfyuiBaseUrl: document.getElementById('studioComfyBaseUrl')?.value?.trim() || 'http://127.0.0.1:8188',
       comfyuiCheckpoint: document.getElementById('studioComfyCheckpoint')?.value?.trim() || '',
       comfyuiSteps: Number(document.getElementById('studioComfySteps')?.value || 20),
       comfyuiCfg: Number(document.getElementById('studioComfyCfg')?.value || 7),
       comfyuiNegativePrompt: document.getElementById('studioComfyNegPrompt')?.value?.trim() ?? '',
       comfyuiWorkflowJson: document.getElementById('studioComfyWorkflowJson')?.value?.trim() || '',
+      imagegenGuard: {
+        whitelistEnabled: document.getElementById('studioIgWhitelistEnabled')?.checked === true,
+        ownerExempt: document.getElementById('studioIgOwnerExempt')?.checked !== false,
+        allowGroups: document.getElementById('studioIgAllowGroups')?.value || '',
+        allowPrivate: document.getElementById('studioIgAllowPrivate')?.value || '',
+        sessionCooldownSec: Number(document.getElementById('studioIgCooldownSec')?.value || 0),
+        sessionHourlyLimit: Number(document.getElementById('studioIgHourlyLimit')?.value || 0),
+        globalDailyLimit: Number(document.getElementById('studioIgGlobalDailyLimit')?.value || 0),
+        groupMemberDailyLimit: Number(document.getElementById('studioIgMemberDailyLimit')?.value || 0),
+        perGroupUserLimits: document.getElementById('studioIgPerGroupUserLimits')?.value || '',
+      },
     };
     const keyInput = document.getElementById('studioApiKey')?.value?.trim() || '';
     if (keyInput) body.apiKey = keyInput;
@@ -1243,8 +1290,13 @@ document.getElementById('studioSaveCfgBtn')?.addEventListener('click', async fun
       msgEl.textContent = '❌ ' + (r?.error || '保存失败');
       msgEl.className = 'meta err';
     }
+  } catch {
+    if (msgEl) {
+      msgEl.textContent = '未能确认保存结果，请刷新工作室核对设置。';
+      msgEl.className = 'meta err';
+    }
   } finally {
-    this.disabled = false;
+    this.disabled = !studioSaved;
   }
 });
 

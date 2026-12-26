@@ -48,7 +48,7 @@ export const AFFECTION_STAGES = Object.freeze([
     color: '#10b981',
     min: 40,
     max: 59.9,
-    promptHint: '关系亲近的好朋友，语气明显更热络主动，愿意分享趣事日常、偏心帮腔与互开玩笑。',
+    promptHint: '关系亲近的好朋友，熟悉度高、互动更自然主动，愿意分享日常与偏心帮腔（具体语气严格遵循角色卡人设）。',
   }),
   Object.freeze({
     key: 'intimate',
@@ -57,7 +57,7 @@ export const AFFECTION_STAGES = Object.freeze([
     color: '#8b5cf6',
     min: 60,
     max: 79.9,
-    promptHint: '非常亲密信赖的挚友/专属搭子，会主动关心对方状态、损友式互怼或适度撒娇，展露真实亲昵的一面。',
+    promptHint: '非常亲密信赖的挚友/专属搭子，对对方有明显的关心与默契（具体亲近表达严格遵循角色卡人设，勿强行改变原本性格）。',
   }),
   Object.freeze({
     key: 'yearning',
@@ -66,7 +66,7 @@ export const AFFECTION_STAGES = Object.freeze([
     color: '#ec4899',
     min: 80,
     max: 100,
-    promptHint: '满心偏爱与思慕的特别之人，态度格外温柔护短、黏人惦记，偶有小拌嘴斗气也很快心软包容。',
+    promptHint: '极为珍视与偏爱的特别之人，抱有深厚信赖与在意（表达方式完全遵循角色卡原本性格，不强行改为撒娇或柔弱口吻）。',
   }),
 ]);
 
@@ -84,6 +84,7 @@ export const DEFAULT_AFFECTION_CONFIG = Object.freeze({
   decayDailyRate: 0.35,
   decayFloor: 20,
   passiveWarmupCap: 24,
+  ambientWarmupCap: 8,
   maxStepGain: 6,
   maxStepDrop: 8,
   highDamperThreshold: 40,
@@ -125,6 +126,7 @@ export function normalizeAffectionConfig(raw = {}, existing = DEFAULT_AFFECTION_
     decayDailyRate: Math.round(clampNum(src.decayDailyRate ?? prev.decayDailyRate, DEFAULT_AFFECTION_CONFIG.decayDailyRate, 0.05, 2) * 100) / 100,
     decayFloor: Math.round(clampNum(src.decayFloor ?? prev.decayFloor, DEFAULT_AFFECTION_CONFIG.decayFloor, 0, 60)),
     passiveWarmupCap: Math.round(clampNum(src.passiveWarmupCap ?? prev.passiveWarmupCap, DEFAULT_AFFECTION_CONFIG.passiveWarmupCap, 0, 40)),
+    ambientWarmupCap: Math.round(clampNum(src.ambientWarmupCap ?? prev.ambientWarmupCap, DEFAULT_AFFECTION_CONFIG.ambientWarmupCap, 0, 24)),
     maxStepGain: Math.round(clampNum(src.maxStepGain ?? prev.maxStepGain, DEFAULT_AFFECTION_CONFIG.maxStepGain, 1, 20) * 10) / 10,
     maxStepDrop: Math.round(clampNum(src.maxStepDrop ?? prev.maxStepDrop, DEFAULT_AFFECTION_CONFIG.maxStepDrop, 1, 25) * 10) / 10,
     highDamperThreshold: Math.round(clampNum(src.highDamperThreshold ?? prev.highDamperThreshold, DEFAULT_AFFECTION_CONFIG.highDamperThreshold, 20, 90)),

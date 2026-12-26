@@ -10,6 +10,7 @@
  */
 import path from 'node:path';
 import { DEFAULT_AGY_MODEL } from './agy-client.js';
+import { canonicalChoice } from './agy/chat-model-routing.js';
 import { isExternalChatBackendMode, normalizeExternalApiConfig } from './external-chat-backend.js';
 
 export const EFFORT_ENTRIES = Object.freeze([
@@ -42,7 +43,8 @@ export function normalizeModelList(rawModels) {
     if (!id || RETIRED_GPT_MODEL_RE.test(id)) continue;
     const name = typeof item === 'string' ? id : String(item?.name || id).trim();
     const group = typeof item === 'string' ? '' : String(item?.group || '').trim();
-    out.push({ id, name, group });
+    const channels = Array.isArray(item?.channels) ? item.channels.filter(c => c === 'api' || c === 'account') : [];
+    out.push({ id, name, group, ...(channels.length ? { channels } : {}) });
   }
   return out;
 }
@@ -103,7 +105,8 @@ export function formatModelList({ model, models }) {
   models.forEach((m, idx) => {
     const mark = m.id === model ? ' ✅' : '';
     const display = m.name && m.name !== m.id ? `${m.name} [${m.id}]` : m.id;
-    lines.push(`${idx + 1}. ${display}${mark}`);
+    const channels = m.channels?.map(c => c === 'api' ? 'API' : '订阅').join('/');
+    lines.push(`${idx + 1}. ${display}${mark}${channels ? ' · ' + channels : ''}`);
   });
   lines.push('发送 /model <编号> [0-5] 或 /model <关键词> 即可切换。');
   return lines.join('\n');
@@ -198,8 +201,9 @@ export function createAdminModelCommandHandler({
 
     let rawModels = [];
     try {
-      if (typeof api?.fetchAvailableModels === 'function') {
-        const fetched = await api.fetchAvailableModels({ force: false });
+      const fetchModels = (isAgyBackend && !isExternal && api?.fetchChatModels) || api?.fetchAvailableModels;
+      if (typeof fetchModels === 'function') {
+        const fetched = await fetchModels.call(api, { force: false });
         if (Array.isArray(fetched?.models)) rawModels = fetched.models;
       }
     } catch {}
@@ -252,7 +256,7 @@ export function createAdminModelCommandHandler({
     const api = getApi?.();
     const isAgyBackend = snapshot.isAgyBackend;
 
-    const nextModel = model || snapshot.model;
+    let nextModel = model || snapshot.model;
     if (!nextModel || nextModel.length > 160 || /\p{Cc}/u.test(nextModel)) {
       throw new Error('模型名称无效或包含非法字符');
     }
@@ -262,6 +266,9 @@ export function createAdminModelCommandHandler({
     }
     if (!snapshot.allowedEfforts.includes(nextEffort)) {
       throw new Error(`思考强度无效，可选：${snapshot.allowedEfforts.join(' / ')}`);
+    }
+    if (isAgyBackend && api?.fetchChatModels) {
+      nextModel = canonicalChoice(snapshot.models, nextModel, nextEffort);
     }
 
     const configFile = path.join(ROOT, 'config.json');
@@ -394,6 +401,7 @@ export function createAdminModelCommandHandler({
     const extra = updated.rotatedSessions > 0
       ? `（已解绑 ${updated.rotatedSessions} 个旧会话，下轮起用新模型）`
       : '（下一轮对话生效）';
-    return `已切换模型：${target.name} [${updated.model}]\n思考强度：${updated.reasoningEffort} ${extra}`;
+    const name = snapshot.models.find(m => m.id === updated.model)?.name || updated.model;
+    return `已切换模型：${name} [${updated.model}]\n思考强度：${updated.reasoningEffort} ${extra}`;
   };
 }

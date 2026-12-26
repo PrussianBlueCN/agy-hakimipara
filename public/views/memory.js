@@ -25,7 +25,19 @@ const PERM_UI_ACTIONS = [
   ['postQzone', '发布 / 互动 QQ 空间说说', true],
 ];
 let botPermCache = null;
-
+let botPermLoad = null;
+function setBotPermStatus(message, status = '') {
+  const msgEl = document.getElementById('permSaveMsg');
+  if (!msgEl) return;
+  msgEl.textContent = message;
+  msgEl.className = status ? 'meta ' + status : 'meta';
+}
+function syncBotPermControls() {
+  const btn = document.getElementById('permSaveBtn');
+  if (btn) btn.disabled = !botPermCache || Boolean(botPermLoad);
+  const retry = document.getElementById('permRetryBtn');
+  if (retry) retry.hidden = Boolean(botPermCache || botPermLoad);
+}
 /**
  * 判断某项 QQ 动作是否已在「发言模式」中被全局关闭，用于矩阵中提示跨页工具状态。
  */
@@ -56,14 +68,12 @@ function isPermActionDisabledInSocialV2(act, v2Cfg) {
       return false;
   }
 }
-
 function renderPermGroupOverrides(groupsObj = {}) {
   const listEl = document.getElementById('permGroupOverridesList');
   if (!listEl) return;
   const entries = Object.entries(groupsObj || {});
   if (!entries.length) {
-    listEl.textContent = '当前未设置单群独立覆写（所有白名单群均遵循上方全局 22 项细粒度权限表）。';
-    return;
+    listEl.textContent = '当前未设置单群独立覆写（所有白名单群均遵循上方全局细粒度权限表）。'; return;
   }
   listEl.innerHTML = '已配置单群覆写：'
     + entries.map(([gid, map]) => {
@@ -74,6 +84,7 @@ function renderPermGroupOverrides(groupsObj = {}) {
     }).join('');
   listEl.querySelectorAll('[data-perm-rm-group]').forEach((btn) => {
     btn.addEventListener('click', async () => {
+      if (!botPermCache || botPermLoad) return;
       const rmGid = btn.dataset.permRmGroup;
       const nextGroups = { ...(botPermCache?.groups || {}) };
       delete nextGroups[rmGid];
@@ -85,22 +96,29 @@ function renderPermGroupOverrides(groupsObj = {}) {
     });
   });
 }
-
-async function loadBotPermissions() {
+function loadBotPermissions({ ifNeeded = false } = {}) {
   const box = document.getElementById('permMatrixTable');
-  if (!box) return;
+  if (!box || (ifNeeded && botPermCache)) return;
+  if (botPermLoad) return botPermLoad;
+  if (!botPermCache) setBotPermStatus('正在读取权限设置…');
+  botPermLoad = readBotPermissions(box).finally(() => {
+    botPermLoad = null;
+    syncBotPermControls();
+  });
+  syncBotPermControls();
+  return botPermLoad;
+}
+async function readBotPermissions(box) {
   try {
     const [r, v2Res] = await Promise.all([
       api('/api/permissions'),
       api('/api/socialV2/config').catch(() => null),
     ]);
-    if (!r || !r.ok || !r.config) return;
-    botPermCache = r.config;
+    if (!r?.ok || !r.config) throw new Error('读取权限设置失败');
     const lim = r.config.limits || {};
     document.getElementById('permLimitImages').value = lim.maxImagesPerTurn ?? 2;
     document.getElementById('permLimitAts').value = lim.maxAtsPerMessage ?? 3;
     document.getElementById('permLimitPokeSec').value = lim.pokeCooldownSec ?? 60;
-
     const v2Cfg = v2Res && v2Res.config ? v2Res.config : null;
     const g = r.config.global || {};
     const autoCfg = r.config.roles?.autonomous || {};
@@ -130,25 +148,39 @@ async function loadBotPermissions() {
     }).join('');
     box.innerHTML = `<table class="table"><thead><tr><th>动作项（共 ${PERM_UI_ACTIONS.length} 项细粒度开关）</th><th>分级策略</th><th>网关总闸（热生效）</th></tr></thead><tbody>${rowsHtml}</tbody></table>`;
     renderPermGroupOverrides(r.config.groups || {});
-  } catch {}
+    if (!botPermCache) setBotPermStatus('');
+    botPermCache = r.config;
+  } catch {
+    botPermCache = null;
+    box.textContent = '未能读取权限表。';
+    document.getElementById('permGroupOverridesList')?.replaceChildren();
+    setBotPermStatus('读取权限设置失败，请重试。', 'err');
+  }
 }
-
+document.getElementById('permRetryBtn')?.addEventListener('click', () => void loadBotPermissions());
 document.getElementById('permSaveBtn')?.addEventListener('click', async () => {
-  const msgEl = document.getElementById('permSaveMsg');
+  if (!botPermCache || botPermLoad) return;
+  const byAction = new Map(Array.from(
+    document.querySelectorAll('#permMatrixTable [data-perm-global]'),
+    (el) => [el.dataset.permGlobal, el],
+  ));
+  if (!PERM_UI_ACTIONS.every(([act]) => byAction.has(act))) {
+    setBotPermStatus('权限表未完整加载，请重新进入控制台。', 'err');
+    return;
+  }
   const globalPatch = {};
   const autoPatch = {};
   const ownerPatch = {};
   const memberPatch = {};
-  document.querySelectorAll('[data-perm-global]').forEach((el) => {
-    const act = el.dataset.permGlobal;
-    const isRisk = el.dataset.permRisk === '1';
+  for (const [act, , isRisk] of PERM_UI_ACTIONS) {
+    const el = byAction.get(act);
     globalPatch[act] = el.checked;
     autoPatch[act] = el.checked;
     if (isRisk) {
       ownerPatch[act] = el.checked;
       memberPatch[act] = false; // 高危动作对普通群友触发恒保持锁死防注入越权
     }
-  });
+  }
   const gid = document.getElementById('permGroupOverrideId')?.value?.replace(/\D/g, '') || '';
   const groupsPatch = {};
   if (gid) {
@@ -160,25 +192,29 @@ document.getElementById('permSaveBtn')?.addEventListener('click', async () => {
       kickMember: document.getElementById('permGroupKickMember')?.checked === true,
     };
   }
-  const r = await api('/api/permissions', 'POST', {
-    global: globalPatch,
-    roles: { owner: ownerPatch, member: memberPatch, autonomous: autoPatch },
-    groups: groupsPatch,
-    limits: {
-      maxImagesPerTurn: Math.max(0, Number(document.getElementById('permLimitImages')?.value) || 0),
-      maxAtsPerMessage: Math.max(0, Number(document.getElementById('permLimitAts')?.value) || 0),
-      pokeCooldownSec: Math.max(0, Number(document.getElementById('permLimitPokeSec')?.value) || 0),
-    },
-  });
-  if (r && r.ok) {
-    if (msgEl) { msgEl.textContent = gid ? `✅ 已保存 22 项权限表并覆写群 ${gid}` : '✅ 22 项三维权限矩阵已保存生效'; msgEl.className = 'meta ok'; }
-    showConsoleToast('✅ 22 项细粒度动作权限表已保存');
+  try {
+    const r = await api('/api/permissions', 'POST', {
+      global: globalPatch,
+      roles: { owner: ownerPatch, member: memberPatch, autonomous: autoPatch },
+      groups: groupsPatch,
+      limits: {
+        maxImagesPerTurn: Math.max(0, Number(document.getElementById('permLimitImages')?.value) || 0),
+        maxAtsPerMessage: Math.max(0, Number(document.getElementById('permLimitAts')?.value) || 0),
+        pokeCooldownSec: Math.max(0, Number(document.getElementById('permLimitPokeSec')?.value) || 0),
+      },
+    });
+    if (!r?.ok) {
+      setBotPermStatus('❌ ' + (r?.error || '保存失败'), 'err');
+      return;
+    }
+    const count = PERM_UI_ACTIONS.length;
+    setBotPermStatus(gid ? `✅ 已保存 ${count} 项权限表并覆写群 ${gid}` : `✅ ${count} 项三维权限矩阵已保存生效`, 'ok');
+    showConsoleToast(`✅ ${count} 项细粒度动作权限表已保存`);
     void loadBotPermissions();
-  } else if (msgEl) {
-    msgEl.textContent = '❌ ' + (r?.error || '保存失败'); msgEl.className = 'meta err';
+  } catch {
+    setBotPermStatus('❌ 保存失败', 'err');
   }
 });
-
 function resolveAffectionStageUi(rawScore) {
   const s = Math.min(100, Math.max(-20, Math.round((Number(rawScore) || 0) * 10) / 10));
   if (s < 0) return AFF_UI_STAGES[0];
@@ -188,12 +224,10 @@ function resolveAffectionStageUi(rawScore) {
   if (s < 80) return AFF_UI_STAGES[4];
   return AFF_UI_STAGES[5];
 }
-
 function computeAffBarPctUi(rawScore) {
   const s = Math.min(100, Math.max(-20, Number(rawScore) || 0));
   return Math.min(100, Math.max(0, Math.round(((s + 20) / 120) * 1000) / 10));
 }
-
 function renderAffectionBadgeHtml(rawScore, locked = false, showScore = true) {
   const s = Math.min(100, Math.max(-20, Math.round((Number(rawScore) || 0) * 10) / 10));
   const st = resolveAffectionStageUi(s);
@@ -201,7 +235,6 @@ function renderAffectionBadgeHtml(rawScore, locked = false, showScore = true) {
   const scoreStr = showScore ? ` ${s}` : '';
   return `<span style="display:inline-flex;align-items:center;gap:3px;padding:1px 8px;border-radius:999px;font-size:11.5px;font-weight:600;white-space:nowrap;flex-shrink:0;line-height:1.35;background:${st.color}20;color:${st.color};border:1px solid ${st.color}48">${st.icon} ${esc(st.label)}${esc(scoreStr)}${lockStr}</span>`;
 }
-
 const memUiState = {
   topTab: 'starmap',
   filter: 'all',
@@ -235,17 +268,14 @@ const memUiState = {
   detailReqSeq: 0,
   groupReqSeq: 0,
 };
-
 function animateMemPane(paneEl, subOnly = false) {
   if (!paneEl || typeof staggerRevealCards !== 'function') return;
   const subCards = Array.from(paneEl.querySelectorAll('.mem-sub-section, .mem-glass-card'));
   const targets = subOnly ? subCards : [paneEl, ...subCards];
   staggerRevealCards(targets, { baseDelay: 0, stepMs: 50, maxDelay: 250, sortVisual: false });
 }
-
 const memAvatarDataUriCache = new Map();
 const memAvatarInFlightMap = new Map();
-
 function fetchMemAvatarDataUriMcp(uid) {
   const cleanUid = String(uid || '').trim();
   if (!cleanUid) return Promise.resolve('ERR');
@@ -269,7 +299,6 @@ function fetchMemAvatarDataUriMcp(uid) {
   memAvatarInFlightMap.set(cleanUid, p);
   return p;
 }
-
 function applyResolvedAvatarToImg(img, val) {
   if (!img || !img.isConnected) return;
   if (!val || val === 'ERR') {
@@ -281,7 +310,6 @@ function applyResolvedAvatarToImg(img, val) {
     if (img.nextElementSibling) img.nextElementSibling.style.display = 'none';
   }
 }
-
 function loadAvatarViaMcpProxy(img, uid) {
   if (!uid || !img || !img.isConnected) return;
   const cached = memAvatarDataUriCache.get(uid);
@@ -293,7 +321,6 @@ function loadAvatarViaMcpProxy(img, uid) {
     applyResolvedAvatarToImg(img, val);
   });
 }
-
 function bindAvatarFallbacks(root) {
   if (!root) return;
   const isMcp = Boolean(window.__CAT_SIDECAR__?.mcpApp);
@@ -314,10 +341,26 @@ function bindAvatarFallbacks(root) {
     });
   });
 }
-
-function renderMemAvatarHtml(uid, nickname, large = false) {
-  const initial = String(nickname || uid || '?').trim().slice(0, 1).toUpperCase() || '?';
-  const rawUid = String(uid || '').trim();
+// 白名单使用会话键，画像与好感度接口使用 group_id。只接受已知键格式。
+function normalizeMemGroupId(value) {
+  const s = String(value ?? '').trim().toLowerCase();
+  const match = /^(?:(qq|wechat):)?(?:group:)?(\d+)$/.exec(s)
+    || /^(?:(qq|wechat):)?(private)(?::[^:\s]+)?$/.exec(s);
+  return match ? (match[1] === 'wechat' ? 'wechat:' : '') + match[2] : '';
+}
+function isMemWechat(p) {
+  const gid = String(p?.groupId || p?.scope || '').trim();
+  return gid ? /^wechat:/i.test(gid) : p?.platform === 'wechat';
+}
+const isMemPrivate = (gid) => normalizeMemGroupId(gid).endsWith('private');
+function memAvatarUid(uid, profile) {
+  const qq = String(profile?.linkedIdentity?.qq ?? '').trim();
+  if (/^\d{5,12}$/.test(qq)) return qq;
+  return isMemWechat(profile) ? '' : String(uid ?? '').trim();
+}
+function renderMemAvatarHtml(uid, nickname, large = false, profile = null) {
+  const initial = Array.from(String(nickname || uid || '?').trim())[0]?.toUpperCase() || '?';
+  const rawUid = memAvatarUid(uid, profile);
   const cls = large ? 'mem-avatar-wrap is-lg' : 'mem-avatar-wrap';
   if (/^\d{5,12}$/.test(rawUid)) {
     const cached = memAvatarDataUriCache.get(rawUid);
@@ -332,38 +375,44 @@ function renderMemAvatarHtml(uid, nickname, large = false) {
   }
   return `<div class="${cls}"><span>${esc(initial)}</span></div>`;
 }
-
 function cleanDisplayName(s) {
   return String(s || '')
     .replace(/[\u0000-\u001F\u007F-\u009F\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF\uFFFD]/g, '')
     .replace(/\s+/g, ' ')
     .trim();
 }
-
 function cleanRealNick(s) {
   const c = cleanDisplayName(s);
   return c === '私聊' ? '' : c;
 }
-
 function memDisplayTitle(p) {
   return cleanDisplayName(p?.remark) || cleanRealNick(p?.nickname) || cleanRealNick(p?.qqNickname) || String(p?.userId || '').trim();
 }
-
 function memScopeKey(p) {
-  const gid = String(p?.groupId || '');
+  const gid = normalizeMemGroupId(p?.groupId) || String(p?.groupId || '');
   if (gid === 'wechat:private') return `wechat:private:${p.userId}`;
   if (gid === 'private') return `private:${p.userId}`;
   if (gid.toLowerCase().startsWith('wechat:')) return `wechat:group:${gid.slice('wechat:'.length)}`;
   return `group:${gid}`;
 }
-
-function memScopeLabel(p) {
+function memScopeLabel(p, names = memUiState.overview?.groupNames) {
   if (p?._mergedScopeLabel) return p._mergedScopeLabel;
-  if (p?.groupId === 'wechat:private') return '微信私聊';
-  if (p?.groupId === 'private') return '私聊好友';
-  return p?.groupName ? `${p.groupName} (${p.groupId})` : `群 ${p?.groupId || ''}`;
+  return formatMemScopeOption(normalizeMemGroupId(p?.groupId), names, p?.groupName || p?.name);
 }
-
+function memScopeSummary(rows, names) {
+  const scopes = [...new Map(rows.map((p) => [normalizeMemGroupId(p.groupId), p])).values()];
+  if (scopes.length < 2) return '';
+  const privates = scopes.filter((p) => isMemPrivate(p.groupId));
+  const groups = scopes.filter((p) => !isMemPrivate(p.groupId));
+  const labels = privates.map((p) => memScopeLabel(p, names));
+  if (groups.length === 1) labels.push(memScopeLabel(groups[0], names));
+  if (groups.length > 1) {
+    const wc = groups.filter(isMemWechat).length;
+    if (wc < groups.length) labels.push(`${groups.length - wc} 个 QQ 群`);
+    if (wc) labels.push(`${wc} 个微信群`);
+  }
+  return labels.join(' + ');
+}
 function formatMemTime(ms) {
   const n = Number(ms) || 0;
   if (!n) return '未知';
@@ -373,18 +422,16 @@ function formatMemTime(ms) {
     return '未知';
   }
 }
-
 function profileKey(p) {
   return `${String(p?.groupId || '')}:${String(p?.userId || '')}`;
 }
-
-function mergeProfilesByUser(rows) {
+function mergeProfilesByUser(rows, preferPrivate = false) {
   const groupsMap = new Map();
   for (const p of rows) {
     const rawUid = String(p?.userId || '').trim();
-    const isWc = String(p?.groupId || '').toLowerCase().startsWith('wechat:');
+    const isWc = isMemWechat(p);
     const lnk = p?.linkedIdentity;
-    const uidKey = lnk
+    const uidKey = lnk?.qq && lnk.wechat
       ? `link:${lnk.qq}:${lnk.wechat}`
       : (rawUid ? `${isWc ? 'wc' : 'qq'}:${rawUid}` : profileKey(p));
     if (!groupsMap.has(uidKey)) groupsMap.set(uidKey, []);
@@ -396,40 +443,19 @@ function mergeProfilesByUser(rows) {
       merged.push(arr[0]);
       continue;
     }
-    const isPrivGid = (gid) => gid === 'private' || gid === 'wechat:private';
-    // 选择主记录：优先非私聊且有摘要的群档案，其次活跃度最高的群档案，避免点开详情时与列表摘要不一致或跨群混合污染
+    // 好友和私聊筛选优先展示私聊档案，默认仍优先有摘要的群档案。
     const primary = [...arr].sort((a, b) => {
-      const aPriv = isPrivGid(a.groupId) ? 1 : 0;
-      const bPriv = isPrivGid(b.groupId) ? 1 : 0;
-      if (aPriv !== bPriv) return aPriv - bPriv;
+      const aPriv = isMemPrivate(a.groupId) ? 1 : 0;
+      const bPriv = isMemPrivate(b.groupId) ? 1 : 0;
+      if (aPriv !== bPriv) return preferPrivate ? bPriv - aPriv : aPriv - bPriv;
       const aHasSum = String(a.summary || '').trim() ? 1 : 0;
       const bHasSum = String(b.summary || '').trim() ? 1 : 0;
       if (aHasSum !== bHasSum) return bHasSum - aHasSum;
       return (Number(b.msgCount) || 0) - (Number(a.msgCount) || 0);
     })[0];
-    const privItem = arr.find((x) => isPrivGid(x.groupId)) || null;
-    const hasPriv = Boolean(privItem);
-    const groupRows = arr.filter((x) => x.groupId && !isPrivGid(x.groupId));
-    const hasDualPlatform = arr.some((x) => String(x.groupId || '').toLowerCase().startsWith('wechat:'))
-      && arr.some((x) => !String(x.groupId || '').toLowerCase().startsWith('wechat:'));
-    const dualPrefix = hasDualPlatform ? 'QQ+微信互通 · ' : '';
-    let scopeSummary = '';
-    if (hasPriv && groupRows.length > 0) {
-      scopeSummary = dualPrefix + (groupRows.length === 1
-        ? `私聊 + ${groupRows[0].groupName || ('群 ' + groupRows[0].groupId)}`
-        : `私聊 + ${groupRows.length} 个群`);
-    } else if (groupRows.length > 1) {
-      scopeSummary = dualPrefix + `${groupRows[0].groupName || ('群 ' + groupRows[0].groupId)} 等 ${groupRows.length} 个群`;
-    } else if (hasDualPlatform) {
-      scopeSummary = 'QQ + 微信双端互通';
-    }
-    const pickFirst = (fn) => {
-      for (const x of arr) {
-        const v = fn(x);
-        if (v) return v;
-      }
-      return '';
-    };
+    const samePlatformArr = arr.filter((x) => isMemWechat(x) === isMemWechat(primary));
+    const privItem = samePlatformArr.find((x) => isMemPrivate(x.groupId)) || null;
+    const pickFirst = (fn) => samePlatformArr.map(fn).find(Boolean) || '';
     merged.push({
       ...primary,
       nickname: cleanRealNick(primary.nickname) || pickFirst((x) => cleanRealNick(x.nickname)) || pickFirst((x) => cleanRealNick(x.qqNickname)) || primary.userId,
@@ -442,11 +468,12 @@ function mergeProfilesByUser(rows) {
       aliases: Array.isArray(primary.aliases) ? [...primary.aliases] : [],
       jokes: Array.isArray(primary.jokes) ? [...primary.jokes] : [],
       archivedJokes: Array.isArray(primary.archivedJokes) ? [...primary.archivedJokes] : [],
+      // 私聊字段与下方「整理私聊画像 / 添加私聊事实 / 保存」严格绑定到 primary 同平台，避免 QQ+微信合并卡渲染跨平台错位
       dmNickname: cleanRealNick(privItem?.dmNickname) || pickFirst((x) => cleanRealNick(x.dmNickname)),
       dmRelation: String(privItem?.dmRelation || '').trim() || pickFirst((x) => String(x.dmRelation || '').trim()),
       dmSummary: String(privItem?.dmSummary || '').trim() || pickFirst((x) => String(x.dmSummary || '').trim()),
-      isFriend: arr.some((x) => x.isFriend),
-      hasDm: arr.some((x) => x.hasDm),
+      isFriend: samePlatformArr.some((x) => x.isFriend),
+      hasDm: samePlatformArr.some((x) => x.hasDm),
       factCount: arr.reduce((mx, x) => Math.max(mx, Number(x.factCount) || 0), 0),
       msgCount: arr.reduce((sum, x) => sum + (Number(x.msgCount) || 0), 0),
       interactionCount: arr.reduce((sum, x) => sum + (Number(x.interactionCount) || 0), 0),
@@ -454,25 +481,36 @@ function mergeProfilesByUser(rows) {
       affinityLocked: Boolean(primary.affinityLocked),
       lastSeenAt: arr.reduce((mx, x) => Math.max(mx, Number(x.lastSeenAt) || 0), 0),
       updatedAt: arr.reduce((mx, x) => Math.max(mx, Number(x.updatedAt) || 0), 0),
-      _mergedScopeLabel: scopeSummary,
-      _scopes: arr.map((x) => ({ groupId: x.groupId, groupName: x.groupName || '' })),
+      _mergedScopeLabel: memScopeSummary(arr),
+      _scopes: arr.map((x) => ({ groupId: x.groupId, groupName: x.groupName || '', isFriend: Boolean(x.isFriend), platform: isMemWechat(x) ? 'wechat' : 'qq' })),
     });
   }
   return merged;
 }
-
 function getFilteredMemProfiles() {
-  const rawProfs = Array.isArray(memUiState.overview?.profiles) ? [...memUiState.overview.profiles] : [];
-  const baseList = memUiState.groupId ? rawProfs : mergeProfilesByUser(rawProfs);
+  const rawProfs = Array.isArray(memUiState.overview?.profiles) ? memUiState.overview.profiles : [];
+  const selected = normalizeMemGroupId(memUiState.groupId);
+  const filter = memUiState.filter;
+  // 先匹配原始作用域，再按同人合并，避免从微信结果打开或编辑 QQ 档案。
+  const matching = rawProfs.filter((p) => {
+    const gid = normalizeMemGroupId(p.groupId);
+    if (selected && gid !== selected) return false;
+    const wc = isMemWechat(p);
+    const priv = isMemPrivate(gid);
+    if (filter === 'friends') return !wc && (priv || p.isFriend);
+    if (filter === 'wechat_friends') return wc && (priv || p.isFriend);
+    if (filter === 'qq_groups') return gid && !wc && !priv;
+    if (filter === 'wechat_groups') return gid && wc && !priv;
+    if (filter === 'dm') return Boolean(p.hasDm);
+    return true;
+  });
+  const baseList = selected ? matching : mergeProfilesByUser(matching, ['friends', 'wechat_friends', 'dm'].includes(filter));
   const q = memUiState.search.trim().toLowerCase();
   const filtered = baseList.filter((p) => {
-    if (memUiState.groupId && String(p.groupId) !== memUiState.groupId) return false;
-    if (memUiState.filter === 'friends' && !(p.isFriend || p.groupId === 'private')) return false;
-    if (memUiState.filter === 'summary' && !String(p.summary || '').trim()) return false;
-    if (memUiState.filter === 'dm' && !p.hasDm) return false;
+    if (memUiState.filter === 'summary' && !String(p.summary || p.dmSummary || '').trim()) return false;
     if (memUiState.filter === 'tags' && !(Array.isArray(p.tags) && p.tags.length > 0)) return false;
     if (q) {
-      const hay = `${p.remark || ''} ${p.nickname || ''} ${p.qqNickname || ''} ${p.userId || ''} ${p.groupId || ''} ${p.groupName || ''} ${p._mergedScopeLabel || ''} ${p.summary || ''} ${(p.tags || []).join(' ')} ${(p.aliases || []).join(' ')}`.toLowerCase();
+      const hay = `${p.remark || ''} ${p.nickname || ''} ${p.qqNickname || ''} ${p.userId || ''} ${p.groupId || ''} ${p.groupName || ''} ${p._mergedScopeLabel || ''} ${p.summary || ''} ${p.dmSummary || ''} ${(p.tags || []).join(' ')} ${(p.aliases || []).join(' ')}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
@@ -484,12 +522,10 @@ function getFilteredMemProfiles() {
   });
   return filtered;
 }
-
 var __memTabFetchAt = {};
 var __memTabHydrateTimer = 0;
 var __memSearchDebounceTimer = 0;
 var __affSearchDebounceTimer = 0;
-
 function runMemTopTabLoader(tab) {
   __memTabFetchAt[tab] = Date.now();
   if (tab === 'affection') void loadMemAffectionTab();
@@ -502,10 +538,8 @@ function runMemTopTabLoader(tab) {
   else if (tab === 'wiki') void loadMemWikiTab();
   else if (tab === 'dlq') void loadMemDlqTab();
 }
-
 // ── 长期记忆 Dock：主栏保留 5 个高频视图，排障与透视类工具收进「更多」液态玻璃弹出菜单 ──
 var MEM_MORE_TABS = new Set(['conflicts', 'recalls', 'wiki', 'events', 'dlq']);
-
 /** 根据当前视图同步「更多」按钮的选中态与标签文案 */
 function syncMemMoreTabState(tab) {
   const moreBtn = document.getElementById('memTabMore');
@@ -520,7 +554,6 @@ function syncMemMoreTabState(tab) {
     label.textContent = text || '更多';
   }
 }
-
 /** 「更多」按钮角标：冲突或死信积压时亮起琥珀小圆点 */
 function syncMemMoreBadge() {
   const dot = document.getElementById('memTabMoreDot');
@@ -528,7 +561,6 @@ function syncMemMoreBadge() {
   const num = (id) => Number(String(document.getElementById(id)?.textContent || '0').replace(/[^\d]/g, '')) || 0;
   dot.hidden = !(num('memTabConflictsCnt') > 0 || num('memTabDlqCnt') > 0);
 }
-
 /** 展开 / 收起「更多」弹出菜单，锚定在按钮正上方（Dock 在底部）或正下方 */
 function toggleMemMoreMenu(force) {
   const menu = document.getElementById('memMoreMenu');
@@ -563,7 +595,6 @@ function toggleMemMoreMenu(force) {
   active?.focus?.({ preventScroll: true });
 }
 window.toggleMemMoreMenu = toggleMemMoreMenu;
-
 (function initMemMoreMenu() {
   const moreBtn = document.getElementById('memTabMore');
   const menu = document.getElementById('memMoreMenu');
@@ -602,7 +633,6 @@ window.toggleMemMoreMenu = toggleMemMoreMenu;
   syncMemMoreBadge();
   syncMemMoreTabState(memUiState.topTab || 'starmap');
 })();
-
 function setMemTopTab(tab, { animate = true, forceRefresh = false } = {}) {
   const prevTab = memUiState.topTab || 'starmap';
   memUiState.topTab = tab;
@@ -689,7 +719,6 @@ function setMemTopTab(tab, { animate = true, forceRefresh = false } = {}) {
     }
   }
 }
-
 function renderRecallExplainBoxHtml(title, exp, openByDefault = true) {
   if (!exp || !exp.ok) return '';
   const selected = Array.isArray(exp.selected) ? exp.selected : [];
@@ -711,6 +740,9 @@ function renderRecallExplainBoxHtml(title, exp, openByDefault = true) {
     }
     if (row.reasonCode === 'dm_isolated' || row.reasonCode === 'other_group_isolated') {
       return '<span class="mem-explain-pill is-iso">🔒 隔离拦截</span>';
+    }
+    if (row.reasonCode === 'habit_review_match') {
+      return '<span class="mem-explain-pill is-skip">匹配 · 待核对</span>';
     }
     if (row.reasonCode === 'superseded') {
       return '<span class="mem-explain-pill is-sup">♻️ 已被取代</span>';
@@ -738,7 +770,6 @@ function renderRecallExplainBoxHtml(title, exp, openByDefault = true) {
     + `<div class="mem-explain-table-wrap"><table class="mem-explain-table"><thead><tr><th>裁决</th><th>ID/权重</th><th>记忆内容与清晰度</th><th>证据 C / 保留度</th><th>白盒入选与落选原因</th></tr></thead><tbody>${trs}</tbody></table></div>`
     + `</details>`;
 }
-
 async function runSelectedMemberPreview(p) {
   const wrap = document.getElementById('memPreviewResultBox');
   const qEl = document.getElementById('memPreviewQuery');
@@ -778,17 +809,15 @@ async function runSelectedMemberPreview(p) {
     if (liveWrap) liveWrap.innerHTML = '<div class="mem-empty-hint">预览失败，请检查桥接连接。</div>';
   }
 }
-
 function renderMemDetailPane(overrideProfile = null, fetchDetail = true, preserveDrafts = false) {
   const pane = document.getElementById('memDetailPane');
   if (!pane) return;
   const allProfs = getFilteredMemProfiles();
   const p = overrideProfile || allProfs.find((item) => profileKey(item) === memUiState.selectedKey);
   if (!p) {
-    pane.innerHTML = `<div class="mem-empty-detail"><div class="mem-empty-orb" aria-hidden="true">🧠</div><div class="mem-empty-title">在左侧选择一位群友或 QQ 好友</div><div class="meta">查看与编辑群聊公开档案、私聊隔离记忆、人物关系图谱、历史归档、召回与变更审计及双栏注入预览。</div></div>`;
+    pane.innerHTML = `<div class="mem-empty-detail"><div class="mem-empty-orb" aria-hidden="true">🧠</div><div class="mem-empty-title">在左侧选择一位群友或好友</div><div class="meta">查看与编辑群聊公开档案、私聊隔离记忆、人物关系图谱、历史归档、召回与变更审计及双栏注入预览。</div></div>`;
     return;
   }
-
   const det = memUiState.memberDetail;
   const detMatches = det && det.profile
     ? (String(det.profile.groupId) === String(p.groupId) && String(det.profile.userId) === String(p.userId))
@@ -797,6 +826,7 @@ function renderMemDetailPane(overrideProfile = null, fetchDetail = true, preserv
     ? {
         ...p,
         ...det.profile,
+        linkedIdentity: det.profile.linkedIdentity || p.linkedIdentity,
         nickname: cleanRealNick(det.profile.nickname) || cleanRealNick(p.nickname) || p.qqNickname || p.userId,
         msgCount: Math.max(Number(p.msgCount) || 0, Number(det.profile.msgCount) || 0),
         interactionCount: Math.max(Number(p.interactionCount) || 0, Number(det.profile.interactionCount) || 0),
@@ -814,21 +844,21 @@ function renderMemDetailPane(overrideProfile = null, fetchDetail = true, preserv
   const recalls = detMatches && Array.isArray(det.recalls) ? det.recalls : [];
   const audits = detMatches && Array.isArray(det.audits) ? det.audits : [];
   const events = detMatches && Array.isArray(det.events) ? det.events : [];
-
   if (!preserveDrafts) {
     memUiState.draftTags = Array.isArray(prof.tags) ? [...prof.tags] : [];
     memUiState.draftAliases = Array.isArray(prof.aliases) ? [...prof.aliases] : [];
     memUiState.draftJokes = Array.isArray(prof.jokes) ? [...prof.jokes] : [];
     memUiState.draftArchivedJokes = Array.isArray(prof.archivedJokes) ? [...prof.archivedJokes] : [];
   }
-
   const uidDisplay = String(prof.userId || '').startsWith('name:') ? '仅昵称索引' : prof.userId;
   const scopeKey = memScopeKey(prof);
   const scopeLabel = memScopeLabel(prof);
+  const platformLabel = isMemWechat(prof) ? '微信' : 'QQ';
+  const isPrivProf = isMemPrivate(prof.groupId);
+  const dmGroupId = String(prof.groupId || '').toLowerCase().startsWith('wechat:') ? 'wechat:private' : 'private';
   const titleName = memDisplayTitle(prof);
   const origNick = cleanDisplayName(prof.qqNickname) || cleanDisplayName(prof.nickname);
   const showOrigNick = Boolean(cleanDisplayName(prof.remark) && origNick && cleanDisplayName(prof.remark) !== origNick);
-
   let innerHtml = '';
   if (memUiState.innerTab === 'profile') {
     const bs = detMatches && det?.behaviorStats && Number(det.behaviorStats.sampleCount) > 0 ? det.behaviorStats : null;
@@ -854,7 +884,6 @@ function renderMemDetailPane(overrideProfile = null, fetchDetail = true, preserv
           <span class="meta">近 ${bs.sampleCount} 条样本统计 · 关系边 ${relations.length} 条</span>
         </div>
       </div>` : '';
-
     const pubFactRows = publicFacts.length
       ? publicFacts.map((f) => renderFactRowHtml(f)).join('')
       : '<div class="meta">暂无公开事实条目，可点击右上角「⚡ 整理画像」自动提炼或在下方添加。</div>';
@@ -862,7 +891,6 @@ function renderMemDetailPane(overrideProfile = null, fetchDetail = true, preserv
       ? dmFacts.map((f) => renderFactRowHtml(f)).join('')
       : '<div class="meta">暂无私聊专属事实，仅私聊场景会写入与召回。</div>';
     const jokeRows = renderJokeRowsHtml(memUiState.draftJokes);
-
     const affScoreVal = Math.min(100, Math.max(-20, Math.round((Number(prof.affinity) || 0) * 10) / 10));
     const affTrustVal = Math.min(100, Math.max(0, Math.round((Number(prof.trust) || 0) * 10) / 10));
     const affIntimacyVal = Math.min(100, Math.max(0, Math.round((Number(prof.intimacy) || 0) * 10) / 10));
@@ -883,7 +911,6 @@ function renderMemDetailPane(overrideProfile = null, fetchDetail = true, preserv
     const affMilestoneHtml = affMilestones.length
       ? `<details style="margin-top:6px"><summary class="meta" style="cursor:pointer">🏁 关系里程碑 (${affMilestones.length})</summary><div style="margin-top:4px;display:flex;flex-direction:column;gap:3px">${affMilestones.slice().reverse().map((m) => `<div style="font-size:12px">• <b>${esc(m.text || '')}</b> <span class="meta">[${esc(m.stage || '')}] · ${formatMemTime(m.createdAt)}</span></div>`).join('')}</div></details>`
       : '';
-
     const affectionControlHtml = `
       <div class="mem-sub-section" style="border:1px solid ${affStageObj.color}38;background:linear-gradient(135deg,${affStageObj.color}0d,transparent)">
         <div class="mem-card-head" style="flex-wrap:wrap;gap:8px">
@@ -922,7 +949,6 @@ function renderMemDetailPane(overrideProfile = null, fetchDetail = true, preserv
           <div style="margin-top:6px">${affLogRowsHtml}</div>
         </details>
       </div>`;
-
     innerHtml = `
       ${affectionControlHtml}
       ${behaviorHtml}
@@ -961,7 +987,7 @@ function renderMemDetailPane(overrideProfile = null, fetchDetail = true, preserv
             <input type="text" id="memQuickGroupFactInput" placeholder="为 TA 添加公开事实条目…" style="flex:1;min-width:180px">
             <button type="button" class="small primary" id="memQuickGroupFactBtn">➕ 添加</button>
           </div>
-          <div class="mem-fact-list" style="max-height:240px">${pubFactRows}</div>
+          <div id="memPubFactList" class="mem-fact-list" style="max-height:240px">${pubFactRows}</div>
         </div>
         <div>
           <strong style="font-size:12.5px">🤣 共同梗 / 笑点</strong>
@@ -974,8 +1000,9 @@ function renderMemDetailPane(overrideProfile = null, fetchDetail = true, preserv
       </div>
 
       <div class="mem-sub-section mem-dm-section">
-        <div class="mem-card-head">
+        <div class="mem-card-head" style="flex-wrap:wrap;gap:8px">
           <strong>🔒 私聊专属记忆 <span class="mem-sec-badge">仅私聊可见 · 绝不泄露至群聊</span></strong>
+          <button type="button" class="small primary" id="memConsolidateDmBtn" title="仅基于私聊聊天记录深度提炼私聊关系、专属摘要与私聊事实（按住 Shift 点击可强制重写手写私聊关系/摘要）">⚡ 整理私聊画像</button>
         </div>
         <div class="mem-field-grid">
           <div class="mem-field">
@@ -995,7 +1022,7 @@ function renderMemDetailPane(overrideProfile = null, fetchDetail = true, preserv
           <input type="text" id="memDmFactInput" placeholder="添加私聊专属事实条目 (visibility=dm)…" style="flex:1;min-width:200px">
           <button type="button" class="small primary" id="memAddDmFactBtn">🔒 添加私聊事实</button>
         </div>
-        <div class="mem-fact-list" style="max-height:180px">${dmFactRows}</div>
+        <div id="memDmFactList" class="mem-fact-list" style="max-height:180px">${dmFactRows}</div>
       </div>
 
       <div class="row" style="justify-content:flex-end;gap:10px">
@@ -1003,15 +1030,14 @@ function renderMemDetailPane(overrideProfile = null, fetchDetail = true, preserv
       </div>`;
   } else if (memUiState.innerTab === 'archive') {
     const relRows = relations.length
-      ? relations.map((r) => `<div class="mem-joke-row"><div style="min-width:0"><b>${esc(r.relation)}</b> → ${esc(r.target_name || r.target_uid)} ${r.target_uid ? `<span class="meta">(${esc(r.target_uid)})</span>` : ''}${r.note ? `<div class="meta">${esc(r.note)}</div>` : ''}</div><button type="button" class="small is-subtle-danger" data-rel-del="${r.id}" style="white-space:nowrap;flex-shrink:0">删除</button></div>`).join('')
+      ? relations.map((r) => `<div class="mem-joke-row" data-rel-id="${r.id}"><div style="min-width:0"><b>${esc(r.relation)}</b> → ${esc(r.target_name || r.target_uid)} ${r.target_uid ? `<span class="meta">(${esc(r.target_uid)})</span>` : ''}${r.note ? `<div class="meta">${esc(r.note)}</div>` : ''}</div><button type="button" class="small is-subtle-danger" data-rel-del="${r.id}" style="white-space:nowrap;flex-shrink:0">删除</button></div>`).join('')
       : '<div class="meta">暂无人物关系图谱记录，可在上方添加 TA 与其他群友的关系。</div>';
     const archRows = archivedFacts.length
       ? archivedFacts.map((f) => renderArchivedFactRowHtml(f)).join('')
       : '<div class="meta">暂无已归档历史条目。</div>';
-
     innerHtml = `
       <div class="mem-sub-section">
-        <strong>🕸️ 人物关系图谱（${relations.length} 条）</strong>
+        <strong id="memRelSecTitle">🕸️ 人物关系图谱（${relations.length} 条）</strong>
         <div class="mem-fact-compose">
           <input type="text" id="memRelType" placeholder="关系（如：室友/师徒/队友）" style="max-width:150px">
           <input type="text" id="memRelTargetName" placeholder="对方昵称" style="max-width:130px">
@@ -1019,11 +1045,11 @@ function renderMemDetailPane(overrideProfile = null, fetchDetail = true, preserv
           <input type="text" id="memRelNote" placeholder="补充说明(可选)" style="flex:1;min-width:140px">
           <button type="button" class="small primary" id="memRelAddBtn">➕ 添加关系</button>
         </div>
-        <div class="mem-fact-list" style="max-height:200px">${relRows}</div>
+        <div id="memRelList" class="mem-fact-list" style="max-height:200px">${relRows}</div>
       </div>
       <div class="mem-sub-section">
-        <strong>📦 记忆历史与归档（${archivedFacts.length} 条）</strong>
-        <div class="mem-fact-list" style="max-height:240px">${archRows}</div>
+        <strong id="memArchFactSecTitle">📦 记忆历史与归档（${archivedFacts.length} 条）</strong>
+        <div id="memArchivedFactsList" class="mem-fact-list" style="max-height:240px">${archRows}</div>
       </div>
       <div class="mem-sub-section">
         <strong id="memArchJokeSecTitle">🤣 已归档共同梗（${(memUiState.draftArchivedJokes || []).length} 个）</strong>
@@ -1073,23 +1099,34 @@ function renderMemDetailPane(overrideProfile = null, fetchDetail = true, preserv
         <div id="memPreviewResultBox"><div class="mem-empty-hint">点击「运行召回预览」查看注入结果…</div></div>
       </div>`;
   }
-
+  const curRenderKey = `${prof.groupId}|${prof.userId}|${memUiState.innerTab}`;
+  const isSameRenderedView = pane.dataset.renderedKey === curRenderKey;
+  const savedListScrolls = new Map();
+  if (isSameRenderedView) {
+    for (const lid of ['memPubFactList', 'memJokesList', 'memDmFactList', 'memRelList', 'memArchivedFactsList', 'memArchivedJokesList']) {
+      const lEl = document.getElementById(lid);
+      if (lEl && lEl.scrollTop > 0) savedListScrolls.set(lid, lEl.scrollTop);
+    }
+  }
+  const prevWinX = isSameRenderedView && typeof window !== 'undefined' ? (Number(window.scrollX ?? window.pageXOffset) || 0) : 0;
+  const prevWinY = isSameRenderedView && typeof window !== 'undefined' ? (Number(window.scrollY ?? window.pageYOffset) || 0) : 0;
+  pane.dataset.renderedKey = curRenderKey;
   pane.innerHTML = `
     <div class="mem-detail-header">
       <div class="mem-detail-ident">
-        ${renderMemAvatarHtml(prof.userId, titleName, true)}
+        ${renderMemAvatarHtml(prof.userId, titleName, true, prof)}
         <div style="min-width:0">
           <div class="mem-detail-title-row">
             <h3>${esc(titleName)}</h3>
-            ${prof.remark ? '<span class="mem-remark-badge">QQ 备注</span>' : ''}
-            ${prof.isFriend ? '<span class="mem-friend-badge">QQ 好友</span>' : ''}
-            <span class="mem-detail-uid">${showOrigNick ? `QQ 昵称: ${esc(origNick)} · ` : ''}${esc(uidDisplay)} · ${esc(scopeLabel)}</span>
+            ${prof.remark ? `<span class="mem-remark-badge">${platformLabel} 备注</span>` : ''}
+            ${prof.isFriend ? `<span class="mem-friend-badge">${platformLabel} 好友</span>` : ''}
+            <span class="mem-detail-uid">${showOrigNick ? `${platformLabel} 昵称: ${esc(origNick)} · ` : ''}${esc(uidDisplay)} · ${esc(scopeLabel)}</span>
           </div>
           <div class="meta">累计 ${prof.msgCount || 0} 消息 · 互动 ${prof.interactionCount || 0} 次 · ${renderAffectionBadgeHtml(prof.affinity, Boolean(prof.affinityLocked), true)} · 最近活跃 ${formatMemTime(prof.lastSeenAt)}</div>
         </div>
       </div>
       <div class="row" style="gap:6px">
-        <button type="button" class="small primary" id="memConsolidateBtn" title="结合本人发言与群友互动上下文深度提炼外号、画像、事实与关系网（按住 Shift 点击可强制重写手写关系/摘要）">⚡ 整理画像</button>
+        <button type="button" class="small primary" id="memConsolidateBtn" title="${isPrivProf ? '结合私聊对话上下文深度提炼私聊关系、专属摘要与私聊事实（按住 Shift 点击可强制重写手写关系/摘要）' : `结合当前群聊（${esc(scopeLabel)}）发言与互动上下文深度提炼外号、公开画像、事实与关系网（按住 Shift 点击可强制重写手写关系/摘要；私聊记忆请点下方「整理私聊画像」）`}">${isPrivProf ? '⚡ 整理私聊画像' : '⚡ 整理群聊画像'}</button>
         <button type="button" class="small danger" id="memDeleteProfileBtn">🗑 删除档案</button>
       </div>
     </div>
@@ -1100,9 +1137,22 @@ function renderMemDetailPane(overrideProfile = null, fetchDetail = true, preserv
       <button type="button" class="mem-sub-tab${memUiState.innerTab === 'preview' ? ' is-active' : ''}" data-mem-inner="preview">注入预览</button>
     </div>
     ${innerHtml}`;
-
   bindAvatarFallbacks(pane);
   if (typeof upgradeLgGlassSliders === 'function') upgradeLgGlassSliders(pane);
+  if (typeof window.scanAuroraSelects === 'function') window.scanAuroraSelects(pane);
+  if (typeof window.__lgMonochromeIcons?.normalizeSubtree === 'function') window.__lgMonochromeIcons.normalizeSubtree(pane);
+  if (isSameRenderedView) {
+    for (const [lid, top] of savedListScrolls.entries()) {
+      const lEl = document.getElementById(lid);
+      if (lEl) lEl.scrollTop = top;
+    }
+    if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+      const curY = Number(window.scrollY ?? window.pageYOffset) || 0;
+      if (Math.abs(curY - prevWinY) > 1) {
+        try { window.scrollTo(prevWinX, prevWinY); } catch {}
+      }
+    }
+  }
   pane.querySelectorAll('[data-mem-inner]').forEach((btn) => {
     btn.addEventListener('click', () => {
       memUiState.innerTab = btn.dataset.memInner;
@@ -1118,17 +1168,16 @@ function renderMemDetailPane(overrideProfile = null, fetchDetail = true, preserv
     animateMemPane(pane, subOnly);
   }
 
-  const consBtn = document.getElementById('memConsolidateBtn');
-  consBtn?.addEventListener('click', async (ev) => {
-    if (consBtn.disabled) return;
-    const prevText = consBtn.textContent;
-    consBtn.disabled = true;
-    consBtn.textContent = 'AI 深度整理中…';
+  const runMemberConsolidate = async (btn, targetGroupId, scopeTitle, forceOverwrite) => {
+    if (!btn || btn.disabled) return;
+    const prevText = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = 'AI 深度整理中…';
     try {
       const r = await api('/api/memory-v2/member-consolidate', 'POST', {
-        groupId: prof.groupId,
+        groupId: targetGroupId,
         userId: prof.userId,
-        forceOverwrite: Boolean(ev?.shiftKey),
+        forceOverwrite: Boolean(forceOverwrite),
       });
       if (r?.ok) {
         const parts = [];
@@ -1141,24 +1190,40 @@ function renderMemDetailPane(overrideProfile = null, fetchDetail = true, preserv
         if (r.jokesAdded) parts.push(`梗 +${r.jokesAdded}`);
         if (r.relationsAdded) parts.push(`关系网 +${r.relationsAdded}`);
         const modeLabel = r.mode === 'llm' ? 'AI 深度归纳' : '本地增强规则';
-        const detail = parts.length ? parts.join(' · ') : '画像已是最新';
+        const isDmTarget = isMemPrivate(targetGroupId);
+        const emptyHint = r.noEvents ? (isDmTarget ? '暂无私聊互动记录' : '暂无近期发言记录') : '画像已是最新';
+        const detail = parts.length ? parts.join(' · ') : emptyHint;
         const fallbackTip = r.llmFallbackReason ? `（AI 通道暂不可用，已回退规则：${r.llmFallbackReason.slice(0, 42)}）` : '';
-        showConsoleToast(`⚡ 画像整理完成（${modeLabel}）：${detail}${fallbackTip}`);
+        showConsoleToast(r.warning || `⚡ ${scopeTitle}整理完成（${modeLabel}）：${detail}${fallbackTip}`);
         memUiState.memberDetail = null;
         await refreshSqliteMemoryOverview();
         if (typeof fetchSelectedMemberDetail === 'function') {
           await fetchSelectedMemberDetail(prof);
         }
       } else {
-        showConsoleToast('⚠️ 请先保存一次该成员档案后再执行整理');
+        showConsoleToast('⚠️ ' + (r?.error || '请先保存一次该成员档案后再执行整理'));
       }
     } finally {
-      if (consBtn.isConnected) {
-        consBtn.disabled = false;
-        consBtn.textContent = prevText;
+      if (btn.isConnected) {
+        btn.disabled = false;
+        btn.textContent = prevText;
       }
     }
-  });
+  };
+  const consBtn = document.getElementById('memConsolidateBtn');
+  consBtn?.addEventListener('click', (ev) => void runMemberConsolidate(
+    consBtn,
+    prof.groupId,
+    isPrivProf ? '私聊画像' : '群聊画像',
+    ev?.shiftKey,
+  ));
+  const consDmBtn = document.getElementById('memConsolidateDmBtn');
+  consDmBtn?.addEventListener('click', (ev) => void runMemberConsolidate(
+    consDmBtn,
+    dmGroupId,
+    '私聊画像',
+    ev?.shiftKey,
+  ));
 
   const delBtn = document.getElementById('memDeleteProfileBtn');
   delBtn?.addEventListener('click', async () => {
@@ -1173,14 +1238,22 @@ function renderMemDetailPane(overrideProfile = null, fetchDetail = true, preserv
       }, 3000);
       return;
     }
-    const r = await api('/api/memory-v2/profile-delete', 'POST', { groupId: prof.groupId, userId: prof.userId });
-    if (r?.ok) {
-      showConsoleToast('🗑 已删除该群友画像档案');
+    const scopes = Array.isArray(prof._scopes) && prof._scopes.length > 1
+      ? prof._scopes.map((s) => ({ groupId: s.groupId, userId: s.userId || prof.userId }))
+      : [{ groupId: prof.groupId, userId: prof.userId }];
+    const r = await api('/api/memory-v2/profile-delete', 'POST', {
+      groupId: prof.groupId,
+      userId: prof.userId,
+      scopes,
+      cascade: true,
+    });
+    if (r?.ok || r?.deletedRow) {
+      showConsoleToast(r.ok ? `🗑 已删除该成员档案与关联记忆（${scopes.length} 个作用域）` : '⚠️ 档案已删除，但未能保存好友隐藏状态');
       memUiState.selectedKey = '';
       memUiState.memberDetail = null;
-      void refreshSqliteMemoryOverview();
+      void refreshSqliteMemoryOverview({ force: true });
     } else {
-      showConsoleToast('⚠️ 删除未生效或档案已不存在');
+      showConsoleToast(r?.error || '⚠️ 删除未生效或档案已不存在');
     }
   });
 
@@ -1189,14 +1262,167 @@ function renderMemDetailPane(overrideProfile = null, fetchDetail = true, preserv
     void refreshSqliteMemoryOverview({ skipDetailRender: true });
   };
 
+  const syncDetailCountBadgesInPlace = () => {
+    const detCur = memUiState.memberDetail;
+    const pubCnt = Array.isArray(detCur?.publicFacts) ? detCur.publicFacts.length : publicFacts.length;
+    const relCnt = Array.isArray(detCur?.relations) ? detCur.relations.length : relations.length;
+    const archFactCnt = Array.isArray(detCur?.archivedFacts) ? detCur.archivedFacts.length : archivedFacts.length;
+    const archJokeCnt = Array.isArray(memUiState.draftArchivedJokes) ? memUiState.draftArchivedJokes.length : 0;
+    const pubBadge = document.getElementById('memPubSecBadge');
+    if (pubBadge) {
+      pubBadge.dataset.factCount = String(pubCnt);
+      pubBadge.textContent = `${pubCnt} 条事实 · ${memUiState.draftJokes.length} 个梗`;
+    }
+    const relTitle = document.getElementById('memRelSecTitle');
+    if (relTitle) relTitle.textContent = `🕸️ 人物关系图谱（${relCnt} 条）`;
+    const archTitle = document.getElementById('memArchFactSecTitle');
+    if (archTitle) archTitle.textContent = `📦 记忆历史与归档（${archFactCnt} 条）`;
+    const archTab = pane.querySelector('[data-mem-inner="archive"]');
+    if (archTab) {
+      const baseCnt = relCnt + archFactCnt;
+      archTab.dataset.baseArchCount = String(baseCnt);
+      archTab.textContent = `关系与归档 (${baseCnt + archJokeCnt})`;
+    }
+  };
+
+  const handleDetailFactAction = (info) => {
+    const detCur = memUiState.memberDetail;
+    const fid = Number(info?.id) || 0;
+    if (!detCur || !detCur.profile
+      || String(detCur.profile.groupId) !== String(prof.groupId)
+      || String(detCur.profile.userId) !== String(prof.userId)
+      || !fid || !info?.action) {
+      reloadMember();
+      return;
+    }
+    const pubArr = Array.isArray(detCur.publicFacts) ? detCur.publicFacts : (detCur.publicFacts = []);
+    const dmArr = Array.isArray(detCur.dmFacts) ? detCur.dmFacts : (detCur.dmFacts = []);
+    const archArr = Array.isArray(detCur.archivedFacts) ? detCur.archivedFacts : (detCur.archivedFacts = []);
+
+    const removeRowInPlace = (listId, emptyHtml) => {
+      const listEl = document.getElementById(listId);
+      const rowEl = info.rowEl?.isConnected ? info.rowEl : listEl?.querySelector?.(`[data-fact-id="${fid}"]`);
+      withPreservedScroll(listEl, () => {
+        if (rowEl && rowEl.parentNode) rowEl.remove();
+        if (listEl && !listEl.querySelector('.mem-fact-item')) {
+          listEl.innerHTML = emptyHtml;
+        }
+      });
+    };
+
+    if (info.action === 'archive') {
+      const fromPub = pubArr.find((x) => Number(x.id) === fid);
+      const fromDm = fromPub ? null : dmArr.find((x) => Number(x.id) === fid);
+      const hit = fromPub || fromDm;
+      if (fromPub) detCur.publicFacts = pubArr.filter((x) => Number(x.id) !== fid);
+      if (fromDm) detCur.dmFacts = dmArr.filter((x) => Number(x.id) !== fid);
+      if (hit) detCur.archivedFacts = [{ ...hit, archived: 1, updated_at: Date.now() }, ...archArr.filter((x) => Number(x.id) !== fid)];
+      removeRowInPlace(
+        fromDm ? 'memDmFactList' : 'memPubFactList',
+        fromDm
+          ? '<div class="meta">暂无私聊专属事实，仅私聊场景会写入与召回。</div>'
+          : '<div class="meta">暂无公开事实条目，可点击右上角「⚡ 整理画像」自动提炼或在下方添加。</div>',
+      );
+      syncDetailCountBadgesInPlace();
+      void refreshSqliteMemoryOverview({ skipDetailRender: true });
+      return;
+    }
+
+    if (info.action === 'restore' || info.action === 'delete' || info.action === 'undo-supersede') {
+      const hit = archArr.find((x) => Number(x.id) === fid);
+      detCur.archivedFacts = archArr.filter((x) => Number(x.id) !== fid);
+      if (info.action === 'restore' || info.action === 'undo-supersede') {
+        if (hit) {
+          const restored = { ...hit, archived: 0, superseded_by: 0, updated_at: Date.now() };
+          if (restored.visibility === 'dm') {
+            detCur.dmFacts = [restored, ...dmArr.filter((x) => Number(x.id) !== fid)];
+          } else {
+            detCur.publicFacts = [restored, ...pubArr.filter((x) => Number(x.id) !== fid)];
+          }
+        }
+        let archivedSucc = null;
+        const succId = Number(info.response?.archivedSuccessorId) || 0;
+        if (succId > 0) {
+          const succ = pubArr.find((x) => Number(x.id) === succId) || dmArr.find((x) => Number(x.id) === succId);
+          detCur.publicFacts = detCur.publicFacts.filter((x) => Number(x.id) !== succId);
+          detCur.dmFacts = detCur.dmFacts.filter((x) => Number(x.id) !== succId);
+          if (succ) {
+            archivedSucc = { ...succ, archived: 1, updated_at: Date.now() };
+            detCur.archivedFacts = [archivedSucc, ...detCur.archivedFacts];
+          }
+        }
+        if (archivedSucc) {
+          const archListEl = document.getElementById('memArchivedFactsList');
+          withPreservedScroll(archListEl, () => {
+            if (archListEl) {
+              archListEl.innerHTML = detCur.archivedFacts.map((f) => renderArchivedFactRowHtml(f)).join('');
+              bindFactRowActions(archListEl, handleDetailFactAction);
+            }
+          });
+          syncDetailCountBadgesInPlace();
+          void refreshSqliteMemoryOverview({ skipDetailRender: true });
+          return;
+        }
+      }
+      removeRowInPlace('memArchivedFactsList', '<div class="meta">暂无已归档历史条目。</div>');
+      syncDetailCountBadgesInPlace();
+      void refreshSqliteMemoryOverview({ skipDetailRender: true });
+      return;
+    }
+
+    if (['noinject', 'update', 'topic', 'habit'].includes(info.action)) {
+      const target = pubArr.find((x) => Number(x.id) === fid) || dmArr.find((x) => Number(x.id) === fid);
+      const rowEl = info.rowEl?.isConnected ? info.rowEl : pane.querySelector(`[data-fact-id="${fid}"]`);
+      if (target && rowEl && rowEl.parentElement) {
+        if (info.action === 'habit') {
+          if (info.review === 'reset_feedback') target.topic_sent_at = target.topic_echo_at = 0;
+          else target.ending_approved = Number(info.review === 'allow_ending');
+        } else if (info.action === 'topic') {
+          target.topic_approved = Number(info.enabled);
+          target.topic_sent_at = target.topic_echo_at = 0;
+        } else if (info.action === 'noinject') {
+          target.noInject = Boolean(info.noInject);
+          target.no_inject = info.noInject ? 1 : 0;
+        } else if (info.patch) {
+          target.category = info.patch.category || target.category;
+          target.kind = info.patch.kind || target.kind;
+          target.importance = info.patch.importance || target.importance;
+          target.fact_key = info.patch.factKey ?? target.fact_key;
+          target.event_date = info.patch.eventDate ?? target.event_date;
+          target.content = info.patch.content || target.content;
+          target.noInject = Boolean(info.patch.noInject);
+          target.no_inject = info.patch.noInject ? 1 : 0;
+        }
+        target.updated_at = Date.now();
+        const listEl = rowEl.parentElement;
+        withPreservedScroll(listEl, () => {
+          const tpl = document.createElement('div');
+          tpl.innerHTML = renderFactRowHtml(target);
+          const nextRow = tpl.firstElementChild;
+          if (nextRow) {
+            rowEl.replaceWith(nextRow);
+            bindFactRowActions(nextRow, handleDetailFactAction);
+            if (typeof window.scanAuroraSelects === 'function') window.scanAuroraSelects(nextRow);
+            if (typeof window.__lgMonochromeIcons?.normalizeSubtree === 'function') window.__lgMonochromeIcons.normalizeSubtree(nextRow);
+          }
+        });
+        void refreshSqliteMemoryOverview({ skipDetailRender: true });
+        return;
+      }
+    }
+
+    reloadMember();
+  };
+
   const autoSaveProfilePartial = async (patch, toastMsg = '') => {
     const r = await api('/api/memory-v2/profile', 'POST', {
+      autoSave: true,
       groupId: prof.groupId,
       userId: prof.userId,
       ...patch,
     });
     if (!r?.ok) {
-      showConsoleToast('⚠️ 自动保存失败');
+      showConsoleToast(r?.error || '⚠️ 自动保存失败');
       return false;
     }
     Object.assign(prof, patch);
@@ -1237,7 +1463,7 @@ function renderMemDetailPane(overrideProfile = null, fetchDetail = true, preserv
     bindInputAutoSave('memEditDmNickname', 'dmNickname', '私聊称呼');
     bindInputAutoSave('memEditDmRelation', 'dmRelation', '私聊关系定位');
     bindInputAutoSave('memEditDmSummary', 'dmSummary', '私聊专属摘要');
-    bindFactRowActions(pane, reloadMember);
+    bindFactRowActions(pane, handleDetailFactAction);
 
     const affSl = document.getElementById('memEditAffSlider');
     const affIn = document.getElementById('memEditAffInput');
@@ -1382,7 +1608,7 @@ function renderMemDetailPane(overrideProfile = null, fetchDetail = true, preserv
       }
     });
     document.getElementById('memSaveProfileBtn')?.addEventListener('click', async () => {
-      const r = await api('/api/memory-v2/profile', 'POST', {
+      const payload = {
         groupId: prof.groupId,
         userId: prof.userId,
         nickname: document.getElementById('memEditNickname')?.value?.trim() || prof.nickname,
@@ -1397,13 +1623,15 @@ function renderMemDetailPane(overrideProfile = null, fetchDetail = true, preserv
         affinity: document.getElementById('memEditAffInput') ? Number(document.getElementById('memEditAffInput').value) : undefined,
         affinityLocked: document.getElementById('memEditAffLocked') ? Boolean(document.getElementById('memEditAffLocked').checked) : undefined,
         affinityNote: document.getElementById('memEditAffNote') ? document.getElementById('memEditAffNote').value.trim() : undefined,
-      });
-      if (r?.ok) {
-        showConsoleToast('✅ 已保存公开与私聊立体画像档案');
-        reloadMember({ preserveDrafts: false });
-      } else {
-        showConsoleToast('⚠️ 保存失败');
+      };
+      let r = await api('/api/memory-v2/profile', 'POST', payload);
+      if (r?.restoreRequired) {
+        if (!await uiConfirm('该成员的私聊档案已隐藏。确定恢复并保存当前修改吗？')) return;
+        r = await api('/api/memory-v2/profile', 'POST', { ...payload, restorePrivate: true });
       }
+      if (!r?.ok) return showConsoleToast(r?.error || '⚠️ 保存失败');
+      showConsoleToast(r.warning || '✅ 已保存公开与私聊立体画像档案');
+      reloadMember({ preserveDrafts: false });
     });
     document.getElementById('memQuickGroupFactBtn')?.addEventListener('click', async () => {
       const inp = document.getElementById('memQuickGroupFactInput');
@@ -1431,7 +1659,7 @@ function renderMemDetailPane(overrideProfile = null, fetchDetail = true, preserv
       const content = inp?.value?.trim() || '';
       if (!content) return;
       const r = await api('/api/memory-v2/fact', 'POST', {
-        scope: `private:${prof.userId}`,
+        scope: `${dmGroupId}:${prof.userId}`,
         category: '隐私',
         ownerUid: prof.userId,
         visibility: 'dm',
@@ -1447,7 +1675,7 @@ function renderMemDetailPane(overrideProfile = null, fetchDetail = true, preserv
       }
     });
   } else if (memUiState.innerTab === 'archive') {
-    bindFactRowActions(pane, reloadMember);
+    bindFactRowActions(pane, handleDetailFactAction);
     document.getElementById('memArchivedJokesList')?.addEventListener('click', async (ev) => {
       const restoreBtn = ev.target?.closest?.('[data-arch-joke-restore]');
       const delBtn = ev.target?.closest?.('[data-arch-joke-del]');
@@ -1490,9 +1718,33 @@ function renderMemDetailPane(overrideProfile = null, fetchDetail = true, preserv
     });
     pane.querySelectorAll('[data-rel-del]').forEach((btn) => {
       btn.addEventListener('click', async () => {
-        await api('/api/memory-v2/relation-delete', 'POST', { id: Number(btn.dataset.relDel) });
-        showConsoleToast('🗑 已移除关系');
-        void fetchSelectedMemberDetail(prof);
+        if (btn.disabled) return;
+        const relId = Number(btn.dataset.relDel);
+        btn.disabled = true;
+        try {
+          const r = await api('/api/memory-v2/relation-delete', 'POST', { id: relId });
+          if (r?.ok === false) {
+            showConsoleToast('⚠️ 移除关系失败');
+            return;
+          }
+          showConsoleToast('🗑 已移除关系');
+          const detCur = memUiState.memberDetail;
+          if (detCur && Array.isArray(detCur.relations)) {
+            detCur.relations = detCur.relations.filter((x) => Number(x.id) !== relId);
+          }
+          const relList = document.getElementById('memRelList');
+          const rowEl = btn.closest?.('.mem-joke-row');
+          withPreservedScroll(relList, () => {
+            if (rowEl && rowEl.parentNode) rowEl.remove();
+            if (relList && !relList.querySelector('.mem-joke-row')) {
+              relList.innerHTML = '<div class="meta">暂无人物关系图谱记录，可在上方添加 TA 与其他群友的关系。</div>';
+            }
+          });
+          syncDetailCountBadgesInPlace();
+          void refreshSqliteMemoryOverview({ skipDetailRender: true });
+        } finally {
+          if (btn.isConnected) btn.disabled = false;
+        }
       });
     });
   } else if (memUiState.innerTab === 'traces') {
@@ -1562,7 +1814,7 @@ function renderMemMemberList({ skipDetailRender = false } = {}) {
   const nextSig = visible.map((p) => {
     const key = profileKey(p);
     const tagStr = p.tags?.length ? p.tags.slice(0, 3).join(',') : '';
-    return `${key}:${memDisplayTitle(p)}:${p.msgCount || 0}:${p.affinity ?? ''}:${p.affinityLocked ? 1 : 0}:${p.factCount || 0}:${p.remark || ''}:${p.isFriend ? 1 : 0}:${p.hasDm ? 1 : 0}:${p.isOwnerMerged ? 1 : 0}:${p.isAffectionMerged ? 1 : 0}:${tagStr}:${(p.summary || '').slice(0, 24)}`;
+    return `${key}:${memAvatarUid(p.userId, p)}:${memScopeLabel(p)}:${p._mergedScopeLabel || ''}:${p.groupName || ''}:${memDisplayTitle(p)}:${p.msgCount || 0}:${p.affinity ?? ''}:${p.affinityLocked ? 1 : 0}:${p.factCount || 0}:${p.remark || ''}:${p.isFriend ? 1 : 0}:${p.hasDm ? 1 : 0}:${p.isOwnerMerged ? 1 : 0}:${p.isAffectionMerged ? 1 : 0}:${tagStr}:${(p.summary || '').slice(0, 24)}:${(p.dmSummary || '').slice(0, 24)}`;
   }).join('|');
   if (profList.__memRenderedSig === nextSig && profList.children && profList.children.length === visible.length) {
     profList.querySelectorAll('[data-mem-select]').forEach((itemBtn) => {
@@ -1580,7 +1832,7 @@ function renderMemMemberList({ skipDetailRender = false } = {}) {
     const origNick = cleanRealNick(p.qqNickname) || cleanRealNick(p.nickname);
     const uidText = String(p.userId || '').startsWith('name:') ? '仅昵称' : p.userId;
     const tagStr = p.tags?.length ? p.tags.slice(0, 3).map((t) => `#${t}`).join(' ') : '';
-    const snippet = p.summary || tagStr || (p.isFriend && !p.msgCount ? 'QQ 好友（可点击补充公开/私聊印象）' : '暂无摘要与标签，点击右侧可编辑');
+    const snippet = p.summary || p.dmSummary || tagStr || (p.isFriend && !p.msgCount ? `${isMemWechat(p) ? '微信' : 'QQ'} 好友（可点击补充公开/私聊印象）` : '暂无摘要与标签，点击右侧可编辑');
     const subParts = [
       p.remark && origNick && p.remark !== origNick ? `昵称:${origNick}` : '',
       uidText,
@@ -1588,7 +1840,7 @@ function renderMemMemberList({ skipDetailRender = false } = {}) {
       p.factCount ? `${p.factCount} 事实` : '',
     ].filter(Boolean);
     return `<button type="button" class="mem-member-item${active ? ' is-selected' : ''}" data-mem-select="${esc(key)}">
-      ${renderMemAvatarHtml(p.userId, titleName, false)}
+      ${renderMemAvatarHtml(p.userId, titleName, false, p)}
       <div class="mem-member-body">
         <div class="mem-member-top">
           <div class="mem-member-name-row">
@@ -1626,44 +1878,50 @@ function renderMemMemberList({ skipDetailRender = false } = {}) {
   }
 }
 
+function formatMemScopeOption(gid, names = {}, fallback = '') {
+  if (!gid) return fallback || '';
+  if (gid === 'private') return 'QQ 私聊';
+  if (gid === 'wechat:private') return '微信私聊';
+  const wc = gid.startsWith('wechat:');
+  const bare = wc ? gid.slice('wechat:'.length) : gid;
+  const platform = wc ? 'wechat' : 'qq';
+  const scoped = (p) => names?.[`${p}:${bare}`] || names?.[`${p}:group:${bare}`];
+  const name = scoped(platform) || (!scoped(wc ? 'qq' : 'wechat') && names?.[bare]) || fallback;
+  return `[${wc ? '微信群' : 'QQ群'}] ${name ? `${name} (${bare})` : bare}`;
+}
+
+function collectMemScopes(...sources) {
+  const groups = new Set(['private', 'wechat:private']);
+  const names = {};
+  const add = (value) => groups.add(normalizeMemGroupId(value));
+  for (const source of sources) {
+    Object.assign(names, source?.groupNames);
+    for (const g of Array.isArray(source?.groups) ? source.groups : []) add(g);
+    for (const p of Array.isArray(source?.profiles) ? source.profiles : []) {
+      add(p?.groupId);
+      for (const s of Array.isArray(p?.mergedScopes) ? p.mergedScopes : []) add(s?.groupId);
+      for (const g of Array.isArray(p?.mergedGroupIds) ? p.mergedGroupIds : []) add(g);
+    }
+  }
+  groups.delete('');
+  return { groups, names };
+}
+
+function syncMemScopeSelect(id, field, { groups, names }, count = false) {
+  const sel = document.getElementById(id);
+  if (!sel) return;
+  const selected = normalizeMemGroupId(memUiState[field]);
+  const html = `<option value="">全部范围${count ? ` (${groups.size})` : ''}</option>`
+    + [...groups].map((g) => `<option value="${esc(g)}">${esc(formatMemScopeOption(g, names))}</option>`).join('');
+  patchHtmlIfChanged(sel, html);
+  sel.value = groups.has(selected) ? selected : '';
+  memUiState[field] = sel.value;
+}
+
 function syncMemGroupDropdowns(r) {
-  const groupNames = r?.groupNames || {};
-  const groupSet = new Set();
-  for (const g of (Array.isArray(r?.groups) ? r.groups : [])) {
-    const clean = String(g || '').replace(/\D/g, '');
-    if (clean) groupSet.add(clean);
-  }
-  for (const p of (Array.isArray(r?.profiles) ? r.profiles : [])) {
-    if (p?.groupId) groupSet.add(String(p.groupId));
-  }
-  const groups = [...groupSet];
-  const labelForGroup = (g) => {
-    if (g === 'private') return '私聊好友';
-    return groupNames[g] ? `${groupNames[g]} (${g})` : `群 ${g}`;
-  };
-
-  const gSel = document.getElementById('memGroupFilter');
-  const groupSig = groups.map((g) => `${g}:${labelForGroup(g)}`).join('|');
-  if (gSel) {
-    const cur = memUiState.groupId;
-    if (gSel.__memOptsSig !== groupSig) {
-      gSel.__memOptsSig = groupSig;
-      gSel.innerHTML = `<option value="">全部范围 (${groups.length})</option>` + groups.map((g) => `<option value="${esc(g)}">${esc(labelForGroup(g))}</option>`).join('');
-    }
-    gSel.value = groups.includes(cur) ? cur : '';
-    memUiState.groupId = gSel.value;
-  }
-
-  const eSel = document.getElementById('memEventsGroupFilter');
-  if (eSel) {
-    const curE = memUiState.eventsGroup;
-    if (eSel.__memOptsSig !== groupSig) {
-      eSel.__memOptsSig = groupSig;
-      eSel.innerHTML = `<option value="">全部范围</option>` + groups.map((g) => `<option value="${esc(g)}">${esc(labelForGroup(g))}</option>`).join('');
-    }
-    eSel.value = groups.includes(curE) ? curE : '';
-    memUiState.eventsGroup = eSel.value;
-  }
+  const scopes = collectMemScopes(r);
+  syncMemScopeSelect('memGroupFilter', 'groupId', scopes, true);
+  syncMemScopeSelect('memEventsGroupFilter', 'eventsGroup', scopes);
 }
 
 var __memOverviewInFlightPromise = null;
@@ -1671,18 +1929,16 @@ var __memOverviewInFlightAt = 0;
 var __memOverviewRetryTimer = 0;
 var __memOverviewRetryCount = 0;
 
+
 function applySqliteMemoryOverviewData(r, { skipDetailRender = false, loadActiveSubTab = true, isOptimisticWarm = false } = {}) {
   if (!r || !r.ok) return;
-  if (!isOptimisticWarm || !memUiState.overview) {
-    memUiState.overview = r;
-  }
+  const growth = document.getElementById('personalityGrowth');
+  if (growth && !growth.ontoggle) growth.ontoggle = () => { if (growth.open) void renderGrowthProfiles(); };
+  if (!isOptimisticWarm || !memUiState.overview) memUiState.overview = r;
   const c = r.counts || {};
   const rawList = Array.isArray(r.profiles) ? r.profiles : [];
   const totalVisibleProfiles = rawList.length ? mergeProfilesByUser(rawList).length : (c.l2 || 0);
-  const setBold = (id, label, val) => {
-    const el = document.getElementById(id);
-    if (el) el.innerHTML = `${label} <b>${val}</b>`;
-  };
+  const setBold = (id, label, val) => { const el = document.getElementById(id); if (el) el.innerHTML = `${label} <b>${val}</b>`; };
   setBold('memV2CountL0', '事件', c.l0 || 0);
   setBold('memV2CountL1', '事实', c.l1 || 0);
   setBold('memV2CountL2', '画像', c.l2 || 0);
@@ -1701,7 +1957,7 @@ function applySqliteMemoryOverviewData(r, { skipDetailRender = false, loadActive
   const wCnt = document.getElementById('memTabWikiCnt');
   const dCnt = document.getElementById('memTabDlqCnt');
   if (uCnt) uCnt.textContent = String(totalVisibleProfiles);
-  if (aCnt) aCnt.textContent = String(c.l2 || totalVisibleProfiles);
+  if (aCnt) aCnt.textContent = String(totalVisibleProfiles);
   if (fCnt) fCnt.textContent = String(c.l1 || 0);
   if (cCnt) {
     cCnt.textContent = String(c.conflicts || 0);
@@ -1753,10 +2009,10 @@ function applySqliteMemoryOverviewData(r, { skipDetailRender = false, loadActive
   if (memUiState.topTab === 'dlq') void loadMemDlqTab();
 }
 
-async function refreshSqliteMemoryOverview({ skipDetailRender = false } = {}) {
+async function refreshSqliteMemoryOverview({ skipDetailRender = false, force = false } = {}) {
   const semSec = document.getElementById('section-semantic-aux');
   if (semSec && !semSec.hidden && typeof loadSemanticAuxPanel === 'function') void loadSemanticAuxPanel();
-  if (memUiState.topTab === 'users' && typeof loadMemIdentityLinksPanel === 'function') void loadMemIdentityLinksPanel();
+  if (memUiState.topTab === 'users') { if (typeof loadMemIdentityLinksPanel === 'function') void loadMemIdentityLinksPanel(); if (typeof loadMemLinkedGroupsPanel === 'function') void loadMemLinkedGroupsPanel(); }
   const profList = document.getElementById('memV2ProfileList');
   const factList = document.getElementById('memV2FactList');
   if (!profList && !factList) return;
@@ -1769,12 +2025,12 @@ async function refreshSqliteMemoryOverview({ skipDetailRender = false } = {}) {
   ) {
     void loadMemStarmapTab({ softRefresh: false });
   }
-  if (!memUiState.overview && typeof __ovLastMemOverview === 'object' && __ovLastMemOverview?.ok) {
+  if (!force && !memUiState.overview && typeof __ovLastMemOverview === 'object' && __ovLastMemOverview?.ok) {
     try {
       applySqliteMemoryOverviewData(__ovLastMemOverview, { skipDetailRender: true, loadActiveSubTab: false, isOptimisticWarm: true });
     } catch {}
   }
-  if (__memOverviewInFlightPromise && (Date.now() - __memOverviewInFlightAt) < 600) {
+  if (!force && __memOverviewInFlightPromise && (Date.now() - __memOverviewInFlightAt) < 600) {
     return __memOverviewInFlightPromise;
   }
   if (__memOverviewRetryTimer) {
@@ -1827,7 +2083,8 @@ async function loadMemAffectionTab({ fillConfig = false } = {}) {
   const seq = ++memAffReqSeq;
   try {
     const qs = new URLSearchParams();
-    if (memUiState.affGroupId) qs.set('groupId', memUiState.affGroupId);
+    const groupId = normalizeMemGroupId(memUiState.affGroupId);
+    if (groupId) qs.set('groupId', groupId);
     if (memUiState.affStageFilter) qs.set('stage', memUiState.affStageFilter);
     if (memUiState.affLockedOnly) qs.set('locked', '1');
     if (memUiState.affSearch.trim()) qs.set('q', memUiState.affSearch.trim());
@@ -1835,17 +2092,10 @@ async function loadMemAffectionTab({ fillConfig = false } = {}) {
     if (seq !== memAffReqSeq || !r?.ok) return;
     memUiState.affData = r;
 
-    // 同步群下拉框
-    const gSel = document.getElementById('affGroupFilter');
-    if (gSel) {
-      const gNames = r.groupNames || {};
-      const groups = [...new Set(['private', ...(Array.isArray(r.groups) ? r.groups.map(String) : [])])];
-      gSel.innerHTML = '<option value="">全部范围</option>' + groups.map((g) => {
-        const lbl = g === 'private' ? '私聊好友' : (gNames[g] ? `${gNames[g]} (${g})` : `群 ${g}`);
-        return `<option value="${esc(g)}">${esc(lbl)}</option>`;
-      }).join('');
-      gSel.value = groups.includes(memUiState.affGroupId) ? memUiState.affGroupId : '';
-    }
+    // 好感度响应可能已按组、阶段或搜索词过滤，仍保留总览中的范围。
+    const scopes = collectMemScopes(memUiState.overview, r);
+    if (groupId) scopes.groups.add(groupId);
+    syncMemScopeSelect('affGroupFilter', 'affGroupId', scopes);
 
     // 仅首次或显式刷新时填充阻尼参数表单，防止搜索/切群冲掉用户未保存的编辑
     if (fillConfig || !memAffConfigLoaded) {
@@ -1908,18 +2158,9 @@ async function loadMemAffectionTab({ fillConfig = false } = {}) {
     } else {
       const rowsHtml = profs.map((p, idx) => {
         const title = memDisplayTitle(p);
-        let scopeText = memScopeLabel(p);
-        let scopeTitle = '';
-        if (Array.isArray(p.mergedScopes) && p.mergedScopes.length > 1) {
-          const hasPrivate = p.mergedScopes.some((s) => s.groupId === 'private');
-          const groupCnt = p.mergedScopes.filter((s) => s.groupId !== 'private').length;
-          if (hasPrivate && groupCnt > 0) {
-            scopeText = `私聊 + ${groupCnt}个群`;
-          } else if (groupCnt > 1) {
-            scopeText = `${groupCnt}个群互通`;
-          }
-          scopeTitle = p.mergedScopes.map((s) => (s.groupId === 'private' ? '私聊好友' : `${s.name} (${s.groupId})`)).join('、');
-        }
+        const merged = Array.isArray(p.mergedScopes) && p.mergedScopes.length > 1 ? p.mergedScopes : [];
+        const scopeText = memScopeSummary(merged, scopes.names) || memScopeLabel(p, scopes.names);
+        const scopeTitle = merged.map((s) => memScopeLabel(s, scopes.names)).join('、');
         const score = Math.min(100, Math.max(-20, Math.round((Number(p.affinity) || 0) * 10) / 10));
         const trustScore = Math.min(100, Math.max(0, Math.round((Number(p.trust) || 0) * 10) / 10));
         const intimacyScore = Math.min(100, Math.max(0, Math.round((Number(p.intimacy) || 0) * 10) / 10));
@@ -1933,7 +2174,7 @@ async function loadMemAffectionTab({ fillConfig = false } = {}) {
         return `<tr data-aff-gid="${esc(p.groupId)}" data-aff-uid="${esc(p.userId)}" data-aff-nick="${esc(title)}" id="${rowId}">
           <td style="min-width:170px">
             <div style="display:flex;align-items:center;gap:8px">
-              ${renderMemAvatarHtml(p.userId, title, false)}
+              ${renderMemAvatarHtml(p.userId, title, false, p)}
               <div style="min-width:0">
                 <div style="font-weight:600;display:flex;align-items:center;gap:4px;flex-wrap:wrap">${esc(title)}${p.isOwnerMerged ? '<span class="mem-cat-pill apple-badge-amber">👑 合并互通</span>' : (p.isAffectionMerged ? '<span class="mem-cat-pill apple-badge-blue">🔗 跨群互通</span>' : '')}</div>
                 <div class="meta"${scopeTitle ? ` title="已合并作用域：${esc(scopeTitle)}"` : ''}>${esc(p.userId)} · ${esc(scopeText)}${Number(p.streakDays) >= 2 ? ` · 🔥${Number(p.streakDays)}天` : ''}</div>
@@ -2078,7 +2319,7 @@ async function loadMemAffectionTab({ fillConfig = false } = {}) {
         });
 
         tr.querySelector('[data-aff-jump-btn]')?.addEventListener('click', () => {
-          const targetGid = String(gid || '');
+          const targetGid = normalizeMemGroupId(gid);
           memUiState.groupId = targetGid;
           const gSel = document.getElementById('memGroupFilter');
           if (gSel) gSel.value = targetGid;

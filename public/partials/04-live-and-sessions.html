@@ -1,17 +1,3 @@
-<section id="section-mode" data-page="overview" class="card span-all" style="display:none">
-      <h2>运行模式</h2>
-      <div class="mode-row" id="modeRow">
-        <button data-mode="chat" aria-pressed="false" style="display:none"><span class="mode-indicator" aria-hidden="true"></span><strong>聊天模式</strong><small>白名单内，随时对话</small></button>
-        <button data-mode="closed-agent" aria-pressed="false" style="display:none"><span class="mode-indicator" aria-hidden="true"></span><strong>封闭 Agent</strong><small>仅管理员，完整工具</small></button>
-        <button data-mode="reserved" aria-pressed="false" style="display:none"><span class="mode-indicator" aria-hidden="true"></span><strong>一代仿真</strong><small>按策略自然参与群聊</small></button>
-        <button data-mode="reserved2" aria-pressed="false"><span class="mode-indicator" aria-hidden="true"></span><strong>发言模式（主力引擎）</strong><small>自主阅读、发言、表情包、跨群记忆与省流潜水</small></button>
-      </div>
-      <div class="row" style="margin-top:12px;display:none">
-        <label style="flex:1;margin:0">封闭 Agent 预设</label>
-        <select id="closedPreset" style="max-width:260px"><option value="">（引擎默认预设）</option></select>
-      </div>
-      <div class="meta">当前统一采用「发言模式」主力引擎（已隐藏旧版历史模式）；详细参数与工具开关可在左侧「发言模式」页调整。</div>
-    </section>
 <section id="section-live" data-page="live" class="card span-all">
       <h2 data-note="聊天决策流 · 随时插话">实时围观</h2>
       <div class="live-toolbar">
@@ -33,6 +19,29 @@
       </div>
       <div id="liveSessionChips" class="live-sessions-bar" aria-label="活跃 QQ 会话状态">
         <span class="meta">暂无活跃会话，等待 QQ 消息或下方管理员插话…</span>
+      </div>
+      <div id="liveActiveOpsBar" class="ops-bar" aria-label="活跃回合与发送限流状态">
+        <div id="liveActiveTurnsWrap" class="ops-turns-wrap"><span class="meta">当前无运行中长任务</span></div>
+        <div class="ops-bar-right">
+          <span id="liveQuotaBadge" class="ops-quota-badge" title="当前内存滑动窗口发送额度">生图 0/10/时</span>
+          <button type="button" class="small" id="liveQuotaResetBtn" title="一键清空生图内存冷却限制">清零冷却</button>
+          <button type="button" class="small" id="liveDecisionToggleBtn" title="查看最近为什么没回、没画图、没发语音">决策追踪 <span id="liveDecisionCount" class="ops-badge-num">0</span></button>
+        </div>
+      </div>
+      <div id="liveDecisionPanel" class="ops-decision-panel" hidden>
+        <div class="ops-decision-head">
+          <div id="liveDecisionFilters" class="lg-tag-seg" role="group" aria-label="决策分类筛选">
+            <button type="button" class="tag is-active" data-ops-cat="">全部</button>
+            <button type="button" class="tag" data-ops-cat="wake">唤醒拦截</button>
+            <button type="button" class="tag" data-ops-cat="image">生图限流</button>
+            <button type="button" class="tag" data-ops-cat="voice">语音降级</button>
+          </div>
+          <div class="ops-decision-actions">
+            <button type="button" class="small" id="liveDecisionRefreshBtn">刷新</button>
+            <button type="button" class="small is-subtle-danger" id="liveDecisionClearBtn">清空</button>
+          </div>
+        </div>
+        <div id="liveDecisionList" class="ops-decision-list"><div class="meta ops-empty-hint">暂无拦截或降级记录</div></div>
       </div>
       <div id="liveOutcomeBar" class="live-outcome-bar" role="group" aria-label="按决策结果筛选">
         <button type="button" class="live-outcome-chip is-active" data-live-outcome="all">全部</button>
@@ -61,15 +70,21 @@
         <span class="meta live-inject-feedback" id="liveInjectMsg" role="status"></span>
       </div>
     </section>
-    <div class="page-jump-nav v2-main-tabs span-all" id="sessionsJumpNav" data-page="sessions" role="tablist" aria-label="群聊与白名单功能分组">
-      <button type="button" class="v2-main-tab is-active" data-jump-target="section-sessions" role="tab" aria-selected="true"><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l8 3v6c0 4.8-3.4 8-8 9-4.6-1-8-4.2-8-9V6z"/><path d="m9 12 2 2 4-4"/></svg>白名单与会话列表</button>
-      <button type="button" class="v2-main-tab" data-jump-target="section-sessions-v2-tools" role="tab" aria-selected="false"><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76Z"/></svg>全站工具流水与维护</button>
+    <div class="page-jump-nav v2-main-tabs span-all" id="sessionsJumpNav" data-page="sessions" role="tablist" aria-label="群聊与权限功能分组">
+      <button type="button" class="v2-main-tab is-active" data-jump-target="section-sessions" role="tab" aria-selected="true"><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l8 3v6c0 4.8-3.4 8-8 9-4.6-1-8-4.2-8-9V6z"/><path d="m9 12 2 2 4-4"/></svg>群聊与白名单</button>
+      <button type="button" class="v2-main-tab" data-jump-target="section-remote-task" role="tab" aria-selected="false"><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4 14h7l-1 8 9-12h-7l1-8z"/></svg>远程派活 (/agy)</button>
+      <button type="button" class="v2-main-tab" data-jump-target="section-join-requests" role="tab" aria-selected="false"><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M19 8v6M16 11h6"/></svg>入群与好友审批</button>
+      <button type="button" class="v2-main-tab" data-jump-target="section-bot-permissions" role="tab" aria-selected="false"><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l8 3v6c0 4.8-3.4 8-8 9-4.6-1-8-4.2-8-9V6z"/><path d="m9 12 2 2 4-4"/></svg>23 项动作权限</button>
+      <button type="button" class="v2-main-tab" data-jump-target="section-security" role="tab" aria-selected="false"><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4.5" y="10.5" width="15" height="10" rx="2.2"/><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3"/></svg>拦截与钩子</button>
+      <button type="button" class="v2-main-tab" data-jump-target="section-sessions-v2-tools" data-dev-only="1" role="tab" aria-selected="false"><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76Z"/></svg>全站工具流水</button>
+      <button type="button" class="v2-main-tab" data-jump-target="section-token" data-dev-only="1" role="tab" aria-selected="false"><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="7.5" cy="15.5" r="4.5"/><path d="m21 3-9.6 9.6M15.5 8.5l2.5 2.5M18.5 5.5 21 8"/></svg>控制台令牌</button>
+      <button type="button" class="v2-main-tab" data-jump-target="section-generic-channel" data-dev-only="1" role="tab" aria-selected="false"><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3v5M15 3v5"/><path d="M6 8h12v3.5a6 6 0 0 1-12 0Z"/><path d="M12 17.5V21"/></svg>通用桥接</button>
     </div>
     <section id="section-whitelist-hub" data-page="sessions" class="card span-all">
       <div class="card-head-unified">
         <div>
           <h2>管理员与群聊准入设置</h2>
-          <div class="meta">只有开启白名单的群聊或私聊好友，猫猫才会接收和回复；下方列表可直接逐行开关白名单。</div>
+          <div class="meta" id="obAccessModeMetaDesc">默认白名单模式：仅开启准入的群聊或私聊好友可对话；也可切换为黑名单模式放行全部并仅拦截指定对象。</div>
         </div>
         <div class="card-head-actions">
           <button type="button" class="small primary" id="obLoadContactsBtn">从机器人拉取群与好友</button>
@@ -79,8 +94,8 @@
       <div class="setting-list">
         <div class="setting-row">
           <div class="setting-row-info">
-            <span class="setting-row-title">管理员 QQ 号 (ownerQQ)</span>
-            <div class="setting-row-desc">静默模式下仅管理员可对话，选定后自动加入私聊白名单。</div>
+            <span class="setting-row-title">主管理员 QQ 号 (ownerQQ)</span>
+            <div class="setting-row-desc">主人的唯一核心身份（享有双端记忆互通、主动私聊问候与文件桥权限），自动免白名单。</div>
           </div>
           <div class="setting-row-ctrl" style="display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end;align-items:center">
             <div id="obOwnerPickerWrap" hidden style="min-width:min(240px,100%);max-width:100%">
@@ -89,8 +104,52 @@
             <input type="text" id="obOwnerQQ" placeholder="或手动输入 QQ 号" style="width:min(170px,100%)">
           </div>
         </div>
+        <div class="setting-row">
+          <div class="setting-row-info">
+            <span class="setting-row-title">副管理员 QQ 号 (adminQQs)</span>
+            <div class="setting-row-desc">可填多个 QQ 号（逗号分隔）：享有斜杠管理命令、私聊免准入限制、静默模式对话与桌游房主权限，不共享主人的跨端记忆与主动私聊。</div>
+          </div>
+          <div class="setting-row-ctrl" style="display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end;align-items:center">
+            <input type="text" id="obAdminQQs" placeholder="多个 QQ 号用逗号分隔" style="width:min(280px,100%)">
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-row-info">
+            <span class="setting-row-title">群聊与私聊独立准入模式</span>
+            <div class="setting-row-desc">群聊与私聊好友可分别选择白名单或黑名单模式（例如：群聊白名单防刷额度 + 私聊黑名单放行全部好友）。</div>
+          </div>
+          <div class="setting-row-ctrl" style="display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end;align-items:center">
+            <input type="hidden" id="obAccessMode" value="whitelist">
+            <select id="obGroupAccessMode" aria-label="群聊准入控制模式" style="min-width:195px">
+              <option value="whitelist">群聊：白名单模式（仅放行已开启群）</option>
+              <option value="blacklist">群聊：黑名单模式（仅拦截拉黑群）</option>
+            </select>
+            <select id="obPrivateAccessMode" aria-label="私聊好友准入控制模式" style="min-width:195px">
+              <option value="whitelist">私聊：白名单模式（仅放行已开启好友）</option>
+              <option value="blacklist">私聊：黑名单模式（放行全部，仅拦截拉黑）</option>
+            </select>
+          </div>
+        </div>
       </div>
       <div class="meta u-mt-6" id="obContactsMsg" role="status"></div>
+
+      <details class="settings-group u-mt-10" data-contact-cache-panel="qq">
+        <summary class="u-summary-title">管理QQ本地联系人缓存</summary>
+        <div class="settings-content">
+          <p class="meta">只处理插件发现的联系人和群聊，不删好友、不退群，也不改聊天记录、身份绑定或白名单。清理后暂停控制台拉取所选范围的名单，可随时恢复。</p>
+          <div class="row u-row-wrap-mt">
+            <select aria-label="QQ联系人缓存范围" data-contact-cache-scope>
+              <option value="all">好友与群聊</option>
+              <option value="contacts">仅好友</option>
+              <option value="groups">仅群聊</option>
+            </select>
+            <button type="button" class="small is-subtle-danger" data-contact-cache-action="clear">清理并暂停同步</button>
+            <button type="button" class="small" data-contact-cache-action="resume">恢复同步</button>
+          </div>
+          <p class="meta" data-contact-cache-status role="status"></p>
+        </div>
+      </details>
+
 
       <div id="obQuotaGuardBanner" class="quota-guard-banner u-mt-10">
         <div class="u-flex-1-min240">
@@ -101,11 +160,11 @@
       </div>
 
       <details class="settings-group u-mt-10">
-        <summary>手动输入群号 / 私聊 QQ 号（拉取不到联系人列表时兜底）</summary>
+        <summary>手动输入白名单 / 黑名单群号与私聊 QQ（拉取不到联系人列表时兜底）</summary>
         <div class="settings-content">
-          <div class="row" style="flex-wrap:wrap;gap:12px">
+          <div class="row" id="obWhitelistManualRow" style="flex-wrap:wrap;gap:12px">
             <div class="u-flex-1-min220">
-              <label for="obAllowGroups">白名单群号（逗号分隔，与下方列表开关实时同步）</label>
+              <label for="obAllowGroups">白名单群号（逗号分隔，白名单模式下与下方列表开关同步）</label>
               <input type="text" id="obAllowGroups" placeholder="如：123456789, 987654321">
             </div>
             <div class="u-flex-1-min220">
@@ -113,8 +172,18 @@
               <input type="text" id="obAllowPrivate" placeholder="如：10001">
             </div>
           </div>
+          <div class="row" id="obBlacklistManualRow" style="flex-wrap:wrap;gap:12px;margin-top:10px">
+            <div class="u-flex-1-min220">
+              <label for="obDenyGroups">黑名单拦截群号（逗号分隔，黑名单模式或强制屏蔽生效）</label>
+              <input type="text" id="obDenyGroups" placeholder="如：111222333">
+            </div>
+            <div class="u-flex-1-min220">
+              <label for="obDenyPrivate">黑名单拦截私聊 QQ（逗号分隔）</label>
+              <input type="text" id="obDenyPrivate" placeholder="如：444555666">
+            </div>
+          </div>
           <div class="row" style="margin-top:10px;gap:10px;align-items:center">
-            <button type="button" class="small primary" id="obSaveWhitelistBtn">保存白名单</button>
+            <button type="button" class="small primary" id="obSaveWhitelistBtn">保存准入设置</button>
             <span class="meta" id="obWhitelistMsg" role="status"></span>
           </div>
         </div>
@@ -147,7 +216,7 @@
       </div>
       <div id="sessionList"><div class="skeleton-list" aria-hidden="true"><div class="skeleton-line is-tall is-full"></div><div class="skeleton-line is-mid"></div><div class="skeleton-line is-short"></div></div></div>
     </section>
-    <section id="section-sessions-v2-tools" data-page="sessions" class="card span-all">
+    <section id="section-sessions-v2-tools" data-page="sessions" class="card span-all" data-dev-only="1">
       <div class="card-head-unified">
         <div>
           <h2>全站工具调用日志与状态维护</h2>

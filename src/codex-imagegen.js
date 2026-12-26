@@ -13,8 +13,50 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { execFile, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { resolveNodeRuntimeExecutable } from './runtime-paths.js';
+
+let _msixCodexCache = { ts: 0, value: '' };
+const MSIX_PROBE_TTL_MS = 5 * 60 * 1000;
+
+function probeWindowsMsixCodexBinary() {
+  const now = Date.now();
+  if (_msixCodexCache.ts > 0 && (now - _msixCodexCache.ts) < MSIX_PROBE_TTL_MS) {
+    if (!_msixCodexCache.value) return '';
+    try {
+      if (fs.existsSync(_msixCodexCache.value) && fs.statSync(_msixCodexCache.value).isFile()) {
+        return _msixCodexCache.value;
+      }
+    } catch {}
+  }
+  let found = '';
+  try {
+    const out = execFileSync(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        '(Get-AppxPackage -Name "OpenAI.Codex*" | Where-Object { $_.Name -notlike "*PrimaryRuntime*" } | Sort-Object Version -Descending | Select-Object -First 1 -ExpandProperty InstallLocation)',
+      ],
+      { encoding: 'utf8', timeout: 3000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] },
+    );
+    const installDir = String(out || '').trim();
+    if (installDir) {
+      for (const rel of [path.join('app', 'resources', 'codex.exe'), path.join('resources', 'codex.exe'), 'codex.exe']) {
+        const cand = path.join(installDir, rel);
+        try {
+          if (fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+            found = cand;
+            break;
+          }
+        } catch {}
+      }
+    }
+  } catch {}
+  _msixCodexCache = { ts: now, value: found };
+  return found;
+}
 
 export function resolveCodexBinary(configuredPath = '', envOverrides = {}) {
   const explicit = String(configuredPath || envOverrides.codexBin || process.env.CODEX_BIN || '').trim();
@@ -41,10 +83,15 @@ export function resolveCodexBinary(configuredPath = '', envOverrides = {}) {
         candidates.push(...entries);
       }
     } catch {}
+    const programFiles = envOverrides.programFiles || process.env.ProgramFiles || 'C:\\Program Files';
     candidates.push(
       path.join(desktopCodexBin, 'codex.exe'),
       path.join(localAppData, 'Programs', 'OpenAI', 'Codex', 'bin', 'codex.exe'),
+      path.join(localAppData, 'Programs', 'nodejs', 'codex.cmd'),
+      path.join(localAppData, 'pnpm', 'codex.cmd'),
+      path.join(programFiles, 'nodejs', 'codex.cmd'),
       path.join(appData, 'npm', 'codex.cmd'),
+      path.join(home, 'scoop', 'shims', 'codex.cmd'),
       path.join(home, '.local', 'bin', 'codex.exe'),
     );
   } else {
@@ -70,6 +117,16 @@ export function resolveCodexBinary(configuredPath = '', envOverrides = {}) {
     try {
       if (fs.existsSync(c) && fs.statSync(c).isFile()) return c;
     } catch {}
+  }
+  // Windows MSIX / Microsoft Store 版 OpenAI.Codex 位于受限的 WindowsApps 目录，通过 Get-AppxPackage 探测 app\resources\codex.exe
+  const allowHostMsixProbe = isWin
+    && process.platform === 'win32'
+    && !envOverrides.skipMsixProbe
+    && envOverrides.homedir === undefined
+    && envOverrides.pathEnv === undefined;
+  if (allowHostMsixProbe) {
+    const msixBin = probeWindowsMsixCodexBinary();
+    if (msixBin) return msixBin;
   }
   return '';
 }
@@ -142,6 +199,13 @@ export function buildSafeImageGenEnvelope({ prompt, refFiles, shape = '1:1 squar
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// 收到 CLI 请求后，即使本地没拿到图片，服务端也可能已出图。
+function unknownCodexResult(reason) {
+  return Object.assign(new Error(`${reason}，生成结果未确认，请勿重复提交。`), {
+    code: 'outcome_unknown', retryable: false,
+  });
+}
+
 /**
  * 调用本机 Codex CLI 生成或按参考图重绘一张 PNG 图片。
  *
@@ -164,7 +228,7 @@ export async function generateImageWithCodex({
 }) {
   const bin = resolveCodexBinary(codexBin);
   if (!bin) {
-    throw new Error('本机未检测到 OpenAI Codex CLI（codex），请改用内置生图子代理 image-generator');
+    throw new Error('本机未检测到 OpenAI Codex CLI（codex），请检查服务账号的 PATH。');
   }
   const cleanPrompt = String(prompt || '').trim();
   if (!cleanPrompt) {
@@ -314,13 +378,8 @@ export async function generateImageWithCodex({
       if (isImageModeration(finalMessage) || isImageModeration(cliTail.replace(fullPrompt, ''))) {
         throw moderationError('Codex');
       }
-      const triggeredImageGen = /image_gen|imagegen/i.test(combinedLog);
-      const sec = Math.round(timeoutMs / 1000);
-      if (timedOut && triggeredImageGen) {
-        throw new Error(`Codex 已触发 image_gen，但云端出图超过 ${sec}s 仍未落盘（可稍后重试或减少参考图数量）`);
-      }
       if (timedOut) {
-        throw new Error(`Codex 在 ${sec}s 内未能触发 image_gen 出图（可能是冷启动/思考耗时过长或云端限流）`);
+        throw unknownCodexResult(`Codex 等待图片超时（${Math.ceil(timeoutMs / 1000)} 秒）`);
       }
       if (/not logged in|unauthorized|refresh token.*failed|authentication required/i.test(combinedLog)) {
         throw new Error('Codex 登录无效，请检查服务器上的 codex login status。');
@@ -331,15 +390,15 @@ export async function generateImageWithCodex({
       if (/please (?:attach|upload|provide).{0,40}image|请.{0,8}(?:上传|提供).{0,8}(?:原图|参考图)/i.test(combinedLog)) {
         throw new Error('Codex 要求提供参考图，请检查原图是否有效。');
       }
-      if (exitCode !== 0) throw new Error('Codex CLI 异常退出，请检查登录、网络和模型可用性。');
-      if (!sessionId) throw new Error('无法识别 Codex 会话编号，未能定位图片。请检查 CLI 版本。');
-      throw new Error('Codex 已结束但没有返回 PNG 图片，请检查当前模型是否支持 image_gen 或调整描述。');
+      if (exitCode !== 0) throw unknownCodexResult('Codex CLI 异常退出');
+      if (!sessionId) throw unknownCodexResult('未能识别 Codex 会话编号');
+      throw unknownCodexResult('Codex 已结束但没有返回 PNG 图片');
     }
 
     const buf = fs.readFileSync(foundPngPath);
     // 校验 PNG 魔数 \x89PNG\r\n\x1a\n
     if (buf.length < 24 || buf[0] !== 0x89 || buf[1] !== 0x50 || buf[2] !== 0x4e || buf[3] !== 0x47) {
-      throw new Error('Codex 产出的文件不是有效的 PNG 图片');
+      throw unknownCodexResult('Codex 返回的 PNG 文件无效');
     }
 
     fs.mkdirSync(outputDir, { recursive: true });

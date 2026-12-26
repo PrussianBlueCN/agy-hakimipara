@@ -127,11 +127,25 @@ export function createMcpRuntimeHttp({
   function getAccess() {
     const c = getConfig();
     const owner = c.ownerQQ != null && String(c.ownerQQ).trim() !== '' ? String(c.ownerQQ).trim() : '';
+    const adminQQs = Array.isArray(c.adminQQs) ? c.adminQQs.map((x) => String(x ?? '').trim()).filter(Boolean) : [];
     const ownerWx = resolveOwnerWechatUidForMcp(c);
     const allowPrivate = (c.allow?.private ?? []).map(String);
     if (owner && !allowPrivate.includes(owner)) allowPrivate.push(owner);
+    for (const adm of adminQQs) {
+      if (!allowPrivate.includes(adm)) allowPrivate.push(adm);
+    }
     if (ownerWx && !allowPrivate.includes(`wechat:private:${ownerWx}`)) allowPrivate.push(`wechat:private:${ownerWx}`);
+    const baseAccessMode = String(c.accessMode ?? '').trim().toLowerCase() === 'blacklist' ? 'blacklist' : 'whitelist';
+    const groupAccessMode = c.groupAccessMode !== undefined
+      ? (String(c.groupAccessMode ?? '').trim().toLowerCase() === 'blacklist' ? 'blacklist' : 'whitelist')
+      : baseAccessMode;
+    const privateAccessMode = c.privateAccessMode !== undefined
+      ? (String(c.privateAccessMode ?? '').trim().toLowerCase() === 'blacklist' ? 'blacklist' : 'whitelist')
+      : baseAccessMode;
     return {
+      accessMode: baseAccessMode,
+      groupAccessMode,
+      privateAccessMode,
       allowGroups: (c.allow?.groups ?? []).map(String),
       allowPrivate,
       denyGroups: (c.deny?.groups ?? []).map(String),
@@ -249,12 +263,14 @@ export function createMcpRuntimeHttp({
             let parsed = null;
             try { parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { parsed = null; }
             const status = response.statusCode || 0;
+            const hint = typeof parsed?.hint === 'string' ? parsed.hint.trim() : '';
+            const withHint = (baseMsg) => (hint && !baseMsg.includes(hint) ? `${baseMsg}（${hint}）` : baseMsg);
             if (status < 200 || status >= 300) {
-              finish(new Error(errorText(parsed?.error, `桥接 API HTTP ${status}`)));
+              finish(new Error(withHint(errorText(parsed?.error, `桥接 API HTTP ${status}`))));
               return;
             }
             if (parsed && typeof parsed === 'object' && parsed.ok === false) {
-              finish(new Error(errorText(parsed.error, '桥接 API 返回 ok:false（未说明原因）')));
+              finish(new Error(withHint(errorText(parsed.error, '桥接 API 返回 ok:false（未说明原因）'))));
               return;
             }
             finish(null, parsed);

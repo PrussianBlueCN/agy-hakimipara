@@ -14,7 +14,14 @@
                 <span class="ov-stat-chip" id="ovStatFfmpegChip" title="FFmpeg 动图抽帧与音频转码依赖状态"><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M3 9h18M3 15h18M8 4v16M16 4v16"/></svg>动图 <strong id="ovStatFfmpeg">检测中</strong></span>
               </div>
             </div>
-            <button type="button" class="small" data-view="live">进入实时围观 →</button>
+            <div class="ov-head-actions">
+              <div class="v2-main-tabs ov-silent-seg" id="ovSilentSeg" role="tablist" aria-label="接话与静默模式" title="静默时群友消息不投递 agent，仅管理员可对话">
+                <button type="button" class="v2-main-tab is-active" role="tab" aria-selected="true" data-silent-mode="active">正常接话</button>
+                <button type="button" class="v2-main-tab" role="tab" aria-selected="false" data-silent-mode="silent">静默模式</button>
+                <input type="checkbox" id="silentToggle" hidden aria-hidden="true">
+              </div>
+              <button type="button" class="small" data-view="live">进入实时围观 →</button>
+            </div>
           </div>
           <div id="ovFfmpegNotice" class="meta lg-inset-box u-mb-8" style="padding:8px 12px" hidden></div>
           <div class="ov-live-list">
@@ -35,14 +42,6 @@
               </div>
               <div class="ov-tile-main"><i class="ov-dot is-idle" id="ovPresetDot"></i><span class="ov-tile-val" id="ovPresetName">—</span><span class="ov-tile-state" id="ovPresetTools">工具 —</span></div>
               <div class="ov-tile-sub">
-                <div class="ov-flag-row" id="ovPresetSub" hidden>
-                  <span class="ov-flag" id="ovFlagSticker">表情包</span>
-                  <span class="ov-flag" id="ovFlagKaomoji">颜文字</span>
-                  <span class="ov-flag" id="ovFlagTts">语音</span>
-                  <span class="ov-flag" id="ovFlagProactive">冒泡</span>
-                  <span class="ov-flag" id="ovFlagSlang">黑话</span>
-                  <span class="ov-flag" id="ovFlagWait">蹲守</span>
-                </div>
                 <div class="ov-quota-row">
                   <span class="ov-preset-summary" id="ovPresetSummary">—</span>
                   <span class="ov-quota-sep" aria-hidden="true">·</span>
@@ -79,7 +78,7 @@
                   <span class="ov-ch-lead"><i class="ov-dot is-idle" id="ovChDouyinDot"></i><span>抖音</span></span>
                   <span class="ov-ch-detail" id="ovChDouyinDetail">—</span>
                 </button>
-                <button type="button" class="ov-ch-row" id="ovChWechatChip" data-view="onboarding" data-target="section-onboarding-wechat-dual" title="点击前往微信并发通道接入">
+                <button type="button" class="ov-ch-row" id="ovChWechatChip" data-view="wechat" title="点击前往微信接入">
                   <span class="ov-ch-lead"><i class="ov-dot is-idle" id="ovChWechatDot"></i><span>微信</span></span>
                   <span class="ov-ch-detail" id="ovChWechatDetail">—</span>
                 </button>
@@ -90,7 +89,7 @@
               </div>
             </div>
           </div>
-          <details id="ovClientLsSpeedupDrawer" class="lg-inset-box u-mt-8">
+          <details id="ovClientLsSpeedupDrawer" class="lg-inset-box u-mt-8" data-dev-only="1">
             <summary class="ov-cls-summary">
               <span class="ov-cls-title"><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4 14h7l-1 8 9-12h-7l1-8z"/></svg>极速链路</span>
               <span class="ov-cls-status" id="ovClsBadge">待采样</span>
@@ -167,9 +166,10 @@
                     <span>排队加速语音转写</span>
                   </label>
                 </div>
-                <div style="display:flex;align-items:center;gap:6px">
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
                   <button type="button" class="small" id="btnOvClsPing"><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4 14h7l-1 8 9-12h-7l1-8z"/></svg>测速 LS RPC</button>
                   <button type="button" class="small" id="btnOvClsRefreshMcp"><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>热刷极速 MCP</button>
+                  <button type="button" class="small" id="btnOvClsCleanupArchived" title="仅按本插件登记表清理已归档闲置的猫猫/辅助会话，绝不触碰活跃会话与你的个人对话"><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/></svg>清理旧归档会话</button>
                 </div>
               </div>
               <p class="meta" id="ovClsCompactHelp"><span id="ovClsCompactStatus"></span>QQ 续聊时，只为不依赖上文的简单问句精简旧话题、其他群聊等背景。保留本轮消息、发言人、未读和已选的近期消息及规则。涉及记忆、工具、引用或附件时按原方式处理。</p>
@@ -194,6 +194,7 @@
               <details>
                 <summary id="ovChainSummary" style="cursor:pointer">全链路耗时 · 待采样</summary>
                 <p class="meta" id="ovChainCounts"></p>
+                <p class="meta" id="ovReplyTrend"></p>
                 <details>
                   <summary style="cursor:pointer">续聊缓存与首条回复耗时</summary>
                   <p class="meta">按上轮结束至本轮执行的间隔、首步缓存读取量分组。仅统计有完整确认的普通续聊，单位为毫秒。样本少时不宜比较 P95。</p>
@@ -218,11 +219,103 @@
             </div>
           </details>
         </section>
+        <section id="section-overview-capabilities" data-page="overview" class="card span-all">
+          <div class="ov-cap-head">
+            <div class="ov-cap-title-wrap">
+              <h2 class="u-m-0">核心能力</h2>
+              <span class="meta u-m-0">常用功能一键开关与直达配置</span>
+            </div>
+            <button type="button" class="small" data-view="social-v2">全部模式设置 →</button>
+          </div>
+          <div class="ov-cap-grid" id="ovCapabilitiesGrid">
+            <div class="ov-cap-row" data-cap="sticker">
+              <div class="ov-cap-info">
+                <span class="ov-cap-name">表情包</span>
+                <span class="ov-cap-sub" id="ovCapSubSticker">读取中…</span>
+              </div>
+              <div class="ov-cap-ctrl">
+                <button type="button" class="ov-cap-link" data-view="persona" title="前往管理表情包库">配置 →</button>
+                <label class="v2-switch" title="切换表情包开关"><input type="checkbox" role="switch" id="ovCapToggleSticker" aria-label="表情包开关"><span></span></label>
+              </div>
+            </div>
+            <div class="ov-cap-row" data-cap="kaomoji">
+              <div class="ov-cap-info">
+                <span class="ov-cap-name">颜文字</span>
+                <span class="ov-cap-sub" id="ovCapSubKaomoji">读取中…</span>
+              </div>
+              <div class="ov-cap-ctrl">
+                <button type="button" class="ov-cap-link" data-view="persona" title="前往配置颜文字">配置 →</button>
+                <label class="v2-switch" title="切换颜文字开关"><input type="checkbox" role="switch" id="ovCapToggleKaomoji" aria-label="颜文字开关"><span></span></label>
+              </div>
+            </div>
+            <div class="ov-cap-row" data-cap="tts">
+              <div class="ov-cap-info">
+                <span class="ov-cap-name">语音合成 (TTS)</span>
+                <span class="ov-cap-sub" id="ovCapSubTts">读取中…</span>
+              </div>
+              <div class="ov-cap-ctrl">
+                <button type="button" class="ov-cap-link" data-view="persona" data-target="section-voice-tts" title="前往配置声线与自主发语音">配置 →</button>
+                <label class="v2-switch" title="切换语音合成开关"><input type="checkbox" role="switch" id="ovCapToggleTts" aria-label="语音合成开关"><span></span></label>
+              </div>
+            </div>
+            <div class="ov-cap-row" data-cap="proactive">
+              <div class="ov-cap-info">
+                <span class="ov-cap-name">群聊冒泡</span>
+                <span class="ov-cap-sub" id="ovCapSubProactive">读取中…</span>
+              </div>
+              <div class="ov-cap-ctrl">
+                <button type="button" class="ov-cap-link" data-view="social-v2" data-target="v2GroupProactivePage" title="前往配置群聊主动冒泡">配置 →</button>
+                <label class="v2-switch" title="切换群聊冒泡开关"><input type="checkbox" role="switch" id="ovCapToggleProactive" aria-label="群聊冒泡开关"><span></span></label>
+              </div>
+            </div>
+            <div class="ov-cap-row" data-cap="proactiveOwner">
+              <div class="ov-cap-info">
+                <span class="ov-cap-name">私聊主动搭话</span>
+                <span class="ov-cap-sub" id="ovCapSubProactiveOwner">读取中…</span>
+              </div>
+              <div class="ov-cap-ctrl">
+                <button type="button" class="ov-cap-link" data-view="social-v2" data-target="v2OwnerProactivePage" title="前往配置私聊主动搭话">配置 →</button>
+                <label class="v2-switch" title="切换私聊主动搭话开关"><input type="checkbox" role="switch" id="ovCapToggleProactiveOwner" aria-label="私聊主动搭话开关"><span></span></label>
+              </div>
+            </div>
+            <div class="ov-cap-row" data-cap="slang">
+              <div class="ov-cap-info">
+                <span class="ov-cap-name">黑话学习</span>
+                <span class="ov-cap-sub" id="ovCapSubSlang">读取中…</span>
+              </div>
+              <div class="ov-cap-ctrl">
+                <button type="button" class="ov-cap-link" data-view="slang" title="前往审核与配置黑话词库">配置 →</button>
+                <label class="v2-switch" title="切换黑话自动学习"><input type="checkbox" role="switch" id="ovCapToggleSlang" aria-label="黑话学习开关"><span></span></label>
+              </div>
+            </div>
+            <div class="ov-cap-row" data-cap="factCheck">
+              <div class="ov-cap-info">
+                <span class="ov-cap-name">基米求真</span>
+                <span class="ov-cap-sub" id="ovCapSubFactCheck">读取中…</span>
+              </div>
+              <div class="ov-cap-ctrl">
+                <button type="button" class="ov-cap-link" data-view="social-v2" data-target="section-v2-factcheck" title="前往配置基米求真">配置 →</button>
+                <label class="v2-switch" title="切换基米求真开关"><input type="checkbox" role="switch" id="ovCapToggleFactCheck" aria-label="基米求真开关"><span></span></label>
+              </div>
+            </div>
+            <div class="ov-cap-row" data-cap="burst">
+              <div class="ov-cap-info">
+                <span class="ov-cap-name">多条连发</span>
+                <span class="ov-cap-sub" id="ovCapSubBurst">读取中…</span>
+              </div>
+              <div class="ov-cap-ctrl">
+                <button type="button" class="ov-cap-link" data-view="social-v2" data-target="v2FeatureHub" title="前往配置分条发送">配置 →</button>
+                <label class="v2-switch" title="切换多条连发开关"><input type="checkbox" role="switch" id="ovCapToggleBurst" aria-label="多条连发开关"><span></span></label>
+              </div>
+            </div>
+          </div>
+        </section>
         <div class="page-jump-nav v2-main-tabs span-all" id="opsJumpNav" data-page="operations" role="tablist" aria-label="调试与运维快速定位">
           <button type="button" class="v2-main-tab is-active" data-jump-target="section-doctor" role="tab" aria-selected="true"><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l2.5-6 5 12 2.5-6H21"/></svg>环境体检</button>
-          <button type="button" class="v2-main-tab" data-jump-target="section-test-send" role="tab" aria-selected="false"><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>测试发送</button>
+          <button type="button" class="v2-main-tab" data-jump-target="section-test-send" data-dev-only="1" role="tab" aria-selected="false"><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>测试发送</button>
           <button type="button" class="v2-main-tab" data-jump-target="section-maintenance" role="tab" aria-selected="false"><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>桥接控制</button>
           <button type="button" class="v2-main-tab" data-jump-target="section-extensions" role="tab" aria-selected="false"><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="3.5" width="7" height="7" rx="1.6"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.6"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.6"/><path d="M17 14v6M14 17h6"/></svg>扩展插件</button>
+          <button type="button" class="v2-main-tab" data-jump-target="section-sidebar-customizer" role="tab" aria-selected="false"><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>自定义侧栏</button>
         </div>
         <section id="section-doctor" data-page="operations" class="card span-all">
           <div class="wake-monitor-head u-mb-6">
@@ -246,6 +339,5 @@
           <button type="button" class="v2-main-tab is-active" data-jump-target="section-onboarding-status" role="tab" aria-selected="true"><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4 14h7l-1 8 9-12h-7l1-8z"/></svg>接入状态</button>
           <button type="button" class="v2-main-tab" data-jump-target="section-onboarding-step2" role="tab" aria-selected="false"><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3v5M15 3v5"/><path d="M6 8h12v3.5a6 6 0 0 1-12 0Z"/><path d="M12 17.5V21"/></svg>连接 QQ</button>
           <button type="button" class="v2-main-tab" data-jump-target="section-onboarding-launcher" role="tab" aria-selected="false"><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="m8 10 3 2.5L8 15M13 15h3"/></svg>后台拉起</button>
-          <button type="button" class="v2-main-tab" data-jump-target="section-onboarding-wechat-dual" role="tab" aria-selected="false"><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 14.5a2 2 0 0 1-2 2H8l-5 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>微信通道</button>
           <button type="button" class="v2-main-tab" data-jump-target="section-onboarding-checklist" role="tab" aria-selected="false"><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="m8.5 12.3 2.4 2.4 4.8-5"/></svg>检查清单</button>
         </div>

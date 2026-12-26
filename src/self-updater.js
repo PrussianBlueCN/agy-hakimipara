@@ -16,12 +16,100 @@ import crypto from 'node:crypto';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { CODE_ROOT } from './runtime-paths.js';
 import { applySystemProxyToEnv, proxyAwareFetch } from './system-proxy.js';
+import {
+  ITEMS_TO_SYNC as MANIFEST_ITEMS_TO_SYNC,
+  MINIMAL_CORE_VERIFY_FILES,
+  REQUIRED_RUNTIME_FILES,
+  verifyPluginRuntimeFiles,
+} from './install-manifest.js';
 
 export const DEFAULT_GITHUB_REPO = 'LeisureLake/agy-hakimipara';
 export const DEFAULT_BRANCH = 'main';
 export const DEFAULT_BETA_BRANCH = 'beta';
 export const UPDATE_CHANNELS = ['stable', 'beta'];
 export const INSTALL_META_FILE = '.install-meta.json';
+export const SELF_UPDATE_LOCK_FILE = '.self-update.lock';
+const SELF_UPDATE_LOCK_STALE_MS = 5 * 60_000;
+
+function isPidAliveBestEffort(pid) {
+  const n = Number(pid);
+  if (!Number.isInteger(n) || n <= 0) return false;
+  try {
+    process.kill(n, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+function isValidGithubRepoSlug(slug = '') {
+  const s = String(slug ?? '').trim();
+  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(s)) return false;
+  const [owner, name] = s.split('/');
+  if (!owner || !name || owner === '.' || owner === '..' || name === '.' || name === '..') return false;
+  return true;
+}
+
+function createRelativeSyncFilter(baseRoot) {
+  const resolvedBase = path.resolve(baseRoot);
+  return (p) => {
+    const strP = String(p || '');
+    if (strP.endsWith('.tmp') || strP.endsWith('.bak')) return false;
+    const rel = path.relative(resolvedBase, path.resolve(strP));
+    if (!rel || rel.startsWith('..')) return true;
+    return !rel.split(/[\\/]+/).includes('node_modules');
+  };
+}
+
+export function acquireSelfUpdateLock(dstDir, meta = {}) {
+  if (!dstDir) return '';
+  fs.mkdirSync(dstDir, { recursive: true });
+  const lockPath = path.join(dstDir, SELF_UPDATE_LOCK_FILE);
+  const payloadStr = `${JSON.stringify({
+    pid: process.pid,
+    startedAt: Date.now(),
+    version: String(meta?.version || ''),
+    commitSha: String(meta?.commitSha || ''),
+  })}\n`;
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      fs.writeFileSync(lockPath, payloadStr, { encoding: 'utf8', flag: 'wx' });
+      return lockPath;
+    } catch (err) {
+      if (err?.code !== 'EEXIST') {
+        throw new Error(`无法创建热更新排他锁 (${lockPath}): ${err?.message ?? err}`);
+      }
+      try {
+        const prev = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+        const ageMs = Date.now() - Number(prev?.startedAt || 0);
+        if (ageMs < SELF_UPDATE_LOCK_STALE_MS && prev?.pid && prev.pid !== process.pid && isPidAliveBestEffort(prev.pid)) {
+          throw new Error(`检测到另一进程 (PID ${prev.pid}) 正在执行热更新，请稍后再试。`);
+        }
+      } catch (parseOrBusyErr) {
+        if (/正在执行热更新/.test(String(parseOrBusyErr?.message || ''))) throw parseOrBusyErr;
+      }
+      try {
+        fs.rmSync(lockPath, { force: true });
+      } catch (rmErr) {
+        throw new Error(`无法清理过期热更新锁 (${lockPath}): ${rmErr?.message ?? rmErr}`);
+      }
+    }
+  }
+  throw new Error(`检测到并发热更新锁竞争 (${lockPath})，请稍后再试。`);
+}
+
+export function releaseSelfUpdateLock(dstDir) {
+  if (!dstDir) return;
+  const lockPath = path.join(dstDir, SELF_UPDATE_LOCK_FILE);
+  try {
+    if (fs.existsSync(lockPath)) {
+      const cur = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+      if (cur?.pid && Number(cur.pid) !== process.pid) return;
+    }
+  } catch {}
+  try { fs.rmSync(lockPath, { force: true }); } catch {}
+}
 
 /** 校验合法且安全的 Git 分支名（拦截命令选项注入、路径穿越与空控制符） */
 export function isSafeGitBranchName(branch = '') {
@@ -65,7 +153,7 @@ export function normalizeUpdaterConfig(raw = {}) {
   const rawBranch = String(obj.branch ?? '').trim();
   const rawBetaBranch = String(obj.betaBranch ?? '').trim();
   const cleanRepo = String(obj.repo ?? '').trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$/i, '').replace(/^\/+|\/+$/g, '');
-  const repo = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(cleanRepo) ? cleanRepo : '';
+  const repo = isValidGithubRepoSlug(cleanRepo) ? cleanRepo : '';
 
   let channel = 'stable';
   let branch = isSafeGitBranchName(rawBranch) ? rawBranch : DEFAULT_BRANCH;
@@ -179,8 +267,7 @@ export function compareVersions(a = '2.0.0', b = '2.0.0') {
   return 0;
 }
 
-const ITEMS_TO_SYNC = [
-  'package.json',
+export const ITEMS_TO_SYNC = [
   'mcp_config.json',
   'hooks.json',
   'LICENSE',
@@ -200,39 +287,19 @@ const ITEMS_TO_SYNC = [
   'sidecars',
   'skills',
   'src',
+  'package-lock.json',
+  // 将触发指纹变更的清单文件放在最后写入，避免外部巡检在代码同步半途中误判版本变更并强杀桥接（Issue #85）
+  'package.json',
   'plugin.json',
 ];
 
-const REQUIRED_VERIFY_FILES = [
-  ['src', 'bridge.js'],
-  ['src', 'self-updater.js'],
-  ['src', 'bili-client.js'],
-  ['src', 'bili-qr.js'],
-  ['src', 'shared-memory.js'],
-  ['src', 'bm25-search.js'],
-  ['src', 'qq-card-parser.js'],
-  ['src', 'generic-adapter.js'],
-  ['src', 'group-enhancements.js'],
-  ['src', 'bot-permissions.js'],
-  ['src', 'silence-judge.js'],
-  ['src', 'memory-sqlite.js'],
-  ['src', 'codex-imagegen.js'],
-  ['src', 'mcp-onebot-safe.js'],
-  ['src', 'mcp-console-app.js'],
-  ['desktop', 'main.mjs'],
-  ['sidecars', 'cat_studio', 'main.mjs'],
-  ['sidecars', 'pet', 'main.mjs'],
-  ['public', 'console.html'],
-  ['public', 'views', 'core.js'],
-  ['public', 'views', 'router.js'],
-  ['public', 'views', 'memory.js'],
-  ['public', 'views', 'liquid-glass.js'],
-];
+export const REQUIRED_VERIFY_FILES = REQUIRED_RUNTIME_FILES;
+export { MANIFEST_ITEMS_TO_SYNC, MINIMAL_CORE_VERIFY_FILES };
 
 /** 从 package.json 或显式配置解析 owner/repo */
 export function resolveRepoSlug(codeRoot = CODE_ROOT, explicitRepo = '') {
   const cleanExplicit = String(explicitRepo || '').trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$/i, '').replace(/^\/+|\/+$/g, '');
-  if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(cleanExplicit)) return cleanExplicit;
+  if (isValidGithubRepoSlug(cleanExplicit)) return cleanExplicit;
 
   try {
     const pkg = JSON.parse(fs.readFileSync(path.join(codeRoot, 'package.json'), 'utf8'));
@@ -654,24 +721,34 @@ function assertSufficientDiskSpace(targetDir, minFreeMb = 150) {
   }
 }
 
-function verifyStagingIntegrity(stagingDir) {
-  for (const segs of REQUIRED_VERIFY_FILES) {
-    const f = path.join(stagingDir, ...segs);
-    // 兼容远端早期分支或离线模拟更新测试目录尚无新增模块时的回退校验：核心至少 bridge.js / console.html 必须非空
-    if (segs[1] === 'views') continue;
-    if (segs[0] === 'desktop' || (segs[0] === 'sidecars' && segs[1] === 'pet')) continue;
-    if (['self-updater.js', 'bili-client.js', 'bili-qr.js', 'shared-memory.js', 'bm25-search.js', 'qq-card-parser.js', 'generic-adapter.js', 'group-enhancements.js', 'bot-permissions.js', 'silence-judge.js', 'memory-sqlite.js'].includes(segs[1])) continue;
-    if (!fs.existsSync(f) || fs.statSync(f).size === 0) {
-      throw new Error(`下载的更新包不完整：缺失或空文件 ${segs.join('/')}`);
-    }
-  }
+export function verifyStagingIntegrity(stagingDir) {
+  let stagingVer = '0.0.0';
+  try {
+    const rawPkg = JSON.parse(fs.readFileSync(path.join(stagingDir, 'package.json'), 'utf8'));
+    stagingVer = String(rawPkg?.version || '0.0.0');
+  } catch {}
+  // v4.5.0+ 正式/Beta 完整包（或包含 public/partials 模块化骨架的目录）执行全量 120+ 运行期模块严格校验；
+  // 早期版本号（如离线回滚单测构建的 1.x / 2.x / 3.x 最小虚拟目录）回退校验最小核心入口集合。
+  const requireFull = compareVersions(stagingVer, '4.5.0') >= 0
+    || fs.existsSync(path.join(stagingDir, 'public', 'partials'));
+  verifyPluginRuntimeFiles(stagingDir, {
+    requireFull,
+    includeDeps: false,
+    errorPrefix: '下载的更新包不完整',
+  });
 }
 
 export function sameDependencies(oldPkgPath, newPkgPath) {
   try {
     const a = JSON.parse(fs.readFileSync(oldPkgPath, 'utf8'))?.dependencies || {};
     const b = JSON.parse(fs.readFileSync(newPkgPath, 'utf8'))?.dependencies || {};
-    return JSON.stringify(a) === JSON.stringify(b);
+    const keysA = Object.keys(a).sort();
+    const keysB = Object.keys(b).sort();
+    if (keysA.length !== keysB.length) return false;
+    for (let i = 0; i < keysA.length; i += 1) {
+      if (keysA[i] !== keysB[i] || String(a[keysA[i]]) !== String(b[keysB[i]])) return false;
+    }
+    return true;
   } catch {
     return false;
   }
@@ -762,8 +839,10 @@ export function extractTarGzBufferSync(gzBuf, destDir, { stripComponents = 1 } =
     }
 
     const dataStart = offset;
-    const dataEnd = Math.min(tarBuf.length, dataStart + size);
-    const body = tarBuf.subarray(dataStart, dataEnd);
+    if (dataStart + size > tarBuf.length) {
+      throw new Error(`更新包归档不完整或已被截断 (offset=${dataStart}, size=${size}, total=${tarBuf.length})`);
+    }
+    const body = tarBuf.subarray(dataStart, dataStart + size);
     const paddedBytes = Math.ceil(size / 512) * 512;
     offset += paddedBytes;
 
@@ -1371,7 +1450,7 @@ async function tryIncrementalPatchToStaging({
     }
 
     fs.mkdirSync(incStagingDir, { recursive: true });
-    const copyFilter = (p) => !p.includes('node_modules') && !p.endsWith('.tmp') && !p.endsWith('.bak');
+    const copyFilter = createRelativeSyncFilter(baseDir);
     for (const rel of ITEMS_TO_SYNC) {
       const srcItem = path.join(baseDir, rel);
       if (!fs.existsSync(srcItem)) continue;
@@ -1728,15 +1807,26 @@ export async function performOnlineUpdate({
   }
 
   emit('prepare', 8, '校验磁盘空间与本地版本…');
-  assertSufficientDiskSpace(path.dirname(dstDir), 150);
+  const dstParentDir = path.dirname(dstDir);
+  assertSufficientDiskSpace(dstParentDir, 150);
+  if (path.parse(os.tmpdir()).root.toLowerCase() !== path.parse(dstParentDir).root.toLowerCase()) {
+    assertSufficientDiskSpace(os.tmpdir(), 150);
+  }
 
   const localBefore = getLocalVersionInfo(dstDir, { force: true });
   const slug = resolveRepoSlug(codeRoot, repo || localBefore.repo);
   let remoteInfo = null;
 
-  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'hakimipara-online-update-'));
+  let tmpBase = '';
+  try {
+    fs.mkdirSync(dstParentDir, { recursive: true });
+    tmpBase = fs.mkdtempSync(path.join(dstParentDir, '.hakimipara-online-update-'));
+  } catch {
+    tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'hakimipara-online-update-'));
+  }
   let stagingDir = path.join(tmpBase, 'staging-mock');
   let keepRollbackMaterial = false;
+  let selfUpdateLockPath = '';
 
   try {
     let method = 'local-mock';
@@ -1833,11 +1923,16 @@ export async function performOnlineUpdate({
       createdDirs: [],
       skippedProtected: [],
     };
-    const syncFilter = (p) => !p.includes('node_modules') && !p.endsWith('.tmp') && !p.endsWith('.bak');
+    const syncFilter = createRelativeSyncFilter(stagingDir);
+    const dstCleanFilter = createRelativeSyncFilter(dstDir);
 
     const dstMods = path.join(dstDir, 'node_modules');
     const backupMods = path.join(dstDir, `.node_modules.rollback-${process.pid}-${Date.now()}`);
     let movedOldModsToBackup = false;
+    selfUpdateLockPath = acquireSelfUpdateLock(dstDir, {
+      version: remoteInfo?.version || '',
+      commitSha: remoteInfo?.commitSha || '',
+    });
 
     try {
       for (let idx = 0; idx < ITEMS_TO_SYNC.length; idx += 1) {
@@ -1884,7 +1979,7 @@ export async function performOnlineUpdate({
           recordProtectedSkip(tracker, rmRel, { path: dstItem, reason: 'symlink_or_junction' }, 'sync');
           continue;
         }
-        if (st.isFile() && syncFilter(dstItem)) {
+        if (st.isFile() && dstCleanFilter(dstItem)) {
           const bakPath = path.join(rollbackDir, rmRel);
           fs.mkdirSync(path.dirname(bakPath), { recursive: true });
           fs.copyFileSync(dstItem, bakPath);
@@ -2077,6 +2172,9 @@ export async function performOnlineUpdate({
       skippedProtected: [...tracker.skippedProtected],
     };
   } finally {
+    if (selfUpdateLockPath) {
+      releaseSelfUpdateLock(dstDir);
+    }
     if (!keepRollbackMaterial) {
       try { fs.rmSync(tmpBase, { recursive: true, force: true }); } catch {}
     }
@@ -2128,7 +2226,15 @@ export async function refreshConsoleMcpServer({
       { serverName: CONSOLE_MCP_SERVER_NAME },
       timeoutMs,
     );
-    log?.(`[updater] 已通知客户端宿主刷新 ${CONSOLE_MCP_SERVER_NAME} MCP 服务句柄`);
+    try {
+      await callClientLsRpc(
+        ep,
+        'exa.language_server_pb.LanguageServerService/RefreshMcpServers',
+        { serverName: 'agy-hakimipara_onebot' },
+        timeoutMs,
+      );
+    } catch {}
+    log?.(`[updater] 已通知客户端宿主刷新 ${CONSOLE_MCP_SERVER_NAME} 与 agy-hakimipara_onebot MCP 服务句柄`);
     return { ok: true, refreshed: true, serverName: CONSOLE_MCP_SERVER_NAME };
   } catch (err) {
     log?.(`[updater] 刷新 ${CONSOLE_MCP_SERVER_NAME} 警告（已忽略）: ${err?.message ?? err}`);

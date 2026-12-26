@@ -30,6 +30,7 @@
 // 依赖：只用 node 内置 + voice-core 的 resolveFfmpeg（ffmpeg 定位的唯一实现）。
 // 子进程一律 `stdio: 'ignore'` + 写文件：受限沙箱里 pipe 会 EPERM（见 voice-core.js 开头的说明）。
 
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -242,9 +243,80 @@ export function sniffImage(buf) {
  * @param bytes 原始字节数
  * @param limits 归一化上限
  */
+export const LONG_IMAGE_DEFAULTS = Object.freeze({
+  aspectThreshold: 3.0,
+  minLongEdge: 1600,
+  maxSlices: 24,
+});
+
+/**
+ * 超长图（聊天记录/网页长截图/横向长卷）智能切片规划：
+ * 当长宽比 > 3.0 且长边 > 1600px 时，按短边比例计算单段跨度并保留 80~120px 重叠区防止截断文字行。
+ */
+export function computeLongImageSlicePlan(width, height, opts = {}) {
+  const w = Math.round(Number(width) || 0);
+  const h = Math.round(Number(height) || 0);
+  if (!(w > 0 && h > 0)) return null;
+  const shortEdge = Math.min(w, h);
+  const longEdge = Math.max(w, h);
+  const aspectThreshold = Number(opts.aspectThreshold) > 1.5 ? Number(opts.aspectThreshold) : LONG_IMAGE_DEFAULTS.aspectThreshold;
+  const minLongEdge = Number(opts.minLongEdge) > 400 ? Math.round(Number(opts.minLongEdge)) : LONG_IMAGE_DEFAULTS.minLongEdge;
+  const maxSlices = clampInt(opts.maxSlices, 2, 40, LONG_IMAGE_DEFAULTS.maxSlices);
+  const rawRatio = longEdge / shortEdge;
+  if (rawRatio <= aspectThreshold || longEdge <= minLongEdge) return null;
+
+  const axis = h >= w ? 'vertical' : 'horizontal';
+  const aspectRatio = Number(rawRatio.toFixed(2));
+  const overlapPx = Math.min(
+    Math.max(16, Math.floor(longEdge / 6)),
+    Math.round(Math.max(80, Math.min(120, shortEdge * 0.14))),
+  );
+  let span = Math.round(Math.max(1152, Math.min(2200, shortEdge * 1.9)));
+  if (span >= longEdge) return null;
+  const minSpanForCap = Math.ceil((longEdge + (maxSlices - 1) * overlapPx) / maxSlices);
+  if (minSpanForCap > span) span = minSpanForCap;
+  const stride = Math.max(128, span - overlapPx);
+
+  const slices = [];
+  let start = 0;
+  while (start < longEdge && slices.length < maxSlices) {
+    let end = Math.min(longEdge, start + span);
+    // 若剩余尾巴不足 overlapPx * 1.5 或已达最后一段上限，直接并入当前末段避免产生窄碎条
+    if (longEdge - end > 0 && (longEdge - end <= Math.round(overlapPx * 1.5) || slices.length === maxSlices - 1)) {
+      end = longEdge;
+    }
+    const segLen = end - start;
+    slices.push({
+      sliceIndex: slices.length + 1,
+      startPx: start,
+      endPx: end,
+      cropX: axis === 'horizontal' ? start : 0,
+      cropY: axis === 'vertical' ? start : 0,
+      cropW: axis === 'horizontal' ? segLen : w,
+      cropH: axis === 'vertical' ? segLen : h,
+    });
+    if (end >= longEdge) break;
+    start = end - overlapPx;
+  }
+  if (slices.length <= 1) return null;
+  return {
+    isLongImage: true,
+    axis,
+    width: w,
+    height: h,
+    shortEdge,
+    longEdge,
+    aspectRatio,
+    overlapPx,
+    sliceSpanPx: span,
+    sliceCount: slices.length,
+    slices,
+  };
+}
+
 export function planNormalization(info, bytes, limits = {}) {
-  const maxBytes = clampInt(limits.maxModelBytes, 64 * 1024, HARD_MAX_MODEL_BYTES, MEDIA_DEFAULTS.maxModelBytes);
-  const maxLongEdge = clampInt(limits.maxLongEdge, 256, 2048, MEDIA_DEFAULTS.maxLongEdge);
+  const maxBytes = clampInt(limits.maxModelBytes, 16 * 1024, HARD_MAX_MODEL_BYTES, MEDIA_DEFAULTS.maxModelBytes);
+  const maxLongEdge = clampInt(limits.maxLongEdge, 192, 2048, MEDIA_DEFAULTS.maxLongEdge);
   if (!info) {
     // 认不出的格式：能放就放（下游 mimeFromBuffer 会兜底），太大就拒绝——绝不硬塞。
     return bytes > maxBytes ? { action: 'reject', reason: `未知图片格式且 ${bytes} 字节超过上限` } : null;
@@ -350,6 +422,135 @@ function downscaleRgba(src, srcW, srcH, dstW, dstH) {
     }
   }
   return dst;
+}
+
+function paethPredictor(a, b, c) {
+  const p = a + b - c;
+  const pa = Math.abs(p - a);
+  const pb = Math.abs(p - b);
+  const pc = Math.abs(p - c);
+  if (pa <= pb && pa <= pc) return a;
+  if (pb <= pc) return b;
+  return c;
+}
+
+/**
+ * 纯内存零依赖 PNG (8-bit RGB/RGBA/Grayscale/Palette) 解码与降采样（无 ffmpeg 环境多图防溢出兜底）。
+ */
+export function shrinkPngInPureNode(buf, { maxLongEdge = 640, maxBytes = 64 * 1024, cropRect = null } = {}) {
+  if (!Buffer.isBuffer(buf) || buf.length < 33) return null;
+  if (!(buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47)) return null;
+  let width = 0;
+  let height = 0;
+  let bitDepth = 0;
+  let colorType = 0;
+  let interlace = 0;
+  let plte = null;
+  let trns = null;
+  const idats = [];
+  let pos = 8;
+  while (pos + 8 <= buf.length) {
+    const len = buf.readUInt32BE(pos);
+    const type = buf.toString('ascii', pos + 4, pos + 8);
+    const dataStart = pos + 8;
+    const dataEnd = dataStart + len;
+    if (dataEnd + 4 > buf.length) break;
+    const chunk = buf.subarray(dataStart, dataEnd);
+    if (type === 'IHDR' && len >= 13) {
+      width = chunk.readUInt32BE(0);
+      height = chunk.readUInt32BE(4);
+      bitDepth = chunk[8];
+      colorType = chunk[9];
+      interlace = chunk[12];
+    } else if (type === 'PLTE') {
+      plte = chunk;
+    } else if (type === 'tRNS') {
+      trns = chunk;
+    } else if (type === 'IDAT') {
+      idats.push(chunk);
+    } else if (type === 'IEND') {
+      break;
+    }
+    pos = dataEnd + 4;
+  }
+  if (!width || !height || bitDepth !== 8 || interlace !== 0 || !idats.length) return null;
+  if (width * height > 32_000_000) return null;
+  const bpp = colorType === 6 ? 4 : (colorType === 2 ? 3 : (colorType === 4 ? 2 : (colorType === 0 || colorType === 3 ? 1 : 0)));
+  if (!bpp || (colorType === 3 && !plte)) return null;
+  const cx = cropRect ? Math.max(0, Math.min(width - 1, Math.round(Number(cropRect.cropX) || 0))) : 0;
+  const cy = cropRect ? Math.max(0, Math.min(height - 1, Math.round(Number(cropRect.cropY) || 0))) : 0;
+  const cw = cropRect ? Math.max(1, Math.min(width - cx, Math.round(Number(cropRect.cropW) || width))) : width;
+  const ch = cropRect ? Math.max(1, Math.min(height - cy, Math.round(Number(cropRect.cropH) || height))) : height;
+  const reconRows = cy + ch;
+  let inflated;
+  try {
+    inflated = zlib.inflateSync(Buffer.concat(idats), { maxOutputLength: 96 * 1024 * 1024 });
+  } catch {
+    return null;
+  }
+  const stride = width * bpp;
+  if (inflated.length < reconRows * (stride + 1)) return null;
+  let prevRow = Buffer.alloc(stride);
+  let currRow = Buffer.alloc(stride);
+  const rgba = Buffer.allocUnsafe(cw * ch * 4);
+  for (let y = 0; y < reconRows; y += 1) {
+    const srcOff = y * (stride + 1);
+    const filter = inflated[srcOff];
+    for (let x = 0; x < stride; x += 1) {
+      const rawByte = inflated[srcOff + 1 + x];
+      const left = x >= bpp ? currRow[x - bpp] : 0;
+      const up = y > 0 ? prevRow[x] : 0;
+      const upLeft = (y > 0 && x >= bpp) ? prevRow[x - bpp] : 0;
+      let val = rawByte;
+      if (filter === 1) val = (rawByte + left) & 0xff;
+      else if (filter === 2) val = (rawByte + up) & 0xff;
+      else if (filter === 3) val = (rawByte + ((left + up) >> 1)) & 0xff;
+      else if (filter === 4) val = (rawByte + paethPredictor(left, up, upLeft)) & 0xff;
+      else if (filter !== 0) return null;
+      currRow[x] = val;
+    }
+    if (y >= cy) {
+      const outRow = y - cy;
+      for (let rx = 0; rx < cw; rx += 1) {
+        const px = cx + rx;
+        const di = (outRow * cw + rx) * 4;
+        if (colorType === 6) {
+          const si = px * 4;
+          rgba[di] = currRow[si]; rgba[di + 1] = currRow[si + 1]; rgba[di + 2] = currRow[si + 2]; rgba[di + 3] = currRow[si + 3];
+        } else if (colorType === 2) {
+          const si = px * 3;
+          rgba[di] = currRow[si]; rgba[di + 1] = currRow[si + 1]; rgba[di + 2] = currRow[si + 2]; rgba[di + 3] = 255;
+        } else if (colorType === 4) {
+          const g = currRow[px * 2];
+          rgba[di] = g; rgba[di + 1] = g; rgba[di + 2] = g; rgba[di + 3] = currRow[px * 2 + 1];
+        } else if (colorType === 0) {
+          const g = currRow[px];
+          rgba[di] = g; rgba[di + 1] = g; rgba[di + 2] = g; rgba[di + 3] = 255;
+        } else {
+          const idx = currRow[px];
+          const pi = idx * 3;
+          rgba[di] = plte[pi] ?? 0; rgba[di + 1] = plte[pi + 1] ?? 0; rgba[di + 2] = plte[pi + 2] ?? 0;
+          rgba[di + 3] = trns && idx < trns.length ? trns[idx] : 255;
+        }
+      }
+    }
+    const tmp = prevRow;
+    prevRow = currRow;
+    currRow = tmp;
+  }
+  let edge = clampInt(maxLongEdge, 96, 2048, 640);
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    const scale = Math.min(1, edge / Math.max(cw, ch));
+    const outW = Math.max(1, Math.round(cw * scale));
+    const outH = Math.max(1, Math.round(ch * scale));
+    const scaled = downscaleRgba(rgba, cw, ch, outW, outH);
+    const png = encodeRgbaToPng(scaled, outW, outH);
+    if (png.length <= maxBytes || edge <= 96) {
+      return png.length <= maxBytes ? { buffer: png, width: outW, height: outH } : null;
+    }
+    edge = Math.max(96, Math.round(edge * 0.68));
+  }
+  return null;
 }
 
 function lzwDecodeGifIndices(minCodeSize, data, pixelCount) {
@@ -664,13 +865,101 @@ export async function normalizeImageForModel(buf, mimeType, opts = {}) {
   if (opts.enabled === false) return { ok: true, buffer: buf, mimeType, note: '' };
 
   const info = sniffImage(buf);
-  const plan = planNormalization(info, bytes, opts);
+  const longPlan = (info && !info.animated) ? computeLongImageSlicePlan(info.width, info.height) : null;
+  const rawSliceIdx = opts.sliceIndex;
+  const hasExplicitSlice = rawSliceIdx !== undefined && rawSliceIdx !== null && String(rawSliceIdx).trim() !== '';
+  let explicitSliceIdx = null;
+  if (hasExplicitSlice) {
+    const parsedSlice = Number(rawSliceIdx);
+    if (!Number.isInteger(parsedSlice) || parsedSlice < 1) {
+      return { ok: false, error: 'sliceIndex 必须是 >= 1 的正整数（1 表示第 1 段）' };
+    }
+    if (!longPlan) {
+      if (parsedSlice > 1) {
+        return {
+          ok: false,
+          error: `该图片（${info ? `${info.width}×${info.height}` : '普通尺寸'}）不是超长图，无需分段（仅支持不传 sliceIndex 或传 sliceIndex=1）`,
+          isLongImage: false,
+          ...(info ? { originalSize: { width: info.width, height: info.height } } : {}),
+          sliceCount: 1,
+        };
+      }
+    } else if (parsedSlice > longPlan.sliceCount) {
+      return {
+        ok: false,
+        error: `sliceIndex=${parsedSlice} 超出该超长图总段数（原图 ${info.width}×${info.height} 共切分为 ${longPlan.sliceCount} 段，有效范围 1~${longPlan.sliceCount}）`,
+        isLongImage: true,
+        originalSize: { width: info.width, height: info.height },
+        aspectRatio: longPlan.aspectRatio,
+        sliceAxis: longPlan.axis,
+        sliceCount: longPlan.sliceCount,
+        sliceOverlapPx: longPlan.overlapPx,
+      };
+    } else {
+      explicitSliceIdx = parsedSlice;
+    }
+  }
+  const targetSlice = longPlan
+    ? (explicitSliceIdx !== null ? longPlan.slices[explicitSliceIdx - 1] : (opts.autoSliceLongImage === true ? longPlan.slices[0] : null))
+    : null;
+  const longMeta = longPlan
+    ? {
+        isLongImage: true,
+        originalSize: { width: info.width, height: info.height },
+        aspectRatio: longPlan.aspectRatio,
+        sliceAxis: longPlan.axis,
+        sliceCount: longPlan.sliceCount,
+        sliceOverlapPx: longPlan.overlapPx,
+        ...(targetSlice
+          ? {
+              sliceIndex: targetSlice.sliceIndex,
+              autoSlicedFirstPage: explicitSliceIdx === null && opts.autoSliceLongImage === true,
+              hasMoreSlices: targetSlice.sliceIndex < longPlan.sliceCount,
+              nextSliceIndex: targetSlice.sliceIndex < longPlan.sliceCount ? targetSlice.sliceIndex + 1 : null,
+              sliceRange: {
+                axis: longPlan.axis,
+                startPx: targetSlice.startPx,
+                endPx: targetSlice.endPx,
+                totalPx: longPlan.longEdge,
+              },
+            }
+          : {}),
+      }
+    : (explicitSliceIdx === 1 && info
+        ? { isLongImage: false, originalSize: { width: info.width, height: info.height }, sliceCount: 1, sliceIndex: 1 }
+        : {});
+  const formatLongNote = (baseNote, outW = 0, outH = 0, outBytes = 0) => {
+    if (!longPlan) return baseNote;
+    if (targetSlice) {
+      const axisLabel = longPlan.axis === 'vertical' ? '纵向' : '横向';
+      const sizeTail = outW > 0 && outH > 0 ? ` → ${outW}×${outH} ${(outBytes / 1024).toFixed(0)}KB` : '';
+      return `超长图 ${info.width}×${info.height}（长宽比 ${longPlan.aspectRatio}:1）高清切片第 ${targetSlice.sliceIndex}/${longPlan.sliceCount} 段 [${axisLabel} ${targetSlice.startPx}~${targetSlice.endPx}px，重叠 ${longPlan.overlapPx}px]${sizeTail}`;
+    }
+    return `${baseNote ? `${baseNote}；` : ''}⚠️ 超长图 ${info.width}×${info.height}（长宽比 ${longPlan.aspectRatio}:1）已被等比缩略，切勿盲猜模糊小字，可传 sliceIndex=1..${longPlan.sliceCount} 分段高清读取`;
+  };
+
+  let plan = planNormalization(info, bytes, opts);
+  if (!plan && targetSlice) {
+    plan = {
+      action: 'shrink',
+      maxBytes: clampInt(opts.maxModelBytes, 16 * 1024, HARD_MAX_MODEL_BYTES, MEDIA_DEFAULTS.maxModelBytes),
+      maxLongEdge: clampInt(opts.maxLongEdge, 192, 2048, MEDIA_DEFAULTS.maxLongEdge),
+      bytes,
+      longEdge: Math.max(targetSlice.cropW, targetSlice.cropH),
+    };
+  }
   if (!plan) {
     // 原样放行：这是绝大多数情况（小图），零额外延迟。
-    return { ok: true, buffer: buf, mimeType: mimeType || (info ? `image/${info.format === 'jpeg' ? 'jpeg' : info.format}` : 'image/jpeg'), note: '' };
+    return {
+      ok: true,
+      buffer: buf,
+      mimeType: mimeType || (info ? `image/${info.format === 'jpeg' ? 'jpeg' : info.format}` : 'image/jpeg'),
+      note: formatLongNote(''),
+      ...longMeta,
+    };
   }
   if (plan.action === 'reject') {
-    return { ok: false, error: plan.reason, skipped: true };
+    return { ok: false, error: plan.reason, skipped: true, ...longMeta };
   }
 
   const maxBytes = plan.maxBytes;
@@ -700,31 +989,39 @@ export async function normalizeImageForModel(buf, mimeType, opts = {}) {
 
     if (plan.action === 'animate') {
       const layout = planAnimation(info, opts);
-      const tileWidth = clampInt(opts.gifTile, 64, 400, MEDIA_DEFAULTS.gifTile);
-      const outFile = path.join(dir, 'strip.jpg');
-      const vf = `fps=${layout.fps},scale=${tileWidth}:-1:flags=lanczos,` +
-        `tile=${layout.cols}x${layout.rows}:padding=4:margin=4:color=white`;
-      const run = await runFfmpeg(ffmpeg, [
-        '-v', 'error', '-y', '-i', inFile,
-        '-filter_complex', `[0:v]${vf}[out]`, '-map', '[out]',
-        '-frames:v', '1', '-q:v', '4', outFile
-      ], { timeoutMs: opts.timeoutMs, errFile });
-      const out = run.ok ? readIfExists(outFile) : null;
-      if (out && out.length <= maxBytes) {
-        const seconds = (layout.durationMs / 1000).toFixed(1);
-        return {
-          ok: true,
-          buffer: out,
-          mimeType: 'image/jpeg',
-          // 这段文字会原样出现在工具结果里（外面还会再包一层括号），所以**不要用嵌套括号**。
-          note: `动图 ${layout.totalFrames} 帧/${seconds}s，已抽 ${layout.sampleFrames} 帧拼成 ${layout.cols}×${layout.rows} 网格，行优先 左上→右下；原图 ${(bytes / 1024 / 1024).toFixed(2)}MB`
-        };
+      const baseTile = clampInt(opts.gifTile, 64, 400, MEDIA_DEFAULTS.gifTile);
+      const tileTiers = maxBytes <= 96 * 1024
+        ? [{ tile: Math.min(baseTile, maxBytes <= 48 * 1024 ? 140 : 180), q: '6' }, { tile: 112, q: '10' }]
+        : [{ tile: baseTile, q: '4' }, { tile: Math.max(96, Math.round(baseTile * 0.68)), q: '7' }];
+      let run = { ok: false, error: '' };
+      for (let tIdx = 0; tIdx < tileTiers.length; tIdx += 1) {
+        const tier = tileTiers[tIdx];
+        const outFile = path.join(dir, `strip-${tIdx}.jpg`);
+        const vf = `fps=${layout.fps},scale=${tier.tile}:-1:flags=lanczos,` +
+          `tile=${layout.cols}x${layout.rows}:padding=4:margin=4:color=white`;
+        run = await runFfmpeg(ffmpeg, [
+          '-v', 'error', '-y', '-i', inFile,
+          '-filter_complex', `[0:v]${vf}[out]`, '-map', '[out]',
+          '-frames:v', '1', '-q:v', tier.q, outFile
+        ], { timeoutMs: opts.timeoutMs, errFile });
+        const out = run.ok ? readIfExists(outFile) : null;
+        if (out && out.length <= maxBytes) {
+          const seconds = (layout.durationMs / 1000).toFixed(1);
+          return {
+            ok: true,
+            buffer: out,
+            mimeType: 'image/jpeg',
+            // 这段文字会原样出现在工具结果里（外面还会再包一层括号），所以**不要用嵌套括号**。
+            note: `动图 ${layout.totalFrames} 帧/${seconds}s，已抽 ${layout.sampleFrames} 帧拼成 ${layout.cols}×${layout.rows} 网格，行优先 左上→右下；原图 ${(bytes / 1024 / 1024).toFixed(2)}MB`
+          };
+        }
+        if (!run.ok) break;
       }
       const failReason = (run.ok ? '输出仍超限' : run.error).replace(/[()（）]/g, ' ');
       // 无 ffmpeg 或抽帧失败（含 >1MB 大动图）：优先使用纯 Node 内置 GIF 解码器提取首帧 PNG，避免透传原生 image/gif 或直接拒发。
       if (info.format === 'gif') {
         const firstFrame = decodeGifFirstFrameToPng(buf, {
-          maxLongEdge: Math.min(maxLongEdge, 720),
+          maxLongEdge: Math.min(maxLongEdge, maxBytes <= 96 * 1024 ? 360 : 720),
           maxBytes,
         });
         if (firstFrame && firstFrame.buffer.length <= maxBytes) {
@@ -747,48 +1044,117 @@ export async function normalizeImageForModel(buf, mimeType, opts = {}) {
       return { ok: false, error: `动图 ${(bytes / 1024 / 1024).toFixed(2)}MB 无法压缩（${run.ok ? '输出仍超限' : run.error}）` };
     }
 
-    // action === 'shrink' 或 gif-static 兜底：静态图降采样 + 重编码，最多试三轮（逐步缩小尺寸/降质量）。
-    const outExt = info.format === 'gif' ? '.png' : pickOutputExt(info);
+    // action === 'shrink' 或 gif-static 兜底：静态图（或超长图单段切片）降采样 + 重编码，最多试五轮。
+    const baseOutExt = info.format === 'gif' ? '.png' : pickOutputExt(info);
+    const srcW = targetSlice ? targetSlice.cropW : info.width;
+    const srcH = targetSlice ? targetSlice.cropH : info.height;
+    const cropFilterPrefix = targetSlice
+      ? `crop=${targetSlice.cropW}:${targetSlice.cropH}:${targetSlice.cropX}:${targetSlice.cropY},`
+      : '';
     let edge = maxLongEdge;
     let lastError = '';
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      const scale = Math.min(1, edge / Math.max(info.width, info.height));
-      const width = Math.max(2, Math.round(info.width * scale) & ~1);
-      const height = Math.max(2, Math.round(info.height * scale) & ~1);
+    const isTightMultiBudget = maxBytes <= 48 * 1024;
+    const minEdgeFloor = isTightMultiBudget ? 160 : (maxBytes <= 96 * 1024 ? 192 : 320);
+    const maxAttempts = isTightMultiBudget ? 5 : 4;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      const forceTightJpeg = baseOutExt === '.png' && info.format !== 'gif' && (maxBytes <= 96 * 1024 || Boolean(targetSlice)) && attempt >= 1;
+      const outExt = forceTightJpeg ? '.jpg' : baseOutExt;
+      const scale = Math.min(1, edge / Math.max(srcW, srcH));
+      const width = Math.max(2, Math.round(srcW * scale) & ~1);
+      const height = Math.max(2, Math.round(srcH * scale) & ~1);
       const outFile = path.join(dir, `out-${attempt}${outExt}`);
-      const args = ['-v', 'error', '-y', '-i', inFile, '-vf', `scale=${width}:${height}:flags=lanczos`];
-      if (outExt === '.jpg') args.push('-q:v', String(3 + attempt * 3));
-      args.push(outFile);
+      const qStep = (Boolean(targetSlice) && baseOutExt === '.png' && attempt >= 1) ? (attempt - 1) : attempt;
+      const jpegQ = String((isTightMultiBudget ? 5 : 3) + qStep * 3);
+      const args = forceTightJpeg
+        ? [
+            '-v', 'error', '-y', '-i', inFile,
+            '-filter_complex', `color=white:s=${width}x${height}:d=1[bg];[0:v]${cropFilterPrefix}scale=${width}:${height}:flags=lanczos[fg];[bg][fg]overlay=format=auto,format=yuv420p[out]`,
+            '-map', '[out]', '-frames:v', '1', '-q:v', String((isTightMultiBudget ? 6 : 5) + qStep * 3), outFile,
+          ]
+        : [
+            '-v', 'error', '-y', '-i', inFile,
+            '-vf', `${cropFilterPrefix}scale=${width}:${height}:flags=lanczos`,
+            ...(outExt === '.jpg' ? ['-q:v', jpegQ] : []),
+            outFile,
+          ];
       const run = await runFfmpeg(ffmpeg, args, { timeoutMs: opts.timeoutMs, errFile });
-      if (!run.ok) { lastError = run.error; }
-      else {
-        const out = readIfExists(outFile);
-        if (out && out.length <= maxBytes) {
-          return {
-            ok: true,
-            buffer: out,
-            mimeType: outExt === '.jpg' ? 'image/jpeg' : 'image/png',
-            note: `原图 ${info.width}×${info.height} ${(bytes / 1024).toFixed(0)}KB → ${width}×${height} ${(out.length / 1024).toFixed(0)}KB`
-          };
-        }
-        lastError = '压缩后仍超限';
+      if (!run.ok) {
+        lastError = run.error;
+        break;
       }
-      edge = Math.max(320, Math.round(edge * 0.7));
+      const out = readIfExists(outFile);
+      if (out && out.length <= maxBytes) {
+        const baseNote = `原图 ${info.width}×${info.height} ${(bytes / 1024).toFixed(0)}KB → ${width}×${height} ${(out.length / 1024).toFixed(0)}KB`;
+        return {
+          ok: true,
+          buffer: out,
+          mimeType: outExt === '.jpg' ? 'image/jpeg' : 'image/png',
+          note: formatLongNote(baseNote, width, height, out.length),
+          ...longMeta,
+        };
+      }
+      lastError = '压缩后仍超限';
+      // 超长图切片首轮满分辨率 (1152px) 超出字节上限时，第 2 轮先保持原 1152px 满分辨率步进 JPEG 质量，不提前损失横向文字像素
+      if (!(Boolean(targetSlice) && attempt === 0)) {
+        edge = Math.max(minEdgeFloor, Math.round(edge * (targetSlice ? 0.85 : 0.68)));
+      }
     }
-    // 压不动：非 GIF 小图照发；GIF 绝不原样透传 image/gif（agy-cli 多模态不支持原生 GIF），兜底再试一次低分辨率首帧 PNG。
+    // 压不动或无 ffmpeg：GIF 走内置首帧解码；PNG 走内置纯 Node 区域裁剪+降采样；macOS JPEG/WebP 走系统原生 sips 兜底。
     if (info.format === 'gif') {
-      const fallbackPng = decodeGifFirstFrameToPng(buf, { maxLongEdge: 320, maxBytes });
+      const fallbackPng = decodeGifFirstFrameToPng(buf, { maxLongEdge: minEdgeFloor, maxBytes });
       if (fallbackPng && fallbackPng.buffer.length <= maxBytes) {
         return {
           ok: true,
           buffer: fallbackPng.buffer,
           mimeType: 'image/png',
           note: `GIF 转码未生效：${(lastError || '缺少 ffmpeg').replace(/[()（）]/g, ' ')}，已由内置解码器提取首帧 PNG ${fallbackPng.width}×${fallbackPng.height}`,
+          ...longMeta,
         };
       }
       return { ok: false, error: `GIF 动图无法转换为 PNG（${lastError || '内置解码器不支持该 GIF 结构，建议安装 ffmpeg'}）` };
     }
-    if (bytes <= maxBytes) return { ok: true, buffer: buf, mimeType, note: `压缩失败（${lastError}），按原图提供` };
+    if (info.format === 'png') {
+      const pureEdgeCap = targetSlice ? Math.min(maxLongEdge, 1152) : Math.min(maxLongEdge, 640);
+      const purePng = shrinkPngInPureNode(buf, { maxLongEdge: pureEdgeCap, maxBytes, cropRect: targetSlice });
+      if (purePng && purePng.buffer.length <= maxBytes) {
+        const baseNote = `原图 ${info.width}×${info.height} ${(bytes / 1024).toFixed(0)}KB → ${purePng.width}×${purePng.height} ${(purePng.buffer.length / 1024).toFixed(0)}KB`;
+        return {
+          ok: true,
+          buffer: purePng.buffer,
+          mimeType: 'image/png',
+          note: formatLongNote(baseNote, purePng.width, purePng.height, purePng.buffer.length),
+          ...longMeta,
+        };
+      }
+    }
+    if (!opts.ffmpegPath && process.platform === 'darwin' && fs.existsSync('/usr/bin/sips')) {
+      let sipsEdge = Math.min(maxLongEdge, isTightMultiBudget ? 560 : 800);
+      for (let sAttempt = 0; sAttempt < 4; sAttempt += 1) {
+        const sipsOut = path.join(dir, `sips-${sAttempt}.jpg`);
+        const sipsQ = String(Math.max(25, (isTightMultiBudget ? 58 : 72) - sAttempt * 12));
+        const sRun = await runFfmpeg('/usr/bin/sips', [
+          '-Z', String(sipsEdge), '-s', 'format', 'jpeg', '-s', 'formatOptions', sipsQ, inFile, '--out', sipsOut,
+        ], { timeoutMs: opts.timeoutMs });
+        if (!sRun.ok) break;
+        const sOut = readIfExists(sipsOut);
+        if (sOut && sOut.length <= maxBytes) {
+          const sInfo = sniffImage(sOut);
+          const sw = sInfo?.width || sipsEdge;
+          const sh = sInfo?.height || sipsEdge;
+          const baseNote = `原图 ${info.width}×${info.height} ${(bytes / 1024).toFixed(0)}KB → ${sw}×${sh} ${(sOut.length / 1024).toFixed(0)}KB`;
+          return {
+            ok: true,
+            buffer: sOut,
+            mimeType: 'image/jpeg',
+            note: targetSlice ? `${baseNote}；⚠️ 当前缺少 ffmpeg 无法精确竖切分段，建议安装 ffmpeg 获得高清分段效果` : formatLongNote(baseNote, sw, sh, sOut.length),
+            ...longMeta,
+          };
+        }
+        sipsEdge = Math.max(minEdgeFloor, Math.round(sipsEdge * 0.68));
+      }
+    }
+    const sha8 = createHash('sha256').update(buf).digest('hex').slice(0, 8);
+    if (bytes <= maxBytes) return { ok: true, buffer: buf, mimeType, note: `压缩失败（${lastError}），按原图提供#${sha8}` };
     return { ok: false, error: `${(bytes / 1024 / 1024).toFixed(2)}MB 压不到 ${(maxBytes / 1024).toFixed(0)}KB 以内（${lastError}）` };
   } finally {
     cleanupWorkspace(dir);

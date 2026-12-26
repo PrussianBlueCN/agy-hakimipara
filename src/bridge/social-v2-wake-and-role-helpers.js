@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { expandRoleMacros, extractRoleMetadata, synthesizeFallbackRoleAnchor } from '../role-card.js';
 
 const WAKE_TRIGGER_KEYS = Object.freeze([
   'atMention',
@@ -66,10 +67,16 @@ export function createWakeAndRoleHelpers({
     return safeForwardIds;
   }
 
+  const ALLOWED_FORWARD_MEDIA_KINDS = new Set(['image', 'face', 'sticker', 'video', 'audio']);
+  function normalizeForwardMediaKind(rawKind) {
+    const k = String(rawKind ?? '').trim().toLowerCase();
+    return ALLOWED_FORWARD_MEDIA_KINDS.has(k) ? k : 'image';
+  }
+
   function forwardMediaKey(item) {
     if (!item || typeof item !== 'object') return '';
-    const kind = item.kind === 'face' ? 'face' : 'image';
-    const values = ['file', 'url', 'faceId'].map((name) => (item[name] == null ? '' : String(item[name])));
+    const kind = normalizeForwardMediaKind(item.kind);
+    const values = ['file', 'url', 'faceId', 'fileId'].map((name) => (item[name] == null ? '' : String(item[name])));
     if (!values.some(Boolean)) return '';
     if (values.some((v) => v.length > 8192)) return '';
     return JSON.stringify([kind, ...values]);
@@ -88,8 +95,10 @@ export function createWakeAndRoleHelpers({
       for (const item of message?.media ?? []) {
         const ref = forwardMediaKey(item);
         if (!ref) continue;
-        const media = { kind: item.kind === 'face' ? 'face' : 'image' };
-        for (const name of ['file', 'url', 'faceId']) if (item[name] != null) media[name] = String(item[name]);
+        const media = { kind: normalizeForwardMediaKind(item.kind) };
+        for (const name of ['file', 'url', 'faceId', 'fileId', 'emojiId', 'summary']) {
+          if (item[name] != null && String(item[name]) !== '') media[name] = String(item[name]);
+        }
         refs.set(ref, { media, until: now + FORWARD_MEDIA_TTL_MS });
       }
     }
@@ -146,6 +155,25 @@ export function createWakeAndRoleHelpers({
     return { preset, ...SESSION_WAKE_PRESETS[preset] };
   }
 
+  function resolveSessionWakeCustomV2(key) {
+    const rawEntry = findRawSessionWakeEntryV2(key);
+    if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) return null;
+    const out = {};
+    if (rawEntry.maxWakePerHour !== undefined && rawEntry.maxWakePerHour !== null && rawEntry.maxWakePerHour !== '') {
+      const h = Number(rawEntry.maxWakePerHour);
+      if (Number.isFinite(h) && h > 0) {
+        out.maxWakePerHour = Math.min(200, Math.max(1, Math.round(h)));
+      }
+    }
+    if (rawEntry.probability !== undefined && rawEntry.probability !== null && rawEntry.probability !== '') {
+      const p = Number(rawEntry.probability);
+      if (Number.isFinite(p) && p >= 0) {
+        out.probability = Math.min(1, Math.max(0, p));
+      }
+    }
+    return Object.keys(out).length > 0 ? out : null;
+  }
+
   function applySessionWakePresetToConfig(baseWake, ovSpec, globalWake = {}) {
     if (!ovSpec) return baseWake;
     const globalKw = Array.isArray(globalWake.recommendedKeywords) ? globalWake.recommendedKeywords.map(String) : [];
@@ -196,7 +224,21 @@ export function createWakeAndRoleHelpers({
       confirmedBy: 'default',
     };
     const ov = key ? resolveSessionWakeOverrideV2(key) : null;
-    return ov ? applySessionWakePresetToConfig(base, ov, w) : base;
+    const custom = key ? resolveSessionWakeCustomV2(key) : null;
+    const resolved = ov ? applySessionWakePresetToConfig(base, ov, w) : base;
+    if (custom) {
+      if (custom.maxWakePerHour > 0) {
+        resolved.maxWakePerHour = custom.maxWakePerHour;
+      }
+      if (custom.probability !== undefined && ov?.preset !== 'at_only') {
+        resolved.triggers = {
+          ...(resolved.triggers || {}),
+          probability: custom.probability,
+        };
+        if (!ov) resolved.confirmedBy = 'set_wake_config_admin';
+      }
+    }
+    return resolved;
   }
 
   const RUNTIME_AUTO_CONFIRMED_BY = new Set([
@@ -227,11 +269,13 @@ export function createWakeAndRoleHelpers({
       ? Math.min(200, Math.round(Number(old.maxWakePerHour)))
       : 0;
     const ov = key ? resolveSessionWakeOverrideV2(key) : null;
+    const custom = key ? resolveSessionWakeCustomV2(key) : null;
+    const effectiveMaxWakePerHour = custom?.maxWakePerHour || keptMaxWakePerHour;
     if (ov) {
       const defOv = defaultWakeConfigV2(key);
       st.wakeConfig = {
         ...defOv,
-        ...(keptMaxWakePerHour > 0 ? { maxWakePerHour: keptMaxWakePerHour } : {}),
+        ...(effectiveMaxWakePerHour > 0 ? { maxWakePerHour: effectiveMaxWakePerHour } : {}),
         lastWakeAt: old.lastWakeAt || 0,
         wakeCount: old.wakeCount || 0,
         noActionCount: old.noActionCount || 0,
@@ -245,15 +289,15 @@ export function createWakeAndRoleHelpers({
       old.directBatchWindowMs = Math.max(300, Math.min(8000, Number(w.directBatchWindowMs) || 1500));
       return false;
     }
-    const def = defaultWakeConfigV2();
+    const def = defaultWakeConfigV2(key);
     st.wakeConfig = {
       ...def,
-      ...(keptMaxWakePerHour > 0 ? { maxWakePerHour: keptMaxWakePerHour } : {}),
+      ...(effectiveMaxWakePerHour > 0 ? { maxWakePerHour: effectiveMaxWakePerHour } : {}),
       lastWakeAt: old.lastWakeAt || 0,
       wakeCount: old.wakeCount || 0,
       noActionCount: old.noActionCount || 0,
       confirmedAt: old.confirmedAt || 0,
-      confirmedBy: 'default',
+      confirmedBy: custom?.probability !== undefined ? 'set_wake_config_admin' : 'default',
     };
     return true;
   }
@@ -273,10 +317,11 @@ export function createWakeAndRoleHelpers({
     const st = getSocialV2().conversations.get(canonical);
     if (!st) return false;
     const ov = resolveSessionWakeOverrideV2(canonical);
+    const custom = resolveSessionWakeCustomV2(canonical);
     const old = st.wakeConfig || {};
-    const keptMaxWakePerHour = ov && Number(old.maxWakePerHour) > 0
+    const keptMaxWakePerHour = custom?.maxWakePerHour || (Number(old.maxWakePerHour) > 0
       ? Math.min(200, Math.round(Number(old.maxWakePerHour)))
-      : 0;
+      : 0);
     st.wakeConfig = {
       ...defaultWakeConfigV2(canonical),
       ...(keptMaxWakePerHour > 0 ? { maxWakePerHour: keptMaxWakePerHour } : {}),
@@ -456,6 +501,7 @@ export function createWakeAndRoleHelpers({
       const pickedTopics = selectHybridMemories(topics, {
         queryText: queryStr,
         limit: 8,
+        getDocumentKey: t => t,
         getText: (t) => `${t.text} ${t.pendingQuestion || ''}`,
         isPinned: () => false,
         getTime: (t) => Number(t.lastMentionAt) || 0,
@@ -474,6 +520,7 @@ export function createWakeAndRoleHelpers({
       const pickedThoughts = selectHybridMemories(thoughts, {
         queryText: queryStr,
         limit: 8,
+        getDocumentKey: t => t,
         getText: (t) => `${t.text} ${t.motivation || ''}`,
         isPinned: () => false,
         getTime: (t) => Number(t.createdAt || 0),
@@ -505,6 +552,7 @@ export function createWakeAndRoleHelpers({
       const pickedImps = selectHybridMemories(impItems, {
         queryText: queryStr,
         limit: 10,
+        getDocumentKey: it => it.im,
         getText: (it) => `${it.name} ${it.traits.join(' ')}`,
         isPinned: (it) => it.activeNow,
         getTime: (it) => it.updatedAt,
@@ -534,7 +582,7 @@ export function createWakeAndRoleHelpers({
       const resolved = path.resolve(roleFile);
       if (!resolved.startsWith(path.resolve(ROLES_DIR) + path.sep)) return '';
       if (!fs.existsSync(resolved)) return '';
-      const stateStat = fs.statSync(ROLE_STATE_FILE);
+      const stateStat = fs.existsSync(ROLE_STATE_FILE) ? fs.statSync(ROLE_STATE_FILE) : { mtimeMs: 0, size: 0 };
       const roleStat = fs.statSync(roleFile);
       const cacheKey = `${safeName}:${stateStat.mtimeMs}:${stateStat.size}:${roleStat.mtimeMs}:${roleStat.size}`;
       if (roleHintCache.key === cacheKey) return roleHintCache.raw;
@@ -546,16 +594,61 @@ export function createWakeAndRoleHelpers({
     }
   }
 
-  function roleHintForMode(mode, roleNameOverride = undefined) {
-    const selected = selectRoleText(roleRawContent(roleNameOverride), mode);
+  function resolveRoleMacroVars(sessionKey = null, targetRole = '', rawContent = '') {
+    const meta = extractRoleMetadata(rawContent, targetRole);
+    const charName = meta.name || targetRole || '猫猫';
+    const cfgObj = typeof getCfg === 'function' ? getCfg() : {};
+    const explicitUser = String(cfgObj?.role?.userName || '').trim();
+    if (explicitUser) return { charName, userName: explicitUser, meta };
+    let userName = '';
+    if (sessionKey) {
+      const st = findSocialV2StateReadOnly(sessionKey);
+      const pool = [
+        ...(Array.isArray(st?.unread) ? st.unread : []),
+        ...(Array.isArray(st?.recentMessages) ? st.recentMessages.slice(-6) : []),
+      ];
+      for (let i = pool.length - 1; i >= 0; i -= 1) {
+        const m = pool[i];
+        if (!m || m.isSelf) continue;
+        const sName = String(m.sender || '').trim();
+        if (sName && !/^\d{4,}$/.test(sName)) {
+          userName = sName;
+          break;
+        }
+      }
+      if (!userName) {
+        userName = String(sessionKey).includes('private:') ? '主人' : '你';
+      }
+    } else {
+      userName = '主人';
+    }
+    return { charName, userName, meta };
+  }
+
+  function roleHintForMode(mode, roleNameOverride = undefined, sessionKey = null) {
+    const targetRole = roleNameOverride !== undefined ? roleNameOverride : readRoleState().role;
+    const raw = roleRawContent(roleNameOverride);
+    if (!raw) return '';
+    const { charName, userName } = resolveRoleMacroVars(sessionKey, String(targetRole || ''), raw);
+    const selected = selectRoleText(raw, mode, { charName, userName });
     if (!selected) return '';
     const maxChars = getRoleInjectMaxChars();
     return selected.length > maxChars ? truncateText(selected, maxChars) : selected;
   }
 
+  function resolveRoleAnchorText(roleNameOverride = undefined, sessionKey = null) {
+    const targetRole = roleNameOverride !== undefined ? roleNameOverride : readRoleState().role;
+    const raw = roleRawContent(roleNameOverride);
+    if (!raw) return '';
+    const { charName, userName, meta } = resolveRoleMacroVars(sessionKey, String(targetRole || ''), raw);
+    const baseAnchor = meta.anchor || synthesizeFallbackRoleAnchor(raw, String(targetRole || ''));
+    if (!baseAnchor) return '';
+    return expandRoleMacros(baseAnchor, { charName, userName });
+  }
+
   function currentRoleHint(key = null) {
     const targetRole = key ? resolveSessionRole(key) : readRoleState().role;
-    return roleHintForMode('v1', targetRole);
+    return roleHintForMode('v1', targetRole, key);
   }
 
   function isCjkLikeChar(ch) {
@@ -691,6 +784,7 @@ export function createWakeAndRoleHelpers({
     pickWakeTriggersV2,
     findRawSessionWakeEntryV2,
     resolveSessionWakeOverrideV2,
+    resolveSessionWakeCustomV2,
     applySessionWakePresetToConfig,
     defaultWakeConfigV2,
     refreshDefaultWakeConfigV2,
@@ -705,6 +799,7 @@ export function createWakeAndRoleHelpers({
     formatMemoryV2,
     roleRawContent,
     roleHintForMode,
+    resolveRoleAnchorText,
     currentRoleHint,
     isCjkLikeChar,
     convertExampleSpacesToComma,

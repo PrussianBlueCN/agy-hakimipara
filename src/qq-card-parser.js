@@ -36,14 +36,95 @@ function cleanCardField(val, maxLen = 160) {
   return s.length > maxLen ? `${s.slice(0, maxLen - 1)}…` : s;
 }
 
-function sanitizeCardHttpUrl(rawUrl) {
+function sanitizeCardHttpUrl(rawUrl, linkFieldsOnly = false) {
+  if (linkFieldsOnly && typeof rawUrl !== 'string') return '';
   let u = String(rawUrl ?? '').trim();
   if (!u) return '';
-  u = unescapeCqAndHtml(u).replace(/[\s\u0000-\u001f]+/g, '');
+  u = unescapeCqAndHtml(u)
+    .replace(/\\+\//g, '/')
+    .replace(/\\u00(2f|26|3f|3d|3a)/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
+    .replace(/[\s\u0000-\u001f]+/g, '');
   if (u.startsWith('//')) u = `https:${u}`;
   if (!/^https?:\/\/[A-Za-z0-9.-]+(?::\d+)?(?:[/?#][^\s"'<>]*)?$/i.test(u)) return '';
   // 提取 QQ 中转链接里的真实目标 URL（如 qq.com 跳转参数，若本身已是正常链接则直接保留）
+  // A display preview may be clipped. A transfer target must remain exact.
+  if (linkFieldsOnly) return u.length <= 8000 ? u : '';
   return u.slice(0, 360);
+}
+
+function extractBiliCanonicalUrl(rawValue) {
+  if (!rawValue) return '';
+  let text = String(rawValue).slice(0, 65536);
+  for (let i = 0; i < 3; i += 1) {
+    text = unescapeCqAndHtml(text)
+      .replace(/\\+\//g, '/')
+      .replace(/\\u00(2f|26|3f|3d|3a)/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+    if (!/%[0-9a-f]{2}/i.test(text)) break;
+    try {
+      text = decodeURIComponent(text);
+    } catch {
+      text = text.replace(/%(2f|3a|3f|26|3d)/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+    }
+  }
+  const pageMatch = text.match(/[?&]p=(\d{1,4})\b/i);
+  const pageNum = pageMatch ? Number(pageMatch[1]) : 0;
+  const part = pageNum > 1 ? `?p=${pageNum}` : '';
+  const httpsPrefix = ['https:', ''].join('//');
+  const idMatch = text.match(/(?:^|[^0-9A-Za-z])(BV[0-9A-Za-z]{10}|av\d{1,16})(?![0-9A-Za-z])/i);
+  if (idMatch) {
+    const rawId = idMatch[1];
+    const normId = rawId.slice(0, 2).toLowerCase() === 'bv'
+      ? `BV${rawId.slice(2)}`
+      : `av${rawId.slice(2)}`;
+    return `${httpsPrefix}www.bilibili.com/video/${normId}${part}`;
+  }
+  const shortMatch = text.match(/(?:^|[^0-9A-Za-z.@_-])(b23\.tv|bili2233\.cn)\/([0-9A-Za-z_-]{3,64})(?![0-9A-Za-z_-])/i);
+  if (shortMatch) {
+    return `${httpsPrefix}${shortMatch[1].toLowerCase()}/${shortMatch[2]}${part}`;
+  }
+  if (/(?:^|[/.])bilibili\.com\//i.test(text)) {
+    const aidMatch = text.match(/[?&]aid=(\d{1,16})\b/i);
+    if (aidMatch) return `${httpsPrefix}www.bilibili.com/video/av${aidMatch[1]}${part}`;
+  }
+  return '';
+}
+
+function extractBiliUrlFromCardObject(root) {
+  const queue = [root];
+  const preferred = [];
+  const fallback = [];
+  for (let i = 0; i < queue.length && i < 128; i += 1) {
+    const cur = queue[i];
+    if (typeof cur === 'string') {
+      const s = cur.slice(0, 65536).trim();
+      if (/^[{[]/.test(s)) {
+        try {
+          queue.push(JSON.parse(s));
+          continue;
+        } catch {}
+      }
+      fallback.push(s);
+    } else if (cur && typeof cur === 'object') {
+      for (const [k, v] of Object.entries(cur).slice(0, 80)) {
+        if (
+          typeof v === 'string'
+          && /^(?:jump_?url|qqdocurl|url|web_?url|sourceUrl|share_?url|targetUrl|docurl|pagepath|bvid)$/i.test(k)
+        ) {
+          preferred.push(v);
+        } else if (queue.length < 128) {
+          queue.push(v);
+        }
+      }
+    }
+  }
+  let firstShort = '';
+  for (const val of [...preferred, ...fallback]) {
+    const biliUrl = extractBiliCanonicalUrl(val);
+    if (!biliUrl) continue;
+    if (/bilibili\.com\/video\//i.test(biliUrl)) return biliUrl;
+    if (!firstShort) firstShort = biliUrl;
+  }
+  return firstShort;
 }
 
 function sanitizeSafeResId(value) {
@@ -56,9 +137,10 @@ function sanitizeSafeResId(value) {
 /**
  * 解析 OneBot `json` 消息段的 data 对象或原始字符串
  * @param {unknown} segData
+ * @param {{linkFieldsOnly?: boolean}} [options] 仅从结构化链接字段选取目标，不从标题或预览推断。
  * @returns {{ isMultiMsg: boolean, forwardId: string, text: string, url: string }}
  */
-export function parseQqJsonCard(segData) {
+export function parseQqJsonCard(segData, { linkFieldsOnly = false } = {}) {
   const rawStr = typeof segData === 'string'
     ? segData
     : String(segData?.data ?? segData?.content ?? segData?.json ?? '');
@@ -117,8 +199,9 @@ export function parseQqJsonCard(segData) {
   let desc = '';
   let url = '';
   let audioUrl = '';
+  let biliCardUrl = '';
 
-  for (const key of ['detail_1', 'news', 'music', 'video', 'detail', ' trimmed']) {
+  for (const key of ['detail_1', 'news', 'music', 'video', 'detail', 'trimmed']) {
     const sub = meta[key];
     if (!sub || typeof sub !== 'object') continue;
     if (key === 'detail_1') {
@@ -130,12 +213,19 @@ export function parseQqJsonCard(segData) {
       desc = desc || cleanCardField(sub.desc || sub.summary || sub.singer || '', 150);
     }
     if (!url) {
-      for (const uKey of ['qqdocurl', 'jumpUrl', 'url', 'targetUrl', 'docurl']) {
-        const cleanU = sanitizeCardHttpUrl(sub[uKey]);
+      for (const uKey of ['qqdocurl', 'jumpUrl', 'jump_url', 'url', 'targetUrl', 'docurl', 'web_url', 'share_url']) {
+        const cleanU = sanitizeCardHttpUrl(sub[uKey], linkFieldsOnly);
         if (cleanU) {
           url = cleanU;
           break;
         }
+      }
+    }
+    if (linkFieldsOnly && key === 'detail_1' && typeof sub.pagepath === 'string' && sub.pagepath.includes('?')) {
+      const query = new URLSearchParams(sub.pagepath.split('?')[1]);
+      const bvid = query.get('bvid');
+      if (/^BV[0-9a-z]{10}$/i.test(bvid || '')) {
+        biliCardUrl = extractBiliCanonicalUrl(bvid + '?p=' + (query.get('p') || '1'));
       }
     }
     if (!audioUrl) {
@@ -148,7 +238,19 @@ export function parseQqJsonCard(segData) {
       }
     }
   }
-  if (!url && audioUrl) url = audioUrl;
+  if (!linkFieldsOnly) biliCardUrl = extractBiliUrlFromCardObject(obj);
+  if (
+    biliCardUrl
+    && (!linkFieldsOnly || !url || /^https?:\/\/(?:b23\.tv|bili2233\.cn)\//i.test(url))
+    && (
+      !url
+      || !/bilibili\.com\/video\/|b23\.tv\/|bili2233\.cn\//i.test(url)
+      || (/bilibili\.com\/video\//i.test(biliCardUrl) && !/bilibili\.com\/video\//i.test(url))
+    )
+  ) {
+    url = biliCardUrl;
+  }
+  if (!linkFieldsOnly && !url && audioUrl) url = audioUrl;
 
   if (!title && prompt) {
     title = prompt.replace(/^\[(?:分享|小程序|QQ小程序|链接|音乐|视频)[^\]]*\]\s*/i, '').trim() || prompt;
@@ -186,6 +288,19 @@ function extractXmlAttr(tagText, attrName) {
   return m ? unescapeCqAndHtml(m[1] ?? m[2] ?? '') : '';
 }
 
+// Read whole quoted attributes in sequence. A title such as brief="url='...'"
+// must never be interpreted as a URL on the message itself.
+function explicitXmlMessageUrl(rawXml) {
+  const attrs = /^\s*(?:<\?xml[^>]*\?>\s*)?<msg\b([^>]*)>/i.exec(rawXml)?.[1];
+  if (!attrs) return '';
+  const attr = /\s+([\w:.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/gy;
+  let match;
+  while ((match = attr.exec(attrs))) {
+    if (match[1].toLowerCase() === 'url') return sanitizeCardHttpUrl(match[2] ?? match[3], true);
+  }
+  return '';
+}
+
 function extractXmlTagTexts(xml, tagName, maxItems = 5) {
   const re = new RegExp(`<${tagName}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${tagName}>`, 'gi');
   const out = [];
@@ -203,9 +318,10 @@ function extractXmlTagTexts(xml, tagName, maxItems = 5) {
 /**
  * 解析 OneBot `xml` 消息段的 data 对象或原始字符串
  * @param {unknown} segData
+ * @param {{linkFieldsOnly?: boolean}} [options] 仅取 msg 的 url 属性。
  * @returns {{ isMultiMsg: boolean, forwardId: string, text: string, url: string }}
  */
-export function parseQqXmlCard(segData) {
+export function parseQqXmlCard(segData, { linkFieldsOnly = false } = {}) {
   const rawStr = typeof segData === 'string'
     ? segData
     : String(segData?.data ?? segData?.content ?? segData?.xml ?? '');
@@ -247,12 +363,16 @@ export function parseQqXmlCard(segData) {
   const srcTagMatch = /<source\b([^>]*)>/i.exec(xml);
   const source = srcTagMatch ? cleanCardField(extractXmlAttr(srcTagMatch[1], 'name'), 50) : '';
   const dataTagMatch = /<data\b([^>]*)>/i.exec(xml);
-  let url = sanitizeCardHttpUrl(extractXmlAttr(msgAttrs, 'url'));
+  let url = linkFieldsOnly ? explicitXmlMessageUrl(rawStr) : sanitizeCardHttpUrl(extractXmlAttr(msgAttrs, 'url'));
+  if (!linkFieldsOnly && !url) {
+    const biliXmlUrl = extractBiliCanonicalUrl(xml);
+    if (biliXmlUrl) url = biliXmlUrl;
+  }
   const audioUrl = sanitizeCardHttpUrl(
     (dataTagMatch ? extractXmlAttr(dataTagMatch[1], 'url') : '')
     || extractXmlAttr(msgAttrs, 'audio'),
   );
-  if (!url && audioUrl) url = audioUrl;
+  if (!linkFieldsOnly && !url && audioUrl) url = audioUrl;
   const title = titles[0] || cleanCardField(extractXmlAttr(msgAttrs, 'brief'), 140);
   let desc = summaries[0] || '';
   if (desc === title) desc = '';

@@ -1,12 +1,26 @@
 import { generateImageWithCodex } from './codex-imagegen.js';
-import { detectRefImageMime, generateImageViaComfyUi, generateImageViaOpenAiCompat } from './ref-image-lib.js';
+import { DEFAULT_STUDIO_CONFIG, detectRefImageMime, generateImageViaComfyUi, generateImageViaOpenAiCompat } from './ref-image-lib.js';
 import { FLOW_LABELS } from './flow-options.js';
 import { generateImageWithFlow } from './flow-imagegen.js';
 import { generateImageWithAgy } from './agy-imagegen.js';
 
-// Reserve the last 15 s of the 150 s OneBot request for sending the image.
+// Leave room in the OneBot request for delivery after generation.
 // All attempts in a single call share the same start time, including the Flow queue.
 const STUDIO_BUDGET_MS = 135_000;
+
+// Decode only as many attachments as still fit in this request, preserving message order.
+export function decodeReferenceImages(items, remaining) {
+  const refs = [];
+  for (const item of items) {
+    if (refs.length >= remaining) break;
+    if (!item?.data) continue;
+    refs.push({
+      buffer: Buffer.from(item.data, 'base64'),
+      mimeType: item.mimeType || 'image/jpeg',
+    });
+  }
+  return refs;
+}
 
 export async function generateFlowFirst(input, flow = generateImageWithFlow, agy = generateImageWithAgy, codex = generateImageWithCodex) {
   const start = Date.now();
@@ -36,7 +50,7 @@ export async function generateAgyFirst(input, agy = generateImageWithAgy, codex 
       const image = await codex({ ...input, timeoutMs: remaining });
       return { ...image, elapsedMs: Date.now() - start, imageProvider:'codex', engineLabel: 'Codex CLI（' + error.message + '，兜底）' };
     } catch (fallback) {
-      if (fallback.code === 'moderation_blocked') throw fallback;
+      if (fallback.code === 'moderation_blocked' || fallback.code === 'outcome_unknown' || fallback.retryable === false) throw fallback;
       throw new Error(error.message + '，Codex 兜底失败：' + fallback.message, { cause: fallback });
     }
   }
@@ -62,7 +76,7 @@ export async function generateStudioImage(config, { referenceImages = [], ...opt
       if (!config.apiBaseUrl || !config.apiKey) throw new Error('请先保存 OpenAI 兼容接口地址和密钥。');
       return { ...await generateImageViaOpenAiCompat({
         ...input, baseUrl: config.apiBaseUrl, authToken: config.apiKey,
-        model: config.model || 'gpt-image-1', timeoutMs: 90_000,
+        model: config.model || DEFAULT_STUDIO_CONFIG.model, timeoutMs: 90_000,
       }), engineLabel: 'OpenAI 兼容接口' };
     case 'comfyui':
       if (!config.comfyuiBaseUrl) throw new Error('请先设置本地 ComfyUI 地址。');

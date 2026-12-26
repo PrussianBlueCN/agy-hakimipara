@@ -1,7 +1,40 @@
 <section id="section-slang" data-page="slang" class="card span-all">
       <h2>黑话词库</h2>
-      <div class="meta">自动从群聊提炼新梗候选并联网考证，人工确认后注入聊天上下文供猫猫自然运用。<span class="apple-help-tip" tabindex="0" role="note" aria-label="查看黑话学习流程" data-tip="猫猫也可通过 qq_slang_submit 提交陌生词；候选词支持批量联网考证，审核确认后才会写入黑话词库生效。">?</span></div>
+      <div class="meta">自动从群聊提炼新梗候选并联网考证，支持一键导入精选热梗包、遇陌生新梗实时联网秒查与全自动免审入库。<span class="apple-help-tip" tabindex="0" role="note" aria-label="查看黑话学习流程" data-tip="内置精选梗库导入后直接生效无需审批；开启不懂自动联网查梗后，遇到未收录热梗也会实时检索接梗，不再卡死长考。">?</span></div>
       <div class="slang-quick v2-hub-grid" id="slangQuickSwitches"></div>
+
+      <div class="lg-inset-group u-mt-10" id="slangStarterPacksCard">
+        <div class="lg-inset-row" style="justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <strong style="font-size:13px">精选热梗库直导与免审批快捷台</strong>
+            <span class="meta">导入即确认生效（零人工审批），含哈基米叮咚鸡南北绿豆及二次元游戏抽象热梗</span>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <button type="button" id="slangEnableFullAutoBtn" class="small">一键开启全自动学梗免审批</button>
+            <button type="button" id="slangImportAllPacksBtn" class="small">一键导入全部精选梗库</button>
+            <button type="button" id="slangExportJsonBtn" class="small">导出词库 JSON</button>
+          </div>
+        </div>
+        <div class="lg-inset-row" id="slangBuiltinPackRow" style="gap:8px;flex-wrap:wrap"></div>
+        <div class="lg-inset-row" style="gap:8px;flex-wrap:wrap;align-items:center">
+          <input class="u-flex-1" type="text" id="slangOnlineLookupTerm" placeholder="输入看不懂的新梗或黑话（如：叮咚鸡 / 南北绿豆），实时联网查释义并直接免审入库">
+          <button type="button" id="slangOnlineLookupSaveBtn" class="small">联网查梗并直接入库</button>
+          <button type="button" id="slangOnlineLookupPreviewBtn" class="small">仅查释义填入下方</button>
+        </div>
+        <details style="padding:4px 2px 2px">
+          <summary class="meta" style="cursor:pointer;user-select:none">批量粘贴或导入外部梗库文件（支持 JSON / 每行「词条：含义」 / Markdown / TSV）</summary>
+          <div style="margin-top:8px;display:flex;flex-direction:column;gap:8px">
+            <textarea id="slangBatchImportText" rows="4" style="width:100%;resize:vertical;font-family:var(--font-mono,monospace);font-size:12px" placeholder="支持直接粘贴每行一条「词条：含义」（如 叮咚鸡：空耳谐音梗，常与哈基米南北绿豆连用）或 JSON 数组 [{&quot;content&quot;:&quot;...&quot;,&quot;meaning&quot;:&quot;...&quot;}]"></textarea>
+            <div class="row" style="gap:10px;flex-wrap:wrap;align-items:center;justify-content:space-between">
+              <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+                <input type="file" id="slangBatchImportFile" accept=".json,.txt,.md,.csv,.tsv" style="max-width:240px;font-size:12px">
+                <label class="meta" style="display:inline-flex;align-items:center;gap:4px"><input class="u-w-auto" type="checkbox" id="slangBatchImportOverwrite"> 覆盖同名已有词条</label>
+              </div>
+              <button type="button" id="slangBatchImportSubmitBtn" class="small">解析并免审导入词库</button>
+            </div>
+          </div>
+        </details>
+      </div>
 
       <div class="slang-tabs v2-main-tabs" id="slangMainTabs" role="tablist" aria-label="黑话词库状态分组">
         <button type="button" class="slang-tab v2-main-tab active is-active" data-slang-tab="candidate" role="tab" aria-selected="true">候选词</button>
@@ -100,7 +133,7 @@
           <label class="u-flex-1">后台自动提取黑话（开启后会定时开后台学习会话，桌面端会弹完成通知）</label><input class="u-w-auto" type="checkbox" id="slangAutoExtract">
         </div>
         <div class="row">
-          <label class="u-flex-1">触发提取最少消息数</label><input class="u-w-90" type="number" id="slangExtractMin" min="1">
+          <label class="u-flex-1">触发提取最少消息数</label><input class="u-w-90" type="number" id="slangExtractMin" min="1" max="200">
         </div>
         <div class="row">
           <label class="u-flex-1">提取冷却（毫秒）</label><input class="u-w-110" type="number" id="slangCooldown" min="0" step="1000">
@@ -123,6 +156,9 @@
         <div class="row">
           <label class="u-flex-1">研究通过自动确认生效（全自动入库）</label><input class="u-w-auto" type="checkbox" id="slangAutoConfirm">
         </div>
+        <div class="row">
+          <label class="u-flex-1">遇到未收录新梗自动联网查释义（防长考卡死接梗）</label><input class="u-w-auto" type="checkbox" id="slangOnlineLookup" checked>
+        </div>
         <div class="row u-mt-8">
           <button id="slangConfigSave" class="small">保存黑话参数</button>
           <span class="meta" id="slangConfigMsg"></span>
@@ -130,7 +166,7 @@
         </div>
       </details>
     </section>
-<section id="section-reference" data-page="reference" class="card span-all" style="display:none">
+<section id="section-reference" data-page="reference" class="card span-all" data-dev-only="1" style="display:none">
       <h2>隔离沙箱 MCP 工具清单</h2>
       <div class="meta">由插件内置的隔离沙箱 MCP 服务提供给 Antigravity CLI 猫猫会话，PreToolUse 守卫硬拦截一切非白名单宿主机工具。</div>
       <table>
@@ -156,36 +192,36 @@
       </table>
       <div class="meta u-mt-10">发言模式工具：qq_get_prompt / qq_get_unread_messages / qq_get_recent_messages / qq_social_state / qq_send_burst / qq_send_message / qq_wait_for_messages / qq_set_wake_config / qq_mark_read / qq_memory_* / qq_slang_query / qq_slang_submit 等。</div>
     </section>
-    <div class="page-jump-nav v2-main-tabs span-all" id="accessJumpNav" data-page="access" role="tablist" aria-label="访问与安全快速定位">
+    <div class="page-jump-nav v2-main-tabs span-all" id="accessJumpNav" data-page="access" role="tablist" aria-label="访问与安全快速定位" hidden>
       <button type="button" class="v2-main-tab is-active" data-jump-target="section-remote-task" role="tab" aria-selected="true"><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4 14h7l-1 8 9-12h-7l1-8z"/></svg>远程派活 (/agy)</button>
       <button type="button" class="v2-main-tab" data-jump-target="section-join-requests" role="tab" aria-selected="false"><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M19 8v6M16 11h6"/></svg>入群与好友审批</button>
-      <button type="button" class="v2-main-tab" data-jump-target="section-bot-permissions" role="tab" aria-selected="false"><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l8 3v6c0 4.8-3.4 8-8 9-4.6-1-8-4.2-8-9V6z"/><path d="m9 12 2 2 4-4"/></svg>22 项动作权限</button>
+      <button type="button" class="v2-main-tab" data-jump-target="section-bot-permissions" role="tab" aria-selected="false"><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l8 3v6c0 4.8-3.4 8-8 9-4.6-1-8-4.2-8-9V6z"/><path d="m9 12 2 2 4-4"/></svg>23 项动作权限</button>
       <button type="button" class="v2-main-tab" data-jump-target="section-security" role="tab" aria-selected="false"><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4.5" y="10.5" width="15" height="10" rx="2.2"/><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3"/></svg>拦截与钩子</button>
-      <button type="button" class="v2-main-tab" data-jump-target="section-token" role="tab" aria-selected="false"><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="7.5" cy="15.5" r="4.5"/><path d="m21 3-9.6 9.6M15.5 8.5l2.5 2.5M18.5 5.5 21 8"/></svg>控制台令牌</button>
-      <button type="button" class="v2-main-tab" data-jump-target="section-generic-channel" role="tab" aria-selected="false"><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3v5M15 3v5"/><path d="M6 8h12v3.5a6 6 0 0 1-12 0Z"/><path d="M12 17.5V21"/></svg>通用桥接</button>
+      <button type="button" class="v2-main-tab" data-jump-target="section-token" data-dev-only="1" role="tab" aria-selected="false"><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="7.5" cy="15.5" r="4.5"/><path d="m21 3-9.6 9.6M15.5 8.5l2.5 2.5M18.5 5.5 21 8"/></svg>控制台令牌</button>
+      <button type="button" class="v2-main-tab" data-jump-target="section-generic-channel" data-dev-only="1" role="tab" aria-selected="false"><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3v5M15 3v5"/><path d="M6 8h12v3.5a6 6 0 0 1-12 0Z"/><path d="M12 17.5V21"/></svg>通用桥接</button>
     </div>
-    <section id="section-remote-task" data-page="access" class="card span-all">
+    <section id="section-remote-task" data-page="sessions" class="card span-all">
       <div class="card-head-unified">
         <div>
-          <h2>反重力远程派活（/agy · #agy）</h2>
-          <div class="meta">通过 QQ（<code>/agy</code>）或微信（<code>#agy</code>）异步派发桌面端完整权限任务，默认物理关闭。<span class="apple-help-tip" tabindex="0" role="note" aria-label="查看远程派活安全机制" data-tip="关闭时彻底卸载 qq_remote_task 工具、清空预热池并吊销全部任务令牌；开启后仅放行主人与白名单管理员，支持 || 首泡流式回传与 #答 秒级拍板。">?</span></div>
+          <h2>AGY 远程任务</h2>
+          <div class="meta">主人和下方授权的管理员可以从 QQ 操作服务器。请只给可信任的人授权。<span class="apple-help-tip" tabindex="0" role="note" aria-label="查看远程任务权限" data-tip="关闭后中止运行和排队的任务，清空预热会话并吊销任务令牌。已经写入的文件保留在服务器上。">?</span></div>
         </div>
         <div class="card-head-actions" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-          <span class="pill b" id="rtStatusBadge">物理已关闭 · MCP 已卸载</span>
+          <span class="pill b" id="rtStatusBadge">正在读取…</span>
           <button type="button" class="small" id="rtRefreshBtn"><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>刷新状态</button>
-          <button type="button" class="small primary" id="rtSaveBtn">保存派活配置</button>
+          <button type="button" class="small primary" id="rtSaveBtn" disabled>保存派活配置</button>
         </div>
       </div>
       <div class="setting-list">
         <label class="setting-row u-pointer">
           <div class="setting-row-info">
-            <span class="setting-row-title">启用反重力远程派活（物理总开关）</span>
-            <div class="setting-row-desc">切换即刻热生效；关闭将立即中止在途任务、清空预热池并热卸载派活工具。</div>
+            <span class="setting-row-title">启用远程任务</span>
+            <div class="setting-row-desc">切换立即生效。关闭会中止任务并清空预热会话。</div>
           </div>
-          <div class="setting-row-ctrl"><input type="checkbox" id="rtEnabled"></div>
+          <div class="setting-row-ctrl"><input type="checkbox" id="rtEnabled" disabled></div>
         </label>
       </div>
-      <div class="meta">远程派活仅使用订阅额度。QQ 用 <code>/agy --file 任务内容</code> 将成品附件发回原会话。</div>
+      <div class="meta">发 <code>/agy 任务</code> 一律新开对话。发 <code>/agy resume</code> 查看最近的对话，直接引用其中一条消息就能接着做。</div>
       <div id="rtConfigBody" style="margin-top:10px;transition:opacity .18s ease">
         <div class="row" style="gap:14px;flex-wrap:wrap;align-items:flex-end">
           <div style="flex:1;min-width:190px">
@@ -197,32 +233,52 @@
             <select id="rtEffort"><option value="">模型默认</option></select>
           </div>
           <div class="u-flex-2-min240">
-            <label for="rtExtraAllowedIds">额外允许的管理员 ID（微信数字 ID / 副管理 QQ，逗号分隔）</label>
-            <input type="text" id="rtExtraAllowedIds" placeholder="QQ 默认放行主人 ownerQQ；微信请填本人微信数字 ID（如 800000001）">
+            <label for="rtExtraAllowedIds">额外授权的 QQ 号或微信数字 ID</label>
+            <input type="text" id="rtExtraAllowedIds" placeholder="用逗号分隔，留空仅允许主人">
           </div>
         </div>
         <div class="row" style="margin-top:8px;gap:14px;flex-wrap:wrap;align-items:flex-end">
           <div class="u-flex-2-min240">
-            <label for="rtAckText">接单秒回提示语（支持 <code>{taskId}</code> 与 <code>{model}</code> 占位符）</label>
-            <input type="text" id="rtAckText" placeholder="已接单 [{taskId}]（{model}），完成后自动直发回传~">
+            <label for="rtAckText">接单回复（<code>{taskId}</code> 为对话编号，<code>{model}</code> 为模型）</label>
+            <input type="text" id="rtAckText" placeholder="已接单 [{taskId}]（{model}），完成后发回这里。">
+          </div>
+          <div style="flex:0 1 auto;min-width:155px">
+            <label for="rtResumeCount"><code>/agy resume</code> 最多列出</label>
+            <select id="rtResumeCount">
+              <option value="3">最近 3 个对话</option>
+              <option value="4" selected>最近 4 个对话</option>
+              <option value="5">最近 5 个对话</option>
+            </select>
           </div>
           <div style="flex:0 0 auto;display:flex;gap:8px;align-items:center">
-            <button type="button" class="small" id="rtPrewarmBtn" title="提前在后台建立一个干净备用会话，使下一发 /agy 享受 0ms 建连直发"><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3c2.5 3 4.8 5.2 4.8 9a4.8 4.8 0 0 1-9.6 0c0-2 .8-3.8 2.1-5.2 0 1.6.9 2.5 1.8 2.5.7 0 1.2-.8.9-6.3Z"/></svg>预热备用槽</button>
+            <button type="button" class="small" id="rtPrewarmBtn" title="提前在桌面客户端建立一个空白备用会话"><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3c2.5 3 4.8 5.2 4.8 9a4.8 4.8 0 0 1-9.6 0c0-2 .8-3.8 2.1-5.2 0 1.6.9 2.5 1.8 2.5.7 0 1.2-.8.9-6.3Z"/></svg>预热备用会话</button>
           </div>
         </div>
         <div class="lg-inset-group u-mt-10">
           <div class="lg-inset-row apple-check-chip-grid">
             <label class="apple-check-chip"><input class="u-w-auto" type="checkbox" id="rtAllowWechat"><span>同时允许微信 <code>#agy</code> 触发</span></label>
-            <label class="apple-check-chip"><input class="u-w-auto" type="checkbox" id="rtStreamFirstBubble" checked><span>启用 <code>||</code> 首泡流式抢跑</span></label>
+            <label class="apple-check-chip"><input class="u-w-auto" type="checkbox" id="rtStreamFirstBubble" checked><span>提前发送首条进度消息</span></label>
             <label class="apple-check-chip"><input class="u-w-auto" type="checkbox" id="rtBootPrewarm" checked><span>自动预热桌面订阅会话</span></label>
             <span class="meta" id="rtSaveMsg" role="status"></span>
           </div>
         </div>
         <div class="meta" id="rtRouteHint" role="status"></div>
-        <div id="rtTaskList" class="meta lg-inset-box u-mt-10">当前处于物理关闭状态。</div>
+        <div id="rtTaskList" class="meta lg-inset-box u-mt-10">正在读取任务状态…</div>
+        <details class="settings-group u-mt-10" id="rtUsageGuideDetails">
+          <summary>如何新开、续接任务和接收文件</summary>
+          <div class="settings-content meta" style="line-height:1.7">
+            <p><b>在 QQ 查用法</b>　主人和派活白名单成员可发 <code>/agyhelp</code> 查看指令速查表。查用法不会启动任务，也不会续接对话。</p>
+            <p><b>新开对话</b>　<code>/agy 整理一份周报</code> 和 <code>/agy 新建 整理一份周报</code> 都会新开一段。普通聊天不会触发派活。</p>
+            <p><b>继续做周报</b>　发 <code>/agy resume</code>，机器人会把你在本聊天中可以续接的对话分条发来，每个对话一条消息。直接引用周报那条说「加个封面」即可，上一轮还在运行时会排队。也可以引用原任务的回执或结果追问。</p>
+            <p><b>按编号找对话</b>　假设周报的编号是 T2，即使它已经排在最近几条之外，也可以发 <code>/agy resumeT2</code> 查看标题和状态。这样不会重跑周报，之后的普通消息仍是闲聊。要直接续接，可以发 <code>/agy T2 加个封面</code>、<code>/agy resumeT2 加个封面</code> 或 <code>/agy 继续 T2 加个封面</code>。对话编号保持为 T2。</p>
+            <p><b>接收文件</b>　QQ 会把周报、表格、图片等明确成品发回原聊天。改代码、查日志只回文字。交付方式不明确时会先问你。仍可用 <code>/agy --file 生成一份 PDF 周报</code> 明确要求附件。每次只发本轮交付目录中的一个成品，最大 10 MiB。</p>
+            <p><b>查看和取消</b>　<code>/agy 状态</code> 查看任务进度。<code>/agy 取消 T2</code> 或引用任务消息回复「取消」能停止该任务。新开对话和取消任务都不会撤销已经写入的文件。</p>
+            <p><b>临时选模型</b>　例如 <code>/agy --flash 查看磁盘余量</code>，也可用 <code>--pro</code> 或 <code>--flash_lite</code>。微信需单独开启，派活时用 <code>#agy</code>。</p>
+          </div>
+        </details>
       </div>
     </section>
-    <section id="section-join-requests" data-page="access" class="card span-all">
+    <section id="section-join-requests" data-page="sessions" class="card span-all">
       <div class="card-head-unified">
         <div>
           <h2>入群与好友申请审批</h2>
@@ -239,7 +295,7 @@
         <label class="setting-row u-pointer">
           <div class="setting-row-info">
             <span class="setting-row-title">启用入群与好友 0-Token 审批（物理总开关）</span>
-            <div class="setting-row-desc">接管白名单群与好友申请事件；主动群管动作由下方「22 项动作权限」独立门控。</div>
+            <div class="setting-row-desc">接管白名单群与好友申请事件；主动群管动作由下方「23 项动作权限」独立门控。</div>
           </div>
           <div class="setting-row-ctrl"><input type="checkbox" id="jrEnabled"></div>
         </label>
@@ -330,14 +386,15 @@
         <div id="jrListContainer" class="tool-log-table u-mt-10">当前处于物理关闭状态。</div>
       </div>
     </section>
-<section id="section-bot-permissions" data-page="access" class="card span-all">
+<section id="section-bot-permissions" data-page="sessions" class="card span-all">
       <div class="card-head-unified">
         <div>
-          <h2>22 项细粒度动作权限表与防刷屏</h2>
-          <div class="meta">深冻结 22 项动作权限（踢人、禁言、@全体等 6 项高危动作默认锁死），支持单群覆写即时生效。</div>
+          <h2>23 项细粒度动作权限表与防刷屏</h2>
+          <div class="meta">深冻结 23 项动作权限（踢人、禁言、@全体等 7 项高危动作默认锁死），支持单群覆写即时生效。</div>
         </div>
         <div class="card-head-actions">
-          <button type="button" class="small primary" id="permSaveBtn">保存权限矩阵</button>
+          <button type="button" class="small primary" id="permSaveBtn" disabled>保存权限矩阵</button>
+          <button type="button" class="small" id="permRetryBtn" hidden>重试读取</button>
         </div>
       </div>
       <div class="lg-inset-group u-mt-8">
@@ -369,20 +426,6 @@
         </div>
       </div>
       <div id="permGroupOverridesList" class="meta" style="margin-top:8px"></div>
-    </section>
-<section id="section-silent" data-page="overview" class="card">
-      <div class="wake-monitor-head" style="margin:0;align-items:center">
-        <div class="silent-head-info">
-          <h2 style="margin:0">静默开关</h2>
-          <div class="meta u-m-0">静默时群友消息不投递 agent，仅管理员可对话。</div>
-        </div>
-        <div class="row u-no-shrink silent-ctrl-row">
-          <span class="silent-state-label" id="silentStateText">正常接话</span>
-          <label class="v2-switch" title="切换静默模式"><input type="checkbox" role="switch" id="silentToggle" aria-label="切换静默模式"><span></span></label>
-          <button id="silentOn" class="small" hidden>开启静默</button>
-          <button id="silentOff" class="small" hidden>恢复正常</button>
-        </div>
-      </div>
     </section>
 <section id="section-feedback" data-page="overview" class="card">
       <div class="fb-row">
@@ -432,14 +475,10 @@
             </div>
           </div>
 
+          <div id="msQuotaFallbackBanner" class="meta" hidden style="margin:0 0 10px;padding:8px 12px;border-radius:10px;border:1px solid rgba(245,158,11,0.38);background:rgba(245,158,11,0.10);color:var(--warn,#f59e0b);line-height:1.5;font-size:12.5px"></div>
+
           <div class="ms-config-grid">
           <div class="ms-model-studio-body">
-            <div class="ms-vendor-tabs ms-vendor-sidebar" id="msVendorTabs" hidden>
-              <button type="button" data-ms-vendor="all" class="active">全部</button>
-              <button type="button" data-ms-vendor="gemini"><img class="ms-vendor-logo" src="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2024%2024%22%3E%3Cdefs%3E%3CclipPath%20id%3D%22g%22%3E%3Cpath%20d%3D%22M12%201C12.35%206.8%2017.2%2011.65%2023%2012C17.2%2012.35%2012.35%2017.2%2012%2023C11.65%2017.2%206.8%2012.35%201%2012C6.8%2011.65%2011.65%206.8%2012%201Z%22%2F%3E%3C%2FclipPath%3E%3CradialGradient%20id%3D%22gr%22%20cx%3D%22.5%22%20cy%3D%22.08%22%20r%3D%22.65%22%3E%3Cstop%20offset%3D%220%22%20stop-color%3D%22%23EA4335%22%2F%3E%3Cstop%20offset%3D%221%22%20stop-color%3D%22%23EA4335%22%20stop-opacity%3D%220%22%2F%3E%3C%2FradialGradient%3E%3CradialGradient%20id%3D%22gy%22%20cx%3D%22.08%22%20cy%3D%22.5%22%20r%3D%22.65%22%3E%3Cstop%20offset%3D%220%22%20stop-color%3D%22%23FBBC04%22%2F%3E%3Cstop%20offset%3D%221%22%20stop-color%3D%22%23FBBC04%22%20stop-opacity%3D%220%22%2F%3E%3C%2FradialGradient%3E%3CradialGradient%20id%3D%22gg%22%20cx%3D%22.5%22%20cy%3D%22.92%22%20r%3D%22.65%22%3E%3Cstop%20offset%3D%220%22%20stop-color%3D%22%2334A853%22%2F%3E%3Cstop%20offset%3D%221%22%20stop-color%3D%22%2334A853%22%20stop-opacity%3D%220%22%2F%3E%3C%2FradialGradient%3E%3CradialGradient%20id%3D%22gb%22%20cx%3D%22.92%22%20cy%3D%22.5%22%20r%3D%22.65%22%3E%3Cstop%20offset%3D%220%22%20stop-color%3D%22%234285F4%22%2F%3E%3Cstop%20offset%3D%221%22%20stop-color%3D%22%234285F4%22%20stop-opacity%3D%220%22%2F%3E%3C%2FradialGradient%3E%3C%2Fdefs%3E%3Cg%20clip-path%3D%22url(%23g)%22%3E%3Crect%20width%3D%2224%22%20height%3D%2224%22%20fill%3D%22%234285F4%22%2F%3E%3Crect%20width%3D%2224%22%20height%3D%2224%22%20fill%3D%22url(%23gy)%22%2F%3E%3Crect%20width%3D%2224%22%20height%3D%2224%22%20fill%3D%22url(%23gg)%22%2F%3E%3Crect%20width%3D%2224%22%20height%3D%2224%22%20fill%3D%22url(%23gr)%22%2F%3E%3Crect%20width%3D%2224%22%20height%3D%2224%22%20fill%3D%22url(%23gb)%22%2F%3E%3C%2Fg%3E%3C%2Fsvg%3E" alt="" aria-hidden="true"><span>Gemini</span></button>
-              <button type="button" data-ms-vendor="claude"><img class="ms-vendor-logo" src="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2024%2024%22%20fill%3D%22none%22%20stroke%3D%22%23D97757%22%20stroke-width%3D%221.9%22%20stroke-linecap%3D%22round%22%3E%3Cpath%20d%3D%22M12%202.2V8.2M12%2015.8V21.8M2.2%2012H8.2M15.8%2012H21.8M5.1%205.1L9.3%209.3M14.7%2014.7L18.9%2018.9M18.9%205.1L14.7%209.3M9.3%2014.7L5.1%2018.9M8.3%203.1L10.5%208.5M13.5%2015.5L15.7%2020.9M20.9%208.3L15.5%2010.5M8.5%2013.5L3.1%2015.7M15.7%203.1L13.5%208.5M10.5%2015.5L8.3%2020.9M20.9%2015.7L15.5%2013.5M8.5%2010.5L3.1%208.3%22%2F%3E%3C%2Fsvg%3E" alt="" aria-hidden="true"><span>Claude</span></button>
-              <button type="button" data-ms-vendor="other">◎ 其他</button>
-            </div>
             <div id="msModelGrid" class="ms-model-rows" role="radiogroup" aria-label="选择基座模型"><div class="skeleton-list" aria-hidden="true" style="grid-column:1 / -1"><div class="skeleton-line is-tall is-full"></div><div class="skeleton-line is-mid"></div></div></div>
           </div>
 
@@ -458,43 +497,115 @@
           <input type="hidden" id="dshModelSelect" value="">
           <input type="hidden" id="dshEffortSelect" value="">
 
-          <div class="ms-save-row">
-            <div style="display:flex;align-items:center;flex-wrap:wrap;gap:8px;min-width:0;flex:1 1 auto">
-              <button id="dshEffortSave" type="button" class="primary" hidden>应用全局模型与思考程度</button>
-              <span class="meta u-m-0" id="dshEffortNote" style="font-size:11px;opacity:0.82"></span>
-            </div>
-          </div>
           <div class="meta" id="dshEffortSideEffect" style="margin-top:2px;font-size:11px"></div>
 
-          <details class="settings-group ms-engine-details" id="obAgyEngineDetails">
-            <summary><span style="display:inline-flex;align-items:center;gap:6px"><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 3v3M15 3v3M9 18v3M15 18v3M3 9h3M3 15h3M18 9h3M18 15h3"/></svg>高级 · AI 推理引擎与额度</span></summary>
+          <details class="settings-group ms-engine-details" id="smallModelHubDetails">
+            <summary><span style="display:inline-flex;align-items:center;gap:6px"><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4 14h7l-1 8 9-12h-7l1-8Z"/></svg>小模型 · 唤醒预判与轻量后台</span></summary>
             <div class="settings-content">
-              <div class="lg-inset-box" style="padding:12px 14px">
-          <div class="row" style="flex-wrap:wrap;gap:10px;margin-bottom:10px">
-            <label for="quotaPolicy">主对话额度</label>
-            <select id="quotaPolicy" disabled>
-              <option value="api-first">API 优先，订阅兜底</option>
-              <option value="api-only">仅使用 API</option>
-              <option value="account-only">仅使用订阅</option>
-              <option value="account-first">订阅优先，API 兜底</option>
-            </select>
-            <label for="quotaDaily">API 每日回合上限</label>
-            <input id="quotaDaily" type="number" min="0" step="1" value="0" style="width:100px">
-            <span class="meta">0 表示不限制</span>
-          </div>
-          <div class="row" style="flex-wrap:wrap;gap:10px;margin-bottom:10px">
-            <label id="quotaLegacy" hidden><input type="checkbox" id="quotaKeepLegacy"> 保留旧版 API 指定模型 <code id="quotaLegacyId"></code>（取消后跟随上方选择）</label>
-            <label for="quotaKey">Gemini API Key</label>
-            <input id="quotaKey" class="u-flex-1-min220" type="password" autocomplete="new-password" spellcheck="false" placeholder="留空保留原密钥">
-            <label><input id="quotaClear" type="checkbox"> 清除本地密钥</label>
-          </div>
-          <div class="row" style="flex-wrap:wrap;gap:10px;margin-bottom:6px">
-            <span id="quotaStatus" role="status" class="meta">正在读取额度设置…</span>
-            <button type="button" class="small" id="quotaRefresh">刷新用量</button>
-          </div>
-          <p class="meta">聊天按所选模型和思考强度匹配渠道。优先渠道不支持该档位或额度耗尽时，按策略切换。仅使用单一渠道时不会跨渠道。远程派活只走订阅。API 通道需要 agy CLI。密钥保存在本机，未配置时默认走订阅。回合数包含失败尝试，按美国太平洋时间零点重置。每回合可能产生多次计费请求。选择下方的 OpenAI 或 Google 官方 API 直连时，直接使用对应接口配置，跳过此额度策略。</p>
+              <div class="smh-panel" id="smallModelHubPanel" style="margin-top:0;border:none;background:transparent;padding:0;box-shadow:none">
+            <div class="smh-grid-2col">
+              <div class="smh-col">
+                <label class="smh-label" for="smhModelSelect">小模型（唤醒预判 &amp; 轻量后台）</label>
+                <select id="smhModelSelect" data-no-autosave="1" aria-label="选择唤醒预判与后台轻量任务小模型">
+                  <option value="off">不使用小模型（纯 0-Token 本地规则）</option>
+                  <option value="custom-openai">自定义 OpenAI 兼容 API / 免费 Flash 渠道…</option>
+                </select>
+                <div class="meta smh-subhint" id="smhCurrentModelHint">只输出 YES/NO 或极短 JSON，实测约 100 Token/次；选最便宜的 Flash/Low 档即可。</div>
               </div>
-              <div class="meta ms-route-debug-line">所选模型：<code id="msResolvedIdPreview">—</code></div>
+              <div class="smh-col">
+                <label class="smh-label" for="smhStrategySelect">预判范围与策略</label>
+                <select id="smhStrategySelect" data-no-autosave="1" aria-label="选择唤醒预判范围与拦截策略">
+                  <option value="hybrid_active">只判软触发 · 规则初筛 + 小模型灰区精判（推荐）</option>
+                  <option value="llm_all_active">只判软触发 · 全量小模型直判（适合免费 Flash）</option>
+                  <option value="rule_active">只判软触发 · 纯 0-Token 规则拦截</option>
+                  <option value="shadow">仅试跑统计（先观察命中率，不实际拦截）</option>
+                  <option value="off">关闭唤醒预判</option>
+                </select>
+                <div class="meta smh-subhint">硬触发（@ / 叫名字 / 引用 / 拍一拍 / 私聊）默认直接唤醒，不浪费判断 Token。</div>
+              </div>
+            </div>
+
+            <div id="smhOpenaiBox" class="smh-openai-row" hidden>
+              <div style="flex:2;min-width:190px">
+                <label for="smhOpenaiUrl">小模型 API Base URL（留空复用主 API）</label>
+                <input type="text" id="smhOpenaiUrl" data-no-autosave="1" placeholder="例如 https://api.siliconflow.cn/v1 或 http://127.0.0.1:11434/v1">
+              </div>
+              <div style="flex:1.2;min-width:150px">
+                <label for="smhOpenaiModel">小模型名称</label>
+                <input type="text" id="smhOpenaiModel" data-no-autosave="1" placeholder="如 gemini-2.5-flash / Qwen2.5-7B">
+              </div>
+              <div style="flex:1.2;min-width:150px">
+                <label for="smhOpenaiKey">独立 API Key（可选）</label>
+                <input type="password" id="smhOpenaiKey" data-no-autosave="1" placeholder="留空自动复用主 API Key" autocomplete="new-password">
+              </div>
+              <div class="smh-openai-actions">
+                <button type="button" class="small primary" id="smhOpenaiSaveBtn">保存</button>
+                <button type="button" class="small" id="smhTestBtn">测速</button>
+              </div>
+              <div style="flex:1 0 100%">
+                <label class="smh-label"><input type="checkbox" id="smhDisableThinking" aria-describedby="smhThinkingHint" data-no-autosave="1"> 关闭思考模式</label>
+                <div id="smhThinkingHint" class="meta smh-subhint">推荐 GLM-4.7-Flash、Qwen3 等模型开启，可缩短等待、减少空回复。备用模型请单独勾选。</div>
+              </div>
+              <details style="flex:1 0 100%;min-width:0">
+                <summary>备用模型（可选，最多 5 个）</summary>
+                <p class="meta">网络错误、超时、429 或 5xx 时顺序重试，共用超时预算。仅添加可信服务。带密钥时须用 HTTPS 或本机回环地址，改址需重填密钥。点击「保存」或「测速」提交列表。</p>
+                <ol id="smhFallbacks"></ol>
+                <button type="button" class="small" id="smhAddFallback">＋ 添加备用模型</button>
+                <button type="button" class="small" id="smhReloadFallbacks">重载备用列表</button>
+                <template id="smhFallbackRow">
+                  <li><div class="smh-openai-row">
+                    <label><input type="checkbox" data-enabled data-no-autosave="1"> 启用</label>
+                    <input type="url" aria-label="备用 Base URL" placeholder="https://…/v1" maxlength="300" data-no-autosave="1">
+                    <input type="text" aria-label="备用模型名称" placeholder="模型名称" maxlength="100" data-no-autosave="1">
+                    <input type="password" aria-label="备用 API Key" placeholder="独立 API Key（可选）" autocomplete="new-password" maxlength="240" data-no-autosave="1">
+                    <label><input type="checkbox" data-disable-thinking data-no-autosave="1"> 关思考</label>
+                    <label><input type="checkbox" data-clear data-no-autosave="1"> 清除密钥</label>
+                    <div class="smh-openai-actions">
+                      <button type="button" class="small" data-up>上移</button>
+                      <button type="button" class="small" data-down>下移</button>
+                      <button type="button" class="small" data-remove>删除</button>
+                    </div>
+                  </div></li>
+                </template>
+              </details>
+            </div>
+
+            <div class="smh-stats-bar">
+              <div class="smh-stats-left">
+                <strong class="smh-stats-title">判据统计</strong>
+                <span class="meta" id="smhStatsSummary">读取中…</span>
+              </div>
+              <div class="smh-stats-right">
+                <span class="meta" id="smhSaveStatus" role="status"></span>
+                <button type="button" class="small" id="smhResetStatsBtn">清空统计</button>
+              </div>
+            </div>
+
+            <details class="smh-tasks-drawer" id="smhTasksDetails">
+              <summary>小模型顺带接管的后台任务与规则阈值</summary>
+              <div class="smh-tasks-body">
+                <div class="apple-check-chip-grid">
+                  <label class="apple-check-chip"><input class="u-w-auto" type="checkbox" id="smhTaskSleepChk" data-no-autosave="1"><span>夜间 Sleep 记忆离线归纳（跨天提炼群友画像）</span></label>
+                  <label class="apple-check-chip"><input class="u-w-auto" type="checkbox" id="smhCleanupSemantic" data-no-autosave="1"><span>自动永久删除新完成的一次性语义会话（仅 client-ls，保留历史归档）</span></label>
+                  <label class="apple-check-chip"><input class="u-w-auto" type="checkbox" id="smhTaskRolloverChk" data-no-autosave="1" checked><span>长会话换窗智能前情摘要（未配自动回退 0-Token）</span></label>
+                  <label class="apple-check-chip"><input class="u-w-auto" type="checkbox" id="smhTaskAffectionChk" data-no-autosave="1"><span>好感度后台异步复评（未内联打分回合自动微调）</span></label>
+                </div>
+                <div class="smh-threshold-row">
+                  <label for="smhThresholdSlider">0-Token 规则初筛严格度</label>
+                  <input type="range" id="smhThresholdSlider" class="lg-slider" data-no-autosave="1" min="15" max="85" step="5" value="45" style="max-width:180px">
+                  <strong class="u-accent" id="smhThresholdVal">0.45</strong>
+                  <span class="meta">（越往右拦水话越严格）</span>
+                </div>
+              </div>
+            </details>
+              </div>
+            </div>
+          </details>
+
+          <details class="settings-group ms-engine-details" id="obAgyEngineDetails">
+            <summary><span style="display:inline-flex;align-items:center;gap:6px"><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 3v3M15 3v3M9 18v3M15 18v3M3 9h3M3 15h3M18 9h3M18 15h3"/></svg>高级 · AI 推理引擎、额度与 API</span></summary>
+            <div class="settings-content">
+              <div class="meta ms-route-debug-line">所选模型 <code id="msResolvedIdPreview">—</code></div>
               <div class="setting-list">
                 <div class="setting-row ms-engine-row">
                   <div class="setting-row-info">
@@ -523,8 +634,8 @@
                 </div>
                 <label class="setting-row u-pointer" id="obQuotaFallbackToggleRow">
                   <div class="setting-row-info">
-                    <span class="setting-row-title">AGY 额度耗尽 / 429 限流时自动切换至备用 API</span>
-                    <div class="setting-row-desc">当反重力返回 429 或配额耗尽时，当轮与冷却期内无感切换至下方外部 API 继续陪聊，冷却结束后自动恢复 AGY。</div>
+                    <span class="setting-row-title">AGY 额度耗尽 / 低于阈值 / 429 限流时自动切换至备用 API</span>
+                    <div class="setting-row-desc">仅在主对话需要使用 AGY 订阅时检查阈值。限流或余额不足时可由下方外部 API 接管，恢复后按额度策略继续。仅使用单一渠道时不接管。</div>
                   </div>
                   <div class="setting-row-ctrl"><input type="checkbox" id="obAutoFallbackOnQuota"></div>
                 </label>
@@ -536,6 +647,32 @@
                   <div class="setting-row-ctrl"><input type="checkbox" id="obBotAgyHomeEnabled"></div>
                 </label>
               </div>
+              <div class="lg-inset-box u-mt-10" style="padding:12px 14px" role="group" aria-label="主对话额度">
+                <div class="row" style="flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:10px">
+                  <label for="quotaPolicy"><b>主对话额度</b></label>
+                  <select id="quotaPolicy" disabled>
+                    <option value="api-first">API 优先，订阅兜底</option>
+                    <option value="api-only">仅使用 API</option>
+                    <option value="account-only">仅使用订阅</option>
+                    <option value="account-first">订阅优先，API 兜底</option>
+                  </select>
+                  <label for="quotaDaily">API 每日回合上限</label>
+                  <input id="quotaDaily" type="number" min="0" step="1" value="0" style="width:100px">
+                  <span class="meta u-m-0">0 表示不限制</span>
+                </div>
+                <div class="row" style="flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:8px">
+                  <label id="quotaLegacy" hidden><input type="checkbox" id="quotaKeepLegacy"> 保留旧版 API 指定模型 <code id="quotaLegacyId"></code>（取消后跟随上方选择）</label>
+                  <label class="u-no-shrink" for="quotaKey">Gemini API Key（CLI）</label>
+                  <input id="quotaKey" class="u-flex-1-min220" type="password" autocomplete="new-password" spellcheck="false" placeholder="留空保留原密钥">
+                  <label class="meta u-m-0 u-pointer"><input id="quotaClear" type="checkbox"> 清除本地密钥</label>
+                </div>
+                <div class="row" style="flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:6px">
+                  <span id="quotaStatus" role="status" class="meta u-m-0">正在读取额度设置…</span>
+                  <button type="button" class="small" id="quotaRefresh">刷新用量</button>
+                </div>
+                <div class="meta">聊天按所选模型和思考强度匹配渠道。优先渠道不可用时按策略切换。选择 OpenAI 兼容 API 或 Gemini 官方 API 直连时，跳过此策略。远程派活仅使用订阅。</div>
+                <div class="meta">此处的 Gemini API 通过 agy CLI 调用。每日上限计入失败尝试，按美国太平洋时间零点重置。每回合可能产生多次计费请求。</div>
+              </div>
               <div id="obExternalApiBox" class="lg-inset-box u-mt-10" style="padding:12px 14px" hidden>
                 <div class="row" id="obFallbackProviderRow" style="flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:10px" hidden>
                   <label class="u-no-shrink" for="obFallbackProvider"><b>备用接管通道</b></label>
@@ -543,16 +680,23 @@
                     <option value="openai-compat">OpenAI 兼容 API（DeepSeek / OpenAI / 硅基流动 / Ollama）</option>
                     <option value="gemini-api">Google Gemini 官方 API（AI Studio Key 直连）</option>
                   </select>
+                  <label class="u-no-shrink" for="obQuotaThresholdPercent" style="margin-left:8px"><b>额度阈值（%）</b></label>
+                  <input type="number" id="obQuotaThresholdPercent" min="0" max="99" step="1" value="0" style="width:74px" title="设为 20 表示 AGY 剩余额度 ≤ 20% 时主动切换至备用 API；设为 0 表示仅在 429/耗尽报错后兜底">
+                  <span class="meta u-m-0" id="obQuotaThresholdHint">填 <code>20</code> 即 ≤20% 主动切；<code>0</code> 仅 429 兜底</span>
                 </div>
                 <div id="obOpenaiFields">
                   <div class="row" style="flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:8px">
                     <span class="meta u-m-0">快捷预设：</span>
                     <button type="button" class="small" data-ext-preset="deepseek">DeepSeek</button>
+                    <button type="button" class="small" data-ext-preset="qwen">通义千问（北京）</button>
+                    <button type="button" class="small" data-ext-preset="glm">智谱 GLM</button>
+                    <button type="button" class="small" data-ext-preset="qianfan">百度千帆</button>
                     <button type="button" class="small" data-ext-preset="openai">OpenAI</button>
                     <button type="button" class="small" data-ext-preset="siliconflow">硅基流动</button>
                     <button type="button" class="small" data-ext-preset="openrouter">OpenRouter</button>
                     <button type="button" class="small" data-ext-preset="ollama">本地 Ollama</button>
                   </div>
+                  <div class="meta">官方接入文档　<a href="https://help.aliyun.com/zh/model-studio/model-calling-in-sub-workspace" target="_blank" rel="noopener noreferrer">通义千问（北京）</a>　<a href="https://docs.bigmodel.cn/" target="_blank" rel="noopener noreferrer">智谱 GLM</a>　<a href="https://cloud.baidu.com/doc/qianfan-api/s/wmwbl48n4" target="_blank" rel="noopener noreferrer">百度千帆</a>。切换服务商后请填写对应密钥，模型 ID 可按账号权限修改。</div>
                   <div class="row" style="flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:8px">
                     <label class="u-no-shrink" for="obOpenaiBaseUrl" style="min-width:86px">Base URL</label>
                     <input class="u-flex-1-min220" type="url" id="obOpenaiBaseUrl" placeholder="https://api.openai.com/v1（自动补齐 /chat/completions）">
@@ -564,9 +708,33 @@
                   </div>
                   <div class="meta" id="obOpenaiKeyBadge" style="margin:0 0 8px 96px">尚未保存 API Key</div>
                   <div class="row" style="flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:8px">
-                    <label class="u-no-shrink" for="obOpenaiModel" style="min-width:86px">默认模型</label>
-                    <input class="u-flex-1-min220" type="text" id="obOpenaiModel" placeholder="例如 deepseek-chat / gpt-4o-mini">
+                    <label class="u-no-shrink" for="obOpenaiModelSelect" id="obModelLabel" style="min-width:86px">备用模型</label>
+                    <select class="u-flex-1-min220" id="obOpenaiModelSelect" data-no-autosave="1" aria-label="选择模型"></select>
+                    <button type="button" class="small" id="obRefreshModels" title="只查询模型列表，不发起聊天">刷新模型</button>
                   </div>
+                  <div class="row" id="obModelCustomRow" style="flex-wrap:wrap;gap:10px;margin-bottom:8px" hidden>
+                    <label for="obOpenaiModel" style="min-width:86px">自定义 ID</label>
+                    <input class="u-flex-1-min220" type="text" id="obOpenaiModel" maxlength="160" data-no-autosave="1" placeholder="输入服务商提供的模型 ID">
+                  </div>
+                  <div class="meta" id="obModelsMsg" role="status" hidden></div>
+                  <div class="row" id="obReasoningRow" style="flex-wrap:wrap;align-items:center;gap:10px;margin:10px 0 6px" hidden>
+                    <span id="obEffortLabel" style="min-width:86px">思考强度</span>
+                    <div class="row" id="obEffortChoices" role="group" aria-labelledby="obEffortLabel" style="flex-wrap:wrap;gap:6px"></div>
+                  </div>
+                  <div class="row" id="obBudgetRow" style="flex-wrap:wrap;align-items:center;gap:10px;margin-bottom:6px" hidden>
+                    <label for="obThinkingBudget" style="min-width:86px">思考预算</label>
+                    <input type="number" id="obThinkingBudget" data-no-autosave="1" step="1" placeholder="留空使用模型默认值" style="width:180px">
+                    <span class="meta u-m-0" id="obBudgetRange"></span>
+                  </div>
+                  <div class="meta" id="obEffortHint" aria-live="polite"></div>
+                  <details id="obReasoningAdvanced" style="margin:8px 0">
+                    <summary class="meta u-pointer">高级 · 自定义思考参数格式</summary>
+                    <div class="row" style="flex-wrap:wrap;gap:10px;align-items:center;margin-top:6px">
+                      <label for="obReasoningFormat" style="min-width:86px">参数格式</label>
+                      <select class="u-flex-1-min220" id="obReasoningFormat" data-no-autosave="1" aria-label="参数格式"></select>
+                    </div>
+                    <div class="meta">仅在服务商文档明确支持时手动指定，切换端点或模型后重新识别。</div>
+                  </details>
                 </div>
                 <div id="obGeminiFields" hidden>
                   <div class="row" style="flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:8px">
@@ -591,7 +759,7 @@
                     <span class="meta u-m-0" id="obExtApiTestMsg"></span>
                   </div>
                 </div>
-                <div class="meta" style="margin-top:6px;font-size:11.5px;opacity:0.84">保留全部现有角色卡、世界书、唤醒词、白名单与<strong>猫的记忆</strong>（含 <code>&lt;lookup/&gt;</code> 二步代查与流式分气泡回复），修改后点击右上「检测并保存」生效。</div>
+                <div class="meta" style="margin-top:6px;font-size:11.5px;opacity:0.84">保留全部现有角色卡、世界书、唤醒词、白名单与<strong>猫的记忆</strong>（含 <code>&lt;lookup/&gt;</code> 二步代查与流式分气泡回复），修改后点击「保存引擎与额度设置」生效。</div>
               </div>
               <div id="obBotAgyHomeBox" class="lg-inset-box u-mt-10" style="padding:12px 14px" hidden>
                 <div class="row" style="flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:8px">
@@ -613,7 +781,7 @@
         </div>
       </div>
     </section>
-<section id="section-security" data-page="access" class="card span-all">
+<section id="section-security" data-page="sessions" class="card span-all">
       <div class="card-head-unified">
         <div>
           <h2>拦截与钩子策略</h2>
@@ -661,7 +829,7 @@
         <span class="meta" id="stateDirMsg"></span>
       </div>
     </section>
-<section id="section-token" data-page="access" class="card span-all">
+<section id="section-token" data-page="sessions" class="card span-all" data-dev-only="1">
       <div class="card-head-unified">
         <div>
           <h2>开发者：本机控制台访问令牌</h2>
@@ -677,7 +845,42 @@
       </div>
       <div class="meta u-mt-6" id="consoleTokenMsg"></div>
     </section>
-<section id="section-generic-channel" data-page="access" class="card span-all">
+
+<section id="section-discord-bot" data-page="discord" class="card span-all">
+  <div class="card-head-unified"><h2>Discord Bot</h2><span class="pill b" data-status role="status">待读取</span></div>
+  <p class="meta">在 Discord Developer Portal 创建 Bot 并邀请到服务器。关闭仅 @ 时需启用 Message Content Intent。</p>
+  <fieldset disabled style="border:0;padding:0;min-width:0">
+    <label class="setting-row">启用 Discord<input type="checkbox" name="enabled"></label>
+    <label class="setting-row">Bot Token<input type="password" autocomplete="new-password" name="token" placeholder="输入 Token"></label>
+    <label class="setting-row">清除已保存的 Token（需关闭 Bot）<input type="checkbox" name="clearToken"></label>
+    <label class="setting-row">允许白名单私聊<input type="checkbox" name="dm"></label>
+    <label class="setting-row">私聊用户 ID<input name="users" placeholder="多个 ID 用逗号分隔"></label>
+    <label class="setting-row">频道或子区 ID<input name="groups" placeholder="留空禁用群聊"></label>
+    <label class="setting-row">额外限制服务器 ID<input name="guilds" placeholder="可选"></label>
+    <label class="setting-row">群聊仅响应提及或回复<input type="checkbox" name="mention" checked></label>
+    <p class="meta">允许的群或频道内所有成员均可触发。关闭上方开关后，所有收到的群文本都可能触发 AI 回复。</p>
+    <div class="row u-row-wrap-mt"><button type="button" class="primary" data-save>保存并应用</button><button type="button" data-test>测试 Token</button></div>
+  </fieldset>
+  <div class="row u-row-wrap-mt"><button type="button" data-refresh>刷新状态</button><span class="meta" role="status" data-result></span></div>
+</section>
+<section id="section-telegram-bot" data-page="telegram" class="card span-all">
+  <div class="card-head-unified"><h2>Telegram Bot</h2><span class="pill b" data-status role="status">待读取</span></div>
+  <p class="meta">使用 @BotFather 创建独立 Bot。群聊可用 /ask@机器人用户名 或回复机器人。接收普通群消息需调整隐私模式。</p>
+  <fieldset disabled style="border:0;padding:0;min-width:0">
+    <label class="setting-row">启用 Telegram<input type="checkbox" name="enabled"></label>
+    <label class="setting-row">Bot Token<input type="password" autocomplete="new-password" name="token" placeholder="输入 Token"></label>
+    <label class="setting-row">清除已保存的 Token（需关闭 Bot）<input type="checkbox" name="clearToken"></label>
+    <label class="setting-row">允许白名单私聊<input type="checkbox" name="dm"></label>
+    <label class="setting-row">私聊用户 ID<input name="users" placeholder="多个 ID 用逗号分隔"></label>
+    <label class="setting-row">群组 ID（含负号）<input name="groups" placeholder="留空禁用群聊"></label>
+    <label class="setting-row">HTTP 代理<input name="proxy" placeholder="可选 · http://127.0.0.1:7890"></label>
+    <label class="setting-row">群聊仅响应提及或回复<input type="checkbox" name="mention" checked></label>
+    <p class="meta">允许的群或频道内所有成员均可触发。关闭上方开关后，所有收到的群文本都可能触发 AI 回复。</p>
+    <div class="row u-row-wrap-mt"><button type="button" class="primary" data-save>保存并应用</button><button type="button" data-test>测试 Token</button></div>
+  </fieldset>
+  <div class="row u-row-wrap-mt"><button type="button" data-refresh>刷新状态</button><span class="meta" role="status" data-result></span></div>
+</section>
+<section id="section-generic-channel" data-page="sessions" class="card span-all" data-dev-only="1">
       <div class="card-head-unified">
         <div>
           <h2>开发者：通用桥接接口（Webhook / WebSocket）</h2>
@@ -724,8 +927,9 @@
       </div>
 
       <div class="row u-row-wrap-mt">
-        <button type="button" class="primary" id="gcSaveBtn">保存设置</button>
-        <button type="button" class="small" id="gcRegenTokenBtn">重新生成令牌</button>
+        <button type="button" class="primary" id="gcSaveBtn" disabled>保存设置</button>
+        <button type="button" class="small" id="gcRegenTokenBtn" disabled>重新生成令牌</button>
+        <button type="button" class="small" id="gcRetryBtn" hidden>重试读取</button>
         <span class="meta" id="gcSaveMsg" role="status"></span>
       </div>
 
@@ -754,7 +958,7 @@
   -d '{"channelId":"demo-room","threadId":"t1","senderName":"小明","text":"晚上吃啥？","isGroup":true}'</pre>
       </div>
     </section>
-<section id="section-test-send" data-page="operations" class="card span-all">
+<section id="section-test-send" data-page="operations" class="card span-all" data-dev-only="1">
       <div class="card-head-unified">
         <div>
           <h2>测试发送</h2>
@@ -790,6 +994,15 @@
       <div class="setting-list u-mt-8">
         <div class="setting-row">
           <div class="setting-row-info">
+            <span class="setting-row-title">开发者模式</span>
+            <div class="setting-row-desc">开启后显示极速链路耗时、Webhook/令牌、测试发送与底层微调参数。</div>
+          </div>
+          <div class="setting-row-ctrl">
+            <label class="v2-switch" title="切换开发者模式"><input type="checkbox" role="switch" id="devModeToggle" aria-label="开发者模式"><span></span></label>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-row-info">
             <span class="setting-row-title">插件版本与在线升级</span>
             <div class="setting-row-desc">支持一键热更新至最新正式版，或单独开启 Beta 尝鲜通道在线切换。</div>
           </div>
@@ -817,6 +1030,26 @@
         </div>
       </div>
     </section>
+    <section id="section-config-migration" data-page="operations" class="card span-all">
+      <div class="card-head-unified">
+        <div>
+          <h2>配置快照与换机迁移</h2>
+          <div class="meta">每次保存 config.json 前自动留存最近 5 份去重快照；迁移包默认剥离全部密钥与本机绝对路径，导入时自动保留当前机器凭据。</div>
+        </div>
+        <div class="card-head-actions">
+          <button type="button" class="small" id="opsSnapshotRefreshBtn">刷新快照</button>
+        </div>
+      </div>
+      <div id="opsSnapshotList" class="ops-snap-list u-mt-8"><div class="meta">加载快照列表中…</div></div>
+      <div class="ops-mig-bar u-mt-10">
+        <label class="ops-chk"><input type="checkbox" id="opsMigIncludeRoles" checked> 包含角色卡</label>
+        <label class="ops-chk"><input type="checkbox" id="opsMigIncludeSlang" checked> 包含黑话词库</label>
+        <label class="ops-chk" title="默认关闭以防泄露 API Key 与 Token"><input type="checkbox" id="opsMigIncludeSecrets"> 包含密钥（谨慎）</label>
+        <button type="button" class="small primary" id="opsMigrationExportBtn">导出迁移包</button>
+        <label class="small ops-file-btn" tabindex="0">导入迁移包<input type="file" id="opsMigrationImportFile" accept=".json,application/json" hidden></label>
+        <span class="meta" id="opsMigrationMsg" role="status"></span>
+      </div>
+    </section>
     <section id="section-extensions" data-page="operations" class="card span-all">
       <div class="card-head-unified">
         <div>
@@ -830,6 +1063,20 @@
         </div>
       </div>
       <div id="extList" class="tool-log-table u-mt-10"><div class="skeleton-list" aria-hidden="true"><div class="skeleton-line is-tall is-full"></div><div class="skeleton-line is-mid"></div></div></div>
+    </section>
+    <section id="section-sidebar-customizer" data-page="operations" class="card span-all" hidden>
+      <div class="card-head-unified">
+        <div>
+          <h2>自定义左侧功能栏</h2>
+          <div class="meta">全部功能项均可自由隐藏（至少保留 1 项可见）；带后台轮询的模块还支持一键「关闭并隐藏」。</div>
+        </div>
+        <div class="card-head-actions" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <span class="meta" id="sbcInlineSummaryMeta">可见 0 / 0 项</span>
+          <button type="button" class="small" id="sbcInlinePresetMinimalBtn">极简纯聊预设（仅留 6 项核心）</button>
+          <button type="button" class="small primary" id="sbcInlinePresetShowAllBtn">全部恢复显示</button>
+        </div>
+      </div>
+      <div class="sbc-modal-body u-mt-10" id="sbcInlineModuleListWrap"></div>
     </section>
 <section id="section-usage" data-page="usage" class="card span-all">
       <h2 data-note="每 3 秒自动同步">令牌与花费</h2>
@@ -942,7 +1189,7 @@
         <div class="market-page-head">
           <div class="market-head-copy">
             <div class="market-head-title-row">
-              <h2 class="u-m-0">扩展目录</h2>
+              <h2 class="u-m-0" id="marketSectionTitle">探索</h2>
               <span class="pill b" id="marketSourcePill" title="点击刷新插件市场索引">读取中</span>
             </div>
             <div class="meta market-head-sub">安装启用后自动按归属模块挂载至左侧边栏胶囊。</div>
@@ -973,4 +1220,4 @@
       </section>
       <div class="overview-footnote" data-page="overview"><span id="accessSummary">正在读取访问范围…</span><button class="text-button" data-view="sessions">管理访问范围 →</button></div>
       <section class="card ext-capsule-page span-all" id="extCapsulePage" data-page="__ext__" hidden></section>
-      <footer class="page-footer"><span>AGY哈基米控制台 <b id="footerVerBadge">v4.0.3</b> · 作者：Bilibili 陆嘉静 · <button type="button" class="text-button" id="footerFeedbackBtn" style="padding:0;font-size:inherit">交流反馈 QQ 群：1139415109</button></span><span id="lastUpdated">等待首次同步</span></footer>
+      <footer class="page-footer"><span style="display:flex;flex-direction:column;gap:4px"><span id="footerPageCreditLine" hidden></span><span>AGY哈基米控制台 <b id="footerVerBadge">v4.8.1</b> · 作者：Bilibili 陆嘉静 · <button type="button" class="text-button" id="footerFeedbackBtn" style="padding:0;font-size:inherit">交流反馈 QQ 群：1139415109</button></span></span><span id="lastUpdated" style="align-self:flex-end">等待首次同步</span></footer>

@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, '..', '..', '..');
-const SAFE_CROSSPET_REL_RE = /^(?:(?:blink|cut|tail|under)\/)?[a-z0-9_-]{1,40}\.(?:webp|json|png)$/i;
+const SAFE_CROSSPET_REL_RE = /^(?:winter\/)?(?:(?:blink|cut|tail|under)\/)?[a-z0-9_-]{1,40}\.(?:webp|json|png)$/i;
 
 export function readDataDirRedirect(home = homedir(), geminiDir = '') {
   const candidates = [...new Set([
@@ -44,6 +44,7 @@ export function hagemiPaths(env = process.env, home = homedir()) {
   // Reuse an already-downloaded Electron runtime from standalone hagemi-pet-agy or sandbox cache if present.
   const legacyDesktopRuntimeDir = [...new Set([
     qqCatDataDir ? join(qqCatDataDir, 'state', 'hagemi-pet', 'desktop-runtime') : '',
+    join(appDataDir, 'sidecar_data', 'agy-hakimipara', 'pet', 'data', 'desktop-runtime'),
     join(appDataDir, 'sidecar_data', 'hagemi-pet-agy', 'pet', 'data', 'desktop-runtime'),
     join(home, '.gemini', 'users', 'user1', '.gemini', 'antigravity', 'sidecar_data', 'agy-hakimipara', 'pet', 'data', 'desktop-runtime'),
     join(REPO_ROOT, '.desktop-runtime'),
@@ -106,7 +107,7 @@ function* artCandidates(rawName = '', {
   const candidateDirs = strictStateOnly
     ? [
       extraStateDir ? join(resolve(extraStateDir), 'pet-assets', 'crosspet-art') : hp.artInstallDir,
-      ...(cleaned === 'rig.json' ? [join(REPO_ROOT, 'sidecars', 'pet', 'art')] : []),
+      ...(cleaned === 'rig.json' || cleaned === 'winter/rig.json' ? [join(REPO_ROOT, 'sidecars', 'pet', 'art')] : []),
     ]
     : [
       ...(extraStateDir ? [join(resolve(extraStateDir), 'pet-assets', 'crosspet-art')] : []),

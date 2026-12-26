@@ -1,4 +1,24 @@
+import { imageLimitDefaults } from '../image-send-limits.js';
 import { performanceOptions } from '../turn-performance.js';
+
+export function sanitizeOwnerTitle(raw, fallback = '') {
+  const clean = String(raw ?? '').replace(/[\r\n\t\p{Cc}]/gu, '').trim().slice(0, 16);
+  return clean || fallback;
+}
+
+export function formatOwnerLabel(cfg, { key = '', userId = '', isOwner = false } = {}) {
+  if (!isOwner) return '';
+  const ownerTitle = sanitizeOwnerTitle(cfg?.ownerTitle, '管理员');
+  const subAdminTitle = sanitizeOwnerTitle(cfg?.subAdminTitle, '副管理员');
+  if (String(key || '').startsWith('wechat:')) {
+    return `${ownerTitle}（微信 ${userId ?? cfg?.wechat?.ownerWechatId ?? ''}）`;
+  }
+  const uid = String(userId ?? '').trim();
+  const isPrimary = cfg?.ownerQQ != null && (!uid || uid === String(cfg.ownerQQ));
+  return isPrimary
+    ? `${ownerTitle}（ownerQQ ${cfg?.ownerQQ ?? ''}）`
+    : `${subAdminTitle}（adminQQ ${uid}）`;
+}
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { normalizeOneBotConfig } from '../onebot-client.js';
@@ -20,8 +40,10 @@ import { normalizeBiliConfig } from '../bili-client.js';
 import { normalizeCompanionConfig } from '../companion-state.js';
 import { normalizeGroupStyleConfig } from '../group-style.js';
 import { DEFAULT_DOUYIN_CONFIG, normalizeDouyinConfig } from '../douyin-watch.js';
+import { DEFAULT_QZONE_CONFIG, normalizeQzoneConfig } from '../qzone-client.js';
 import { normalizeSharedMemoryConfig } from '../shared-memory.js';
 import { normalizeGenericChannelConfig } from '../generic-adapter.js';
+import { normalizeFfmpegPathInput } from '../voice-core.js';
 import {
   DEFAULT_GROUP_WELCOME_CONFIG,
   DEFAULT_LONG_FORWARD_CONFIG,
@@ -36,6 +58,7 @@ import {
   DEFAULT_OWNER_PROACTIVE_SCHEDULE,
   normalizeOwnerProactiveSchedule,
 } from '../owner-proactive.js';
+import { normalizeFriendProactiveConfigs } from '../friend-proactive.js';
 import {
   SUPPORTED_PLATFORMS,
   parsePlatformKey,
@@ -48,8 +71,10 @@ import { normalizeRemoteTaskConfig } from '../remote-task-runner.js';
 import { normalizeJoinRequestsConfig } from '../join-requests.js';
 import { normalizeUpdaterConfig } from '../self-updater.js';
 import { normalizeTrpgConfig } from '../trpg-dice.js';
+import { normalizeTabletopConfig } from '../tabletop-games.js';
 import { normalizeFactCheckConfig } from '../fact-check.js';
-import { normalizeSemanticAuxConfig } from '../semantic-backend.js';
+import { normalizeIdiomAnalyzerConfig } from '../idiom-analyzer.js';
+import { hasInsecureFallbackKey, normalizeSemanticAuxConfig, protectSemanticAuxKeys } from '../semantic-backend.js';
 import { normalizeDesktopPetConfig } from '../desktop-pet.js';
 import { cleanWechatAccountRef, normalizeIdentityLinks } from '../identity-links.js';
 import {
@@ -71,6 +96,9 @@ import {
   AGY_DEFAULT_EFFORT,
   normalizeReasoningEffort,
   normalizeOwnerQQ,
+  normalizeAdminQQs,
+  normalizeAccessMode,
+  isQqAdminOrOwner,
   normalizeIdList,
   normalizeWechatConfig,
   sanitizeMediaSummary,
@@ -209,6 +237,14 @@ export function createConfigAndTokenGuard({
     const file = readJsonSafe(p, null, true);
     if (!file || typeof file !== 'object' || Array.isArray(file)) throw new Error(`配置格式错误：${p}`);
     const cfg = {
+      // Only local, explicit installs can enable scheduled plugin notifications.
+      extensions: {
+        scheduler: {
+          enabled: file.extensions?.scheduler?.enabled === true,
+          allowedExtensions: Array.isArray(file.extensions?.scheduler?.allowedExtensions)
+            ? file.extensions.scheduler.allowedExtensions.slice(0, 8) : [],
+        },
+      },
       backend: 'agy-cli',
       dsh: {
         baseUrl: 'http://127.0.0.1:3080',
@@ -250,6 +286,16 @@ export function createConfigAndTokenGuard({
             const n = Number(file.agy?.turnTimeoutMs);
             return Number.isFinite(n) && n >= 10_000 ? Math.round(n) : 600_000;
           })(),
+          toolStallTimeoutMs: (() => {
+            const raw = file.agy?.toolStallTimeoutMs;
+            if (raw === 0) return 0;
+            const n = Number(raw);
+            return Number.isFinite(n) && n >= 10_000 ? Math.min(600_000, Math.round(n)) : 150_000;
+          })(),
+          toolStallSlowTimeoutMs: (() => {
+            const n = Number(file.agy?.toolStallSlowTimeoutMs);
+            return Number.isFinite(n) && n >= 10_000 ? Math.min(600_000, Math.round(n)) : 300_000;
+          })(),
           maxThinkingMs: (() => {
             const raw = file.agy?.maxThinkingMs;
             if (raw === 0) return 0;
@@ -265,6 +311,12 @@ export function createConfigAndTokenGuard({
           warmIdleTtlMs: (() => {
             const n = Number(file.agy?.warmIdleTtlMs);
             return Number.isFinite(n) && n >= 60_000 ? Math.min(24 * 3600_000, Math.round(n)) : 2 * 60 * 60_000;
+          })(),
+          autoCleanupArchivedHours: (() => {
+            const raw = file.agy?.autoCleanupArchivedHours;
+            if (raw === undefined || raw === null || raw === '') return 0;
+            const n = Number(raw);
+            return Number.isFinite(n) && n > 0 ? Math.min(8760, Math.max(1, Math.round(n))) : 0;
           })(),
           maxConcurrentTurns: normalizeMaxConcurrentTurns(file.agy?.maxConcurrentTurns, 2),
           contextGuard: (file.agy?.contextGuard && typeof file.agy.contextGuard === 'object' && !Array.isArray(file.agy.contextGuard))
@@ -295,6 +347,21 @@ export function createConfigAndTokenGuard({
       agentPreset: file.agentPreset ?? 'qq-chat',
       workspaceTitle: file.workspaceTitle ?? 'QQ 聊天',
       ownerQQ: normalizeOwnerQQ(file.ownerQQ),
+      ownerTitle: sanitizeOwnerTitle(file.ownerTitle, ''),
+      subAdminTitle: sanitizeOwnerTitle(file.subAdminTitle, ''),
+      adminQQs: normalizeAdminQQs(file.adminQQs, normalizeOwnerQQ(file.ownerQQ)),
+      security: {
+        allowedExternalMcpServers: Array.isArray(file.security?.allowedExternalMcpServers)
+          ? [...new Set(
+            file.security.allowedExternalMcpServers
+              .map((s) => String(s ?? '').trim())
+              .filter((s) => /^[A-Za-z0-9_.-]{1,80}$/.test(s)),
+          )].slice(0, 50)
+          : [],
+      },
+      accessMode: normalizeAccessMode(file.accessMode),
+      groupAccessMode: file.groupAccessMode !== undefined ? normalizeAccessMode(file.groupAccessMode) : normalizeAccessMode(file.accessMode),
+      privateAccessMode: file.privateAccessMode !== undefined ? normalizeAccessMode(file.privateAccessMode) : normalizeAccessMode(file.accessMode),
       proactiveGroupIds: normalizeIdList(file.proactiveGroupIds),
       allow: {
         private: normalizeIdList(file.allow?.private ?? file.allow?.privates ?? []),
@@ -331,6 +398,7 @@ export function createConfigAndTokenGuard({
         workspaceTitle: 'QQ 黑话学习',
         autoResearch: false,
         autoConfirm: false,
+        onlineLookup: true,
         ...(file.slang ?? {}),
       },
       social: {
@@ -406,6 +474,7 @@ export function createConfigAndTokenGuard({
           sendSelfImage: true,
           sendGeneratedImage: true,
           sendWebImage: true,
+          sendExtractedVideo: true,
           trpgDice: true,
           reminders: true,
           music: true,
@@ -441,6 +510,7 @@ export function createConfigAndTokenGuard({
           participationHintEnabled: true,
           proactiveHintEnabled: true,
           chineseThinkingEnabled: true,
+          promptProfile: 'standard',
           sessionHintOverrides: {},
           sessionWakeOverrides: {},
         },
@@ -455,6 +525,7 @@ export function createConfigAndTokenGuard({
           longGapMaxMs: 10000,
           maxSendPerMinute: 20,
           maxSendPerHour: 150,
+          ...imageLimitDefaults,
           maxMessageChars: 500,
           maxGapMs: 10000,
           gapBaseMs: 350,
@@ -490,6 +561,8 @@ export function createConfigAndTokenGuard({
         proactive: {
           enabled: false,
           ownerPrivateEnabled: false,
+          friendPrivateEnabled: false,
+          friendPrivateConfigs: {},
           checkIntervalMinMs: 30 * 60 * 1000,
           checkIntervalMaxMs: 90 * 60 * 1000,
           idleThresholdMs: 15 * 60 * 1000,
@@ -500,8 +573,8 @@ export function createConfigAndTokenGuard({
         longForward: { ...DEFAULT_LONG_FORWARD_CONFIG },
         groupWelcome: { ...DEFAULT_GROUP_WELCOME_CONFIG },
         smartChime: { ...DEFAULT_SMART_CHIME_CONFIG },
-        silenceJudge: { mode: 'shadow', threshold: 0.45 },
-        memoryV2: { enabled: true, sleepHour: 3, sleepMinute: 30, groupEpisodes: true, injectMaxChars: 420, ...(file.socialV2?.memoryV2 ?? {}) },
+        silenceJudge: { mode: 'shadow', threshold: 0.45, judgeDriver: 'hybrid' },
+        memoryV2: { enabled: true, sleepHour: 3, sleepMinute: 30, groupEpisodes: true, injectMaxChars: 420, linkedGroups: [], ...(file.socialV2?.memoryV2 ?? {}) },
         feedback: {
           maxLength: 500,
           notifyOwnerOnError: false,
@@ -557,6 +630,7 @@ export function createConfigAndTokenGuard({
         sleepMinute: 30,
         groupEpisodes: true,
         injectMaxChars: 420,
+        linkedGroups: Array.isArray(file.socialV2.memoryV2.linkedGroups) ? file.socialV2.memoryV2.linkedGroups : [],
         ...file.socialV2.memoryV2,
       };
     }
@@ -621,6 +695,7 @@ export function createConfigAndTokenGuard({
       sendSelfImage: true,
       sendGeneratedImage: true,
       sendWebImage: true,
+      sendExtractedVideo: true,
       trpgDice: true,
       reminders: true,
       music: true,
@@ -628,7 +703,9 @@ export function createConfigAndTokenGuard({
     };
     cfg.socialV2.music = normalizeMusicConfig(cfg.socialV2?.music ?? DEFAULT_MUSIC_CONFIG);
     cfg.socialV2.trpg = normalizeTrpgConfig(cfg.socialV2?.trpg ?? {});
+    cfg.socialV2.tabletop = normalizeTabletopConfig(cfg.socialV2?.tabletop ?? {});
     cfg.socialV2.factCheck = normalizeFactCheckConfig(cfg.socialV2?.factCheck ?? {});
+    cfg.socialV2.idiomAnalyzer = normalizeIdiomAnalyzerConfig(cfg.socialV2?.idiomAnalyzer ?? {});
     cfg.socialV2.smartChime = normalizeSmartChimeConfig(cfg.socialV2?.smartChime ?? DEFAULT_SMART_CHIME_CONFIG);
     const isPlainCfgObj = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
     const rawFileV2 = isPlainCfgObj(file.socialV2) ? file.socialV2 : null;
@@ -664,6 +741,7 @@ export function createConfigAndTokenGuard({
       participationHintEnabled: true,
       proactiveHintEnabled: true,
       sessionHintOverrides: {},
+      sessionWakeOverrides: {},
       ...(isPlainCfgObj(cfg.socialV2?.wake) ? cfg.socialV2.wake : {}),
     };
     cfg.socialV2.send = {
@@ -677,6 +755,7 @@ export function createConfigAndTokenGuard({
       longGapMaxMs: 10000,
       maxSendPerMinute: 20,
       maxSendPerHour: 150,
+      ...imageLimitDefaults,
       maxMessageChars: 500,
       maxGapMs: 10000,
       gapBaseMs: 350,
@@ -700,12 +779,14 @@ export function createConfigAndTokenGuard({
     cfg.socialV2.proactive = {
       enabled: false,
       ownerPrivateEnabled: false,
+      friendPrivateEnabled: false,
       checkIntervalMinMs: 30 * 60 * 1000,
       checkIntervalMaxMs: 90 * 60 * 1000,
       idleThresholdMs: 15 * 60 * 1000,
       probability: 0.2,
       ...(isPlainCfgObj(cfg.socialV2?.proactive) ? cfg.socialV2.proactive : {}),
       ownerSchedule: normalizeOwnerProactiveSchedule(cfg.socialV2?.proactive?.ownerSchedule),
+      friendPrivateConfigs: normalizeFriendProactiveConfigs(cfg.socialV2?.proactive?.friendPrivateConfigs),
     };
     cfg.socialV2.context = {
       recentLimit: 100,
@@ -730,6 +811,9 @@ export function createConfigAndTokenGuard({
     }
     cfg.socialV2.wake.participationHintEnabled = cfg.socialV2.wake.participationHintEnabled !== false;
     cfg.socialV2.wake.proactiveHintEnabled = cfg.socialV2.wake.proactiveHintEnabled !== false;
+    cfg.socialV2.wake.promptProfile = ['standard', 'on_demand', 'thin_shell'].includes(String(cfg.socialV2.wake.promptProfile || '').trim())
+      ? String(cfg.socialV2.wake.promptProfile).trim()
+      : 'standard';
     if (!cfg.socialV2.wake.sessionHintOverrides || typeof cfg.socialV2.wake.sessionHintOverrides !== 'object' || Array.isArray(cfg.socialV2.wake.sessionHintOverrides)) {
       cfg.socialV2.wake.sessionHintOverrides = {};
     }
@@ -758,6 +842,7 @@ export function createConfigAndTokenGuard({
       ...(cfg.socialV2?.voice ?? {}),
       tts: normalizeTtsConfig(cfg.socialV2?.voice?.tts ?? {}),
     };
+    cfg.socialV2.voice.ffmpegPath = normalizeFfmpegPathInput(cfg.socialV2.voice.ffmpegPath);
 
     cfg.socialV2.sticker = {
       enabled: true,
@@ -846,6 +931,10 @@ export function createConfigAndTokenGuard({
     }
 
     cfg.semanticAux = normalizeSemanticAuxConfig(file.semanticAux);
+    protectSemanticAuxKeys(cfg.semanticAux, rememberProtectedCredential);
+    if (cfg.semanticAux.openaiFallbacks.some(hasInsecureFallbackKey)) {
+      log('已停用携带密钥的非回环 HTTP 备用模型，请改用 HTTPS 或清除密钥。');
+    }
     cfg.douyin = normalizeDouyinConfig(file.douyin ?? DEFAULT_DOUYIN_CONFIG);
     cfg.bilibili = normalizeBiliConfig(file.bilibili);
     cfg.sharedMemory = normalizeSharedMemoryConfig(file.sharedMemory);
@@ -854,6 +943,7 @@ export function createConfigAndTokenGuard({
     cfg.groupStyle = normalizeGroupStyleConfig(file.groupStyle);
     cfg.updater = normalizeUpdaterConfig(file.updater);
     cfg.desktopPet = normalizeDesktopPetConfig(file.desktopPet);
+    cfg.qzone = normalizeQzoneConfig(file.qzone ?? DEFAULT_QZONE_CONFIG);
 
     return cfg;
 }
@@ -952,20 +1042,24 @@ export function createConfigAndTokenGuard({
     return false;
   }
 
-  function allowed(kind, id, cfg, platform = '') {
+  function allowed(kind, id, cfg, platform = '', { ownerWechatUid } = {}) {
     const s = String(id);
     const p = String(platform ?? '').trim().toLowerCase();
     const normPlat = SUPPORTED_PLATFORMS.includes(p) ? p : '';
     const denyList = cfg?.deny?.[kind] ?? cfg?.deny?.[kind + 's'] ?? [];
     if (matchesPlatformScopedList(denyList, kind, s, normPlat)) return false;
-    if (kind === 'private' && (!normPlat || normPlat === 'qq') && cfg?.ownerQQ != null && String(cfg.ownerQQ).trim() !== '' && s === String(cfg.ownerQQ).trim()) {
+    if (kind === 'private' && (!normPlat || normPlat === 'qq') && isQqAdminOrOwner(s, cfg)) {
       return true;
     }
     if (kind === 'private' && normPlat === 'wechat') {
-      const ownerWx = (typeof resolveOwnerWechatUid === 'function' ? String(resolveOwnerWechatUid() || '').trim() : '')
+      const ownerWx = (ownerWechatUid ?? (typeof resolveOwnerWechatUid === 'function' ? String(resolveOwnerWechatUid() || '').trim() : ''))
         || (() => { const raw = cleanWechatAccountRef(cfg?.wechat?.ownerWechatId ?? ''); return /^\d+$/.test(raw) ? raw : ''; })();
       if (ownerWx && s === ownerWx) return true;
     }
+    const effAccessMode = kind === 'group'
+      ? (cfg?.groupAccessMode !== undefined ? normalizeAccessMode(cfg.groupAccessMode) : normalizeAccessMode(cfg?.accessMode))
+      : (cfg?.privateAccessMode !== undefined ? normalizeAccessMode(cfg.privateAccessMode) : normalizeAccessMode(cfg?.accessMode));
+    if (effAccessMode === 'blacklist') return true;
     const allowList = cfg?.allow?.[kind] ?? cfg?.allow?.[kind + 's'] ?? [];
     if (allowList.length > 0) return matchesPlatformScopedList(allowList, kind, s, normPlat);
     return Boolean(cfg?.allowAllWhenEmpty);

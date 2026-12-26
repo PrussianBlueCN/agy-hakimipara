@@ -17,6 +17,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { AgyApiClient, buildAgyCliEnv } from '../src/agy-client.js';
 import { createDouyinWatchManager } from '../src/douyin-watch.js';
 import { resolveMcpToolRegistrationPolicy } from '../src/mcp-onebot-safe.js';
+import { SHARED_MEMORY_CATEGORIES } from '../src/shared-memory.js';
 import {
   MEMORY_SCHEMA_VERSION,
   buildCjkFtsTerms,
@@ -223,6 +224,12 @@ test('Step 1A: MCP 协议层按 QQ_MCP_PROFILE 与群聊作用域动态裁剪 to
     const readonlyNames = new Set(readonlyTools.map((t) => t.name));
     assert.ok(fullNames.has('qq_send_message'));
     assert.ok(fullNames.has('qq_send_private_message'));
+    for (const name of ['desktop_hakimi_memory_list', 'desktop_hakimi_memory_add', 'qq_shared_memory_add']) {
+      const category = fullTools.find(t => t.name === name)?.inputSchema.properties.category;
+      const expected = name.endsWith('_list') ? ['all', ...SHARED_MEMORY_CATEGORIES]
+        : name === 'qq_shared_memory_add' ? SHARED_MEMORY_CATEGORIES.filter(c => c !== 'qzone') : SHARED_MEMORY_CATEGORIES;
+      assert.deepEqual(category?.enum, expected, `${name} 应支持与账本一致的分类`);
+    }
 
     assert.equal(readonlyNames.has('qq_send_message'), false, 'group_readonly 必须从协议层移除 qq_send_message');
     assert.equal(readonlyNames.has('qq_send_burst'), false);
@@ -238,7 +245,7 @@ test('Step 1A: MCP 协议层按 QQ_MCP_PROFILE 与群聊作用域动态裁剪 to
     const readonlyBytes = Buffer.byteLength(JSON.stringify(readonlyTools), 'utf8');
     assert.ok(readonlyBytes < fullBytes * 0.55, `期望群聊只读 Schema 体积缩减 >45%，实测 ${readonlyBytes} / ${fullBytes}`);
   } finally {
-    await fs.promises.rm(tmpRoot, { recursive: true, force: true });
+    await fs.promises.rm(tmpRoot, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
   }
 });
 
@@ -306,7 +313,7 @@ test('Step 1B: 全渠道出站统一接入 evaluateReplyGuard 拦截内部协议
       assert.ok(code.includes('evaluateReplyGuard('), `${rel} 必须统一调用 evaluateReplyGuard`);
     }
   } finally {
-    await fs.promises.rm(tmpState, { recursive: true, force: true });
+    await fs.promises.rm(tmpState, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
   }
 });
 
@@ -412,7 +419,7 @@ test('Step 2A: 第 16 轮预洗触发 prepareStandbySession 预热，第 20 轮�
     client.closeAllWarmProcesses();
   } finally {
     for (const c of spawnedChildren) c.kill();
-    await fs.promises.rm(tmpDir, { recursive: true, force: true });
+    await fs.promises.rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -474,7 +481,7 @@ test('Step 2B: 表情包 computeImageDHashAsync 与 importStickerBatchAsync 异�
     assert.equal(batch.skippedCount, 1);
     assert.equal(batch.skipped[0].reason, 'duplicate');
   } finally {
-    await fs.promises.rm(tmpDir, { recursive: true, force: true });
+    await fs.promises.rm(tmpDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
   }
 });
 

@@ -84,7 +84,12 @@ async function saveProactiveGroup(input) {
 document.getElementById('v2HubBody')?.addEventListener('click', (ev) => {
   if (ev.target.closest('[data-open-proactive-groups]')) void openProactiveGroups();
   if (ev.target.closest('[data-open-proactive-owner]')) void openOwnerProactivePage();
+  if (ev.target.closest('[data-open-proactive-friends]')) void openFriendProactivePage();
   if (ev.target.closest('[data-open-music-config]') && typeof openMusicConfigPage === 'function') void openMusicConfigPage();
+  if (ev.target.closest('[data-open-tts-studio]') && typeof setConsolePage === 'function') {
+    setConsolePage('persona', { focus: true, target: 'section-voice-tts' });
+    if (typeof setPersonaMainTab === 'function') setPersonaMainTab('voice');
+  }
 });
 document.getElementById('v2GroupProactiveBack')?.addEventListener('click', () => closeProactiveGroups());
 
@@ -518,8 +523,9 @@ async function fetchOwnerProactiveStatus({ hydrateForm = false, version = ownerP
   return r;
 }
 
-async function openOwnerProactivePage() {
+async function openOwnerProactivePage({ focusSection = 'owner' } = {}) {
   const version = ++ownerProactivePageVersion;
+  const fpVersion = ++friendProactivePageVersion;
   ownerProactiveFormHydrated = false;
   const hub = document.getElementById('v2FeatureHub');
   const gpPage = document.getElementById('v2GroupProactivePage');
@@ -530,9 +536,23 @@ async function openOwnerProactivePage() {
   if (mcPage) mcPage.hidden = true;
   hub.hidden = true;
   page.hidden = false;
+  const ownerDd = document.getElementById('v2OpOwnerDropdown');
+  const friendDd = document.getElementById('v2OpFriendDropdown');
+  if (focusSection === 'friend') {
+    if (friendDd) friendDd.open = true;
+    if (ownerDd) ownerDd.open = false;
+  } else {
+    if (ownerDd) ownerDd.open = true;
+  }
   document.getElementById('v2OwnerProactiveBack')?.focus({ preventScroll: true });
   window.animateSubPanel?.(page);
   stopOwnerProactiveTimers();
+  void fetchFriendProactivePage(fpVersion).catch((err) => {
+    const statusEl = document.getElementById('v2FpStatus');
+    if (fpVersion === friendProactivePageVersion && statusEl) {
+      statusEl.textContent = '读取失败：' + (err?.message ?? err);
+    }
+  });
   try {
     await fetchOwnerProactiveStatus({ hydrateForm: true, version });
   } catch (err) {
@@ -799,6 +819,39 @@ for (const id of ['v2GroupWelcomeMode', 'v2GroupWelcomeTemplate']) {
     }
   });
 }
+for (const id of ['v2RepeatChainThreshold', 'v2RepeatChainMaxChars', 'v2RepeatChainAllowInAtOnly']) {
+  document.getElementById(id)?.addEventListener('change', async () => {
+    if (typeof window !== 'undefined' && window.__v2HydratingForm) return;
+    const threshEl = document.getElementById('v2RepeatChainThreshold');
+    const maxCharsEl = document.getElementById('v2RepeatChainMaxChars');
+    const allowAtOnlyEl = document.getElementById('v2RepeatChainAllowInAtOnly');
+    if (!threshEl || !maxCharsEl) return;
+    let threshold = Number(threshEl.value);
+    if (!Number.isFinite(threshold)) threshold = 3;
+    threshold = Math.min(10, Math.max(2, Math.round(threshold)));
+    let maxChars = Number(maxCharsEl.value);
+    if (!Number.isFinite(maxChars)) maxChars = 40;
+    maxChars = Math.min(400, Math.max(10, Math.round(maxChars)));
+    const allowInAtOnly = allowAtOnlyEl?.checked === true;
+    threshEl.value = String(threshold);
+    maxCharsEl.value = String(maxChars);
+    try {
+      const r = await api('/api/socialV2/config', 'POST', {
+        repeatChain: {
+          enabled: document.getElementById('v2RepeatChainEnabled')?.checked !== false,
+          threshold,
+          maxChars,
+          allowInAtOnly,
+        },
+        activePreset: '',
+      });
+      if (r?.ok) markV2ManualPresetState();
+      showConsoleToast(r?.ok ? `✅ 跟风复读参数已保存（${threshold} 条 · 最长 ${maxChars} 字${allowInAtOnly ? ' · 仅@群生效' : ''}）` : ('❌ 保存失败：' + (r?.error || '未知错误')));
+    } catch (err) {
+      showConsoleToast('❌ 保存失败：' + (err?.message ?? err));
+    }
+  });
+}
 // 对话合并等待期、独立私聊防抢话等待期与最长等待秒数：边界修正后单独即时保存，卡片框与高级设置框双向联动。
 for (const id of ['v2MessageMergeWaitSec', 'v2PrivateMergeWaitCardSec', 'v2PrivateMergeWaitSec', 'v2MessageMergeMaxWaitSec']) {
   document.getElementById(id)?.addEventListener('change', async (ev) => {
@@ -864,6 +917,280 @@ document.getElementById('section-social-v2')?.addEventListener('change', (ev) =>
   if (ev.target?.type === 'checkbox') renderV2FeatureHub();
 });
 
+// 阻止折叠下拉框标题栏中的开关点击触发展开/收起，并手动切换内部开关状态
+document.getElementById('v2OwnerProactivePage')?.addEventListener('click', (ev) => {
+  const swLabel = ev.target?.closest?.('label[data-stop-summary-toggle]');
+  if (!swLabel) return;
+  ev.preventDefault();
+  ev.stopPropagation();
+  const inp = swLabel.querySelector('input[type="checkbox"]');
+  if (!inp || inp.disabled || inp.__lgSaving) return;
+  inp.checked = !inp.checked;
+  window.__lgToggleEngine?.syncInput?.(inp);
+  inp.dispatchEvent(new Event('change', { bubbles: true }));
+});
+
+// ── 好友私聊主动搭话 · 按人独立配置二级页 ──────────────────────────────────
+const friendProactiveApi = '/api/socialV2/friend-proactive';
+let friendProactivePageVersion = 0;
+
+function formatFpTime(ts) {
+  if (!ts) return '暂无';
+  const d = new Date(Number(ts));
+  if (Number.isNaN(d.getTime())) return '暂无';
+  const p = (n) => String(n).padStart(2, '0');
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+function renderFriendProactivePage(data) {
+  const masterSw = document.getElementById('v2FpMasterSwitch');
+  const badge = document.getElementById('v2FpCountBadge');
+  const statusEl = document.getElementById('v2FpStatus');
+  const selectEl = document.getElementById('v2FpFriendSelect');
+  const listEl = document.getElementById('v2FpList');
+  if (!listEl) return;
+
+  const masterOn = data?.masterEnabled === true;
+  const items = Array.isArray(data?.items) ? data.items : [];
+  const available = Array.isArray(data?.availableFriends) ? data.availableFriends : [];
+
+  if (masterSw) {
+    masterSw.checked = masterOn;
+    masterSw.setAttribute('aria-checked', String(masterOn));
+    window.__lgToggleEngine?.syncInput?.(masterSw);
+  }
+  const srcEl = document.getElementById('v2ProactiveFriendPrivate');
+  if (srcEl) srcEl.checked = masterOn;
+
+  const activeCount = items.filter((it) => it?.config?.enabled === true).length;
+  if (badge) {
+    badge.textContent = `${activeCount}/${items.length} 位已启用`;
+    badge.className = 'v2-op-badge' + (masterOn && activeCount > 0 ? ' is-mid' : '');
+  }
+  if (statusEl) {
+    statusEl.textContent = !items.length
+      ? '当前列表为空（默认仅主动私聊主人）。如需让猫猫主动找某位好友搭话，请先在上方添加该好友并设置其独立参数。'
+      : (masterOn
+        ? '总开关已开启：以下每位好友将按各自独立参数与防骚扰上限检查主动搭话机会。'
+        : '总开关当前已关闭：可先添加并调好每位好友的独立参数，打开右上角总开关后立即生效。');
+  }
+  if (selectEl) {
+    const prevVal = selectEl.value;
+    selectEl.innerHTML = '<option value="">从好友列表选择…</option>' + available.map((f) =>
+      `<option value="${esc(f.key)}">${esc(f.name)} (${esc(f.id)})</option>`
+    ).join('');
+    if (prevVal && available.some((f) => f.key === prevVal)) selectEl.value = prevVal;
+  }
+
+  if (!items.length) {
+    listEl.innerHTML = '<div class="meta lg-inset-box" style="padding:14px;text-align:center">暂无手动添加的好友（默认仅主动私聊主人）。</div>';
+    return;
+  }
+
+  listEl.innerHTML = items.map((item) => {
+    const c = item.config || {};
+    const rt = item.runtime || {};
+    const minMin = Math.max(1, Math.round((Number(c.checkIntervalMinMs) || 1800000) / 60000));
+    const maxMin = Math.max(minMin, Math.round((Number(c.checkIntervalMaxMs) || 5400000) / 60000));
+    const idleMin = Math.max(1, Math.round((Number(c.idleThresholdMs) || 900000) / 60000));
+    const prob = Number.isFinite(Number(c.probability)) ? Number(c.probability) : 0.3;
+    const maxUnans = Number.isFinite(Number(c.maxUnanswered)) ? Number(c.maxUnanswered) : 2;
+    const nightQuiet = c.nightQuiet !== false;
+    const remark = String(c.remark || '');
+    const title = item.name ? `${item.name} (${item.id})` : `QQ ${item.id}`;
+    const unansText = maxUnans > 0 ? `${rt.unanswered || 0} / ${maxUnans}` : `${rt.unanswered || 0}（不限）`;
+    const isPausedByUnans = maxUnans > 0 && (rt.unanswered || 0) >= maxUnans;
+    const warnBadge = !item.allowed
+      ? '<span class="v2-op-badge is-paused" title="该好友当前不在私聊准入范围内，无法发送私聊">未在私聊准入内</span>'
+      : (isPausedByUnans ? '<span class="v2-op-badge is-sleep">连续未回暂停中</span>' : '');
+    const accessNotice = !item.allowed
+      ? '<div class="meta" style="padding:8px 10px;border-radius:8px;background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.35);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">'
+        + '<span>⚠️ 该好友当前不在私聊白名单 / 准入范围内，主动搭话与私聊回复均不会发出。</span>'
+        + '<button type="button" class="small" data-fp-action="open_access">前往「群聊与白名单」放行 →</button>'
+        + '</div>'
+      : '';
+    return `<div class="lg-inset-box v2-fp-card${c.enabled ? '' : ' is-off'}" data-fp-key="${esc(item.key)}" style="padding:12px 14px;display:flex;flex-direction:column;gap:10px">`
+      + `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">`
+      + `<strong style="font-size:13.5px">${esc(title)}</strong>`
+      + `<span class="meta">${esc(item.platform === 'wechat' ? '微信' : 'QQ')}</span>`
+      + warnBadge
+      + `<label class="v2-switch" style="margin-left:auto" title="${c.enabled ? '关闭该好友主动搭话' : '开启该好友主动搭话'}"><input type="checkbox" role="switch" data-fp-field="enabled"${c.enabled ? ' checked' : ''} aria-label="${esc(title)} 主动搭话开关"><span></span></label>`
+      + `</div>`
+      + accessNotice
+      + `<div class="meta" style="display:flex;gap:14px;flex-wrap:wrap">`
+      + `<span>上次对方发信：${esc(formatFpTime(rt.lastIncomingAt))}</span>`
+      + `<span>连续未回：<b>${esc(unansText)}</b></span>`
+      + `<span>下次检查：${esc(rt.nextCheckAt ? formatFpTime(rt.nextCheckAt) : (masterOn && c.enabled ? '待排程' : '未启用'))}</span>`
+      + `</div>`
+      + `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(135px,1fr));gap:8px;align-items:end">`
+      + `<label class="meta" style="display:flex;flex-direction:column;gap:4px">最小间隔(分)<input type="number" min="1" max="1440" data-fp-field="minMin" value="${minMin}"></label>`
+      + `<label class="meta" style="display:flex;flex-direction:column;gap:4px">最大间隔(分)<input type="number" min="1" max="1440" data-fp-field="maxMin" value="${maxMin}"></label>`
+      + `<label class="meta" style="display:flex;flex-direction:column;gap:4px">安静阈值(分)<input type="number" min="1" max="1440" data-fp-field="idleMin" value="${idleMin}"></label>`
+      + `<label class="meta" style="display:flex;flex-direction:column;gap:4px">触发概率(0~1)<input type="number" min="0" max="1" step="0.05" data-fp-field="probability" value="${prob}"></label>`
+      + `<label class="meta" style="display:flex;flex-direction:column;gap:4px">连续未回上限(0不限)<input type="number" min="0" max="10" step="1" data-fp-field="maxUnanswered" value="${maxUnans}"></label>`
+      + `<label class="apple-check-chip" style="height:34px;justify-content:center" title="23:00-08:00 跳过不打扰"><input type="checkbox" data-fp-field="nightQuiet"${nightQuiet ? ' checked' : ''}><span>夜间免打扰</span></label>`
+      + `</div>`
+      + `<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">`
+      + `<input type="text" data-fp-field="remark" maxlength="120" value="${esc(remark)}" placeholder="可选备注：对该好友的称呼或主动搭话提示（如：叫他阿明，平时聊游戏）" style="flex:1 1 220px" />`
+      + `<button type="button" class="small primary" data-fp-action="save">保存参数</button>`
+      + `<button type="button" class="small" data-fp-action="check_now" title="忽略随机概率立即尝试触发一次该好友的主动搭话检查">立即测试</button>`
+      + `<button type="button" class="small" data-fp-action="reset_cooldown">重置未回</button>`
+      + `<button type="button" class="small" data-fp-action="remove" style="color:var(--danger,#ef4444)">移出</button>`
+      + `</div>`
+      + `</div>`;
+  }).join('');
+}
+
+function collectFpCardConfig(card) {
+  const getVal = (field) => card.querySelector(`[data-fp-field="${field}"]`);
+  const minMin = Math.max(1, Math.round(Number(getVal('minMin')?.value) || 30));
+  const maxMin = Math.max(minMin, Math.round(Number(getVal('maxMin')?.value) || 90));
+  const idleMin = Math.max(1, Math.round(Number(getVal('idleMin')?.value) || 15));
+  const probability = Math.min(1, Math.max(0, Number(getVal('probability')?.value ?? 0.3)));
+  const maxUnanswered = Math.min(10, Math.max(0, Math.round(Number(getVal('maxUnanswered')?.value ?? 2))));
+  return {
+    enabled: getVal('enabled')?.checked === true,
+    checkIntervalMinMs: minMin * 60000,
+    checkIntervalMaxMs: maxMin * 60000,
+    idleThresholdMs: idleMin * 60000,
+    probability,
+    maxUnanswered,
+    nightQuiet: getVal('nightQuiet')?.checked !== false,
+    remark: String(getVal('remark')?.value || '').trim().slice(0, 120),
+  };
+}
+
+async function fetchFriendProactivePage(version = friendProactivePageVersion) {
+  const r = await api(friendProactiveApi);
+  if (version !== friendProactivePageVersion) return null;
+  if (!r?.ok) throw new Error(r?.error || '读取失败');
+  renderFriendProactivePage(r);
+  return r;
+}
+
+async function openFriendProactivePage() {
+  return openOwnerProactivePage({ focusSection: 'friend' });
+}
+
+function closeFriendProactivePage(restoreFocus = true) {
+  ++friendProactivePageVersion;
+  return closeOwnerProactivePage(restoreFocus);
+}
+document.getElementById('v2FpRefreshBtn')?.addEventListener('click', async () => {
+  try {
+    await fetchFriendProactivePage();
+    showConsoleToast('✅ 已刷新好友主动搭话列表');
+  } catch (err) {
+    showConsoleToast('❌ 刷新失败：' + (err?.message ?? err));
+  }
+});
+document.getElementById('v2FpMasterSwitch')?.addEventListener('change', async (ev) => {
+  const input = ev.target;
+  if (input.__lgSaving) return;
+  const enabled = input.checked;
+  input.__lgSaving = true;
+  const swWrap = input.closest('label.v2-switch');
+  swWrap?.classList.add('is-toggle-saving');
+  try {
+    const r = await api(friendProactiveApi, 'POST', { action: 'master', enabled });
+    if (!r?.ok) throw new Error(r?.error || '保存失败');
+    renderFriendProactivePage(r);
+    showConsoleToast(enabled ? '✅ 已开启好友私聊主动搭话总开关' : '⏸ 已关闭好友私聊主动搭话总开关');
+  } catch (err) {
+    input.checked = !enabled;
+    window.__lgToggleEngine?.syncInput?.(input);
+    showConsoleToast('❌ 保存失败：' + (err?.message ?? err));
+  } finally {
+    input.__lgSaving = false;
+    swWrap?.classList.remove('is-toggle-saving');
+  }
+});
+document.getElementById('v2FpAddBtn')?.addEventListener('click', async () => {
+  const sel = document.getElementById('v2FpFriendSelect');
+  const inp = document.getElementById('v2FpManualQq');
+  const raw = String(inp?.value || '').trim() || String(sel?.value || '').trim();
+  if (!raw) {
+    showConsoleToast('请先选择好友或输入 QQ 号');
+    return;
+  }
+  try {
+    const r = await api(friendProactiveApi, 'POST', { action: 'upsert', key: raw });
+    if (!r?.ok) throw new Error(r?.error || '添加失败');
+    if (inp) inp.value = '';
+    if (sel) sel.value = '';
+    renderFriendProactivePage(r);
+    const cleanId = raw.replace(/^(?:qq|wechat):(?:private:)?/i, '');
+    const addedItem = Array.isArray(r.items)
+      ? r.items.find((it) => it && (it.key === raw || it.id === cleanId))
+      : null;
+    if (addedItem && !addedItem.allowed) {
+      showConsoleToast('⚠️ 已添加好友，但该好友不在私聊白名单/准入内，请先到「群聊与白名单」放行后才会生效');
+    } else {
+      showConsoleToast('✅ 已添加好友并创建独立配置');
+    }
+  } catch (err) {
+    showConsoleToast('❌ 添加失败：' + (err?.message ?? err));
+  }
+});
+document.getElementById('v2FpList')?.addEventListener('change', async (ev) => {
+  const sw = ev.target.closest('input[data-fp-field="enabled"]');
+  if (!sw) return;
+  const card = sw.closest('.v2-fp-card');
+  const key = card?.dataset?.fpKey;
+  if (!card || !key) return;
+  try {
+    const r = await api(friendProactiveApi, 'POST', { action: 'upsert', key, config: collectFpCardConfig(card) });
+    if (!r?.ok) throw new Error(r?.error || '保存失败');
+    renderFriendProactivePage(r);
+    showConsoleToast(sw.checked ? '✅ 已开启该好友主动搭话' : '⏸ 已关闭该好友主动搭话');
+  } catch (err) {
+    sw.checked = !sw.checked;
+    showConsoleToast('❌ 保存失败：' + (err?.message ?? err));
+  }
+});
+document.getElementById('v2FpList')?.addEventListener('click', async (ev) => {
+  const btn = ev.target.closest('button[data-fp-action]');
+  if (!btn) return;
+  const card = btn.closest('.v2-fp-card');
+  const key = card?.dataset?.fpKey;
+  const action = btn.dataset.fpAction;
+  if (action === 'open_access') {
+    if (typeof setConsolePage === 'function') setConsolePage('sessions', { focus: true, target: 'section-sessions' });
+    return;
+  }
+  if (!card || !key) return;
+  btn.disabled = true;
+  try {
+    if (action === 'save') {
+      const r = await api(friendProactiveApi, 'POST', { action: 'upsert', key, config: collectFpCardConfig(card) });
+      if (!r?.ok) throw new Error(r?.error || '保存失败');
+      renderFriendProactivePage(r);
+      showConsoleToast('✅ 已保存该好友的独立参数');
+    } else if (action === 'remove') {
+      const r = await api(friendProactiveApi, 'POST', { action: 'remove', key });
+      if (!r?.ok) throw new Error(r?.error || '移除失败');
+      renderFriendProactivePage(r);
+      showConsoleToast('已将该好友移出主动搭话列表');
+    } else if (action === 'reset_cooldown') {
+      const r = await api(friendProactiveApi, 'POST', { action: 'reset_cooldown', key });
+      if (!r?.ok) throw new Error(r?.error || '重置失败');
+      renderFriendProactivePage(r);
+      showConsoleToast('✅ 已重置该好友的未回冷却计数');
+    } else if (action === 'check_now') {
+      const r = await api(friendProactiveApi, 'POST', { action: 'check_now', key, force: true });
+      if (r?.items) renderFriendProactivePage(r);
+      if (!r?.ok) throw new Error(r?.error || r?.actionResult?.error || '触发失败');
+      showConsoleToast('✅ 已触发该好友的一次主动搭话检查');
+    }
+  } catch (err) {
+    showConsoleToast('❌ 操作失败：' + (err?.message ?? err));
+  } finally {
+    btn.disabled = false;
+  }
+});
+window.openFriendProactivePage = openFriendProactivePage;
+window.closeFriendProactivePage = closeFriendProactivePage;
+
 // 一级 4 标签切换（唤醒与频率 / 功能与工具开关 / 高级行为参数 / 求真与骰娘）
 var currentV2MainTab = currentV2MainTab || 'wake';
 var __v2FeatureHubDeferTimer = 0;
@@ -897,19 +1224,25 @@ function setV2MainTab(targetTab, { animate = true } = {}) {
   // Read-Before-Write：在下方切换面板 hidden 之前先行读取标签几何信息启动滑块，消除强制同步重排
   document.getElementById('v2MainTabs')?.__lgSeg?.sync();
   const v2Sec = document.getElementById('section-social-v2');
+  const addonsNav = document.getElementById('v2AddonsSubTabs');
   const factSec = document.getElementById('section-v2-factcheck');
   const trpgSec = document.getElementById('section-v2-trpg');
+  const tabletopSec = document.getElementById('section-v2-tabletop');
   const qzoneSec = document.getElementById('section-v2-qzone');
+  const idiomSec = document.getElementById('section-v2-idiom');
   const prevPanels = [];
   document.querySelectorAll('#section-social-v2 [data-v2-panel]').forEach((p) => {
     if (!p.hidden) prevPanels.push(p);
   });
   if (factSec && !factSec.hidden) prevPanels.push(factSec);
   if (trpgSec && !trpgSec.hidden) prevPanels.push(trpgSec);
+  if (tabletopSec && !tabletopSec.hidden) prevPanels.push(tabletopSec);
   if (qzoneSec && !qzoneSec.hidden) prevPanels.push(qzoneSec);
+  if (idiomSec && !idiomSec.hidden) prevPanels.push(idiomSec);
 
   let shownPanel = null;
   const showAddons = onV2Page && nextTab === 'addons';
+  const activeAddon = typeof currentV2AddonTab === 'string' && currentV2AddonTab ? currentV2AddonTab : 'section-v2-factcheck';
   const shouldAnim = Boolean(animate && onV2Page && motion.changed && typeof window.transitionSubTabPanels === 'function');
   const applyDom = () => {
     if (v2Sec) {
@@ -921,9 +1254,30 @@ function setV2MainTab(targetTab, { animate = true } = {}) {
       panel.hidden = !match;
       if (match) shownPanel = panel;
     });
-    if (factSec) factSec.hidden = !showAddons;
-    if (trpgSec) trpgSec.hidden = !showAddons;
-    if (qzoneSec) qzoneSec.hidden = !showAddons;
+    if (addonsNav) {
+      addonsNav.hidden = !showAddons;
+      if (showAddons) {
+        addonsNav.querySelectorAll('[data-v2-addon-tab]').forEach((b) => {
+          const on = b.dataset.v2AddonTab === activeAddon;
+          b.classList.toggle('is-active', on);
+          b.setAttribute('aria-selected', String(on));
+        });
+        if (!addonsNav.__lgSeg && typeof mountLiquidSegmented === 'function') {
+          mountLiquidSegmented(addonsNav, {
+            itemSelector: '[data-v2-addon-tab]',
+            activeClass: 'is-active',
+            onPick: (btn) => { if (btn?.dataset?.v2AddonTab) setV2AddonTab(btn.dataset.v2AddonTab); },
+          });
+        }
+        addonsNav.__lgSeg?.sync?.({ immediate: true });
+      }
+    }
+    if (factSec) factSec.hidden = !(showAddons && activeAddon === 'section-v2-factcheck');
+    if (trpgSec) trpgSec.hidden = !(showAddons && activeAddon === 'section-v2-trpg');
+    if (tabletopSec) tabletopSec.hidden = !(showAddons && activeAddon === 'section-v2-tabletop');
+    if (qzoneSec) qzoneSec.hidden = !(showAddons && activeAddon === 'section-v2-qzone');
+    if (idiomSec) idiomSec.hidden = !(showAddons && activeAddon === 'section-v2-idiom');
+    if (showAddons && activeAddon === 'section-v2-qzone' && typeof loadQzoneStatus === 'function') void loadQzoneStatus({ fillForm: true });
     if (nextTab === 'features') {
       const hubBody = document.getElementById('v2HubBody');
       const hasExistingCards = Boolean(hubBody && hubBody.children && hubBody.children.length > 0);
@@ -944,7 +1298,7 @@ function setV2MainTab(targetTab, { animate = true } = {}) {
   if (shouldAnim) {
     window.transitionSubTabPanels({
       prevEls: prevPanels,
-      nextEls: () => (showAddons ? [factSec, qzoneSec, trpgSec].filter(Boolean) : [shownPanel].filter(Boolean)),
+      nextEls: () => (showAddons ? [factSec, qzoneSec, trpgSec, tabletopSec, idiomSec].filter(Boolean) : [shownPanel].filter(Boolean)),
       dir: motion.dir,
       span: motion.span,
       hostCard: null,
@@ -1195,8 +1549,11 @@ function mountLiquidSegmented(track, { itemSelector, activeClass, onPick }) {
     const segChroma = Math.min(1.45, pClamped * 0.86 + Math.min(0.68, Math.max(spX / 320, gelXClamped * 4.6)));
     const distRem = Math.hypot(st.x - st.tx, st.y - st.ty) + Math.abs(st.w - st.tw) * 0.5;
     const isLive = Boolean(distRem > 0.65 || pClamped > 0.08 || segChroma > 0.08 || segGel > 0.008 || st.pressed || st.dragging);
-    // 点选飞行进入目标 2.2px 着陆区内（曲边已完全越过相邻标签文字）即提前卸载软件 SVG feDisplacementMap 透镜，保留 CSS 玻璃高光消融
-    const liveTextLens = Boolean(st.pressed || st.dragging || distRem > 2.2);
+    const isBottomDock = Boolean(track.classList?.contains?.('lg-bottom-dock'));
+    // 点选飞行进入目标 2.2px 着陆区内即提前卸载软件 SVG feDisplacementMap 透镜；底部胶囊 Dock 仅在主动拖拽时启用曲边文字透镜，普通点击走纯 GPU 合成零卡顿
+    const liveTextLens = isBottomDock
+      ? Boolean(st.dragging)
+      : Boolean(st.pressed || st.dragging || distRem > 2.2);
     if (lastLiveClass !== isLive) {
       lastLiveClass = isLive;
       track.classList?.toggle?.('is-droplet-live', isLive);
@@ -1226,7 +1583,7 @@ function mountLiquidSegmented(track, { itemSelector, activeClass, onPick }) {
         st.gelX = 0; st.vGelX = 0; st.gelY = 0; st.vGelY = 0;
         st.skew = targetSkewNow; st.vSkew = 0;
         const stillLive = Boolean(tPress > 0.08 || st.pressed || st.dragging);
-        const stillTextLens = Boolean(st.pressed || st.dragging);
+        const stillTextLens = isBottomDock ? Boolean(st.dragging) : Boolean(st.pressed || st.dragging);
         lastLiveClass = stillLive;
         track.classList?.toggle?.('is-droplet-live', stillLive);
         setTrackVar('--seg-press-p', qSegPress(tPress));
@@ -1250,12 +1607,17 @@ function mountLiquidSegmented(track, { itemSelector, activeClass, onPick }) {
     if (!active || track.offsetParent === null || active.offsetWidth === 0) return;
     st.tx = active.offsetLeft; st.ty = active.offsetTop; st.tw = active.offsetWidth; st.th = active.offsetHeight;
     if (track.classList?.contains('lg-bottom-dock') && (Number(track.scrollWidth) || 0) > (Number(track.clientWidth) || 0) + 6) {
-      const targetLeft = Math.max(0, Math.round(st.tx + st.tw * 0.5 - (Number(track.clientWidth) || 0) * 0.5));
-      if (Math.abs((Number(track.scrollLeft) || 0) - targetLeft) > 4) {
-        if (!immediate && !isBypassed() && typeof track.scrollTo === 'function') {
-          track.scrollTo({ left: targetLeft, behavior: 'smooth' });
-        } else {
-          track.scrollLeft = targetLeft;
+      const cw = Number(track.clientWidth) || 0;
+      const curSl = Number(track.scrollLeft) || 0;
+      const edgePad = 16;
+      if (st.tx < curSl + edgePad || (st.tx + st.tw) > curSl + cw - edgePad) {
+        const targetLeft = Math.max(0, Math.round(st.tx + st.tw * 0.5 - cw * 0.5));
+        if (Math.abs(curSl - targetLeft) > 4) {
+          if (!immediate && !isBypassed() && typeof track.scrollTo === 'function') {
+            track.scrollTo({ left: targetLeft, behavior: 'smooth' });
+          } else {
+            track.scrollLeft = targetLeft;
+          }
         }
       }
       window.__lgHorizontalScrollMask?.syncElement?.(track);
@@ -1522,7 +1884,13 @@ var PAGE_SUBTAB_GROUPS = {
     defaultTab: 'section-sessions',
     tabs: {
       'section-sessions': ['section-whitelist-hub', 'section-sessions'],
+      'section-remote-task': ['section-remote-task'],
+      'section-join-requests': ['section-join-requests'],
+      'section-bot-permissions': ['section-bot-permissions'],
+      'section-security': ['section-security'],
       'section-sessions-v2-tools': ['section-sessions-v2-tools'],
+      'section-token': ['section-token'],
+      'section-generic-channel': ['section-generic-channel'],
     },
   },
   bilibili: {
@@ -1569,6 +1937,7 @@ var PAGE_SUBTAB_GROUPS = {
       'section-test-send': ['section-test-send'],
       'section-maintenance': ['section-maintenance'],
       'section-extensions': ['section-extensions'],
+      'section-sidebar-customizer': ['section-sidebar-customizer'],
     },
   },
   access: {
@@ -1584,6 +1953,15 @@ var PAGE_SUBTAB_GROUPS = {
     },
   },
 };
+
+// 初次进入（含深链接）和子页切换走同一路径，只读取当前显示的设置。
+function hydrateSessionsSettingsTab(activeTab = pageSubTabState.sessions) {
+  if (activeTab === 'section-bot-permissions' && typeof loadBotPermissions === 'function') {
+    void loadBotPermissions({ ifNeeded: true });
+  } else if (activeTab === 'section-generic-channel' && typeof loadGenericChannelConfig === 'function') {
+    void loadGenericChannelConfig({ ifNeeded: true });
+  }
+}
 
 function applyPageSubTab(page, targetId, { animate = false } = {}) {
   if (page === 'onboarding') {
@@ -1666,6 +2044,7 @@ function applyPageSubTab(page, targetId, { animate = false } = {}) {
   if (typeof window.syncLiquidBottomDock === 'function') {
     window.syncLiquidBottomDock(typeof currentConsolePage === 'string' ? currentConsolePage : page);
   }
+  if (page === 'sessions') hydrateSessionsSettingsTab(activeTab);
   if (page === 'memory') {
     if (activeTab === 'section-semantic-aux' && typeof loadSemanticAuxPanel === 'function') {
       void loadSemanticAuxPanel();
@@ -1715,7 +2094,8 @@ window.revealSectionInSubTabs = function (page, sectionOrTargetId) {
     return;
   }
   if (page === 'social-v2') {
-    if (sectionOrTargetId === 'section-v2-factcheck' || sectionOrTargetId === 'section-v2-trpg' || sectionOrTargetId === 'section-v2-qzone') {
+    if (sectionOrTargetId === 'section-v2-factcheck' || sectionOrTargetId === 'section-v2-trpg' || sectionOrTargetId === 'section-v2-tabletop' || sectionOrTargetId === 'section-v2-qzone' || sectionOrTargetId === 'section-v2-idiom') {
+      currentV2AddonTab = sectionOrTargetId;
       setV2MainTab('addons', { animate: false });
     }
     return;
@@ -1735,6 +2115,34 @@ window.revealSectionInSubTabs = function (page, sectionOrTargetId) {
 };
 window.applyPageSubTab = applyPageSubTab;
 window.setV2MainTab = setV2MainTab;
+
+var currentV2AddonTab = currentV2AddonTab || 'section-v2-factcheck';
+function setV2AddonTab(targetId, { animate = true } = {}) {
+  const valid = ['section-v2-factcheck', 'section-v2-qzone', 'section-v2-trpg', 'section-v2-tabletop', 'section-v2-idiom'];
+  const next = valid.includes(targetId) ? targetId : 'section-v2-factcheck';
+  currentV2AddonTab = next;
+  const bar = document.getElementById('v2AddonsSubTabs');
+  if (bar) {
+    bar.querySelectorAll('[data-v2-addon-tab]').forEach((b) => {
+      const on = b.dataset.v2AddonTab === next;
+      b.classList.toggle('is-active', on);
+      b.setAttribute('aria-selected', String(on));
+    });
+    bar.__lgSeg?.sync?.({ immediate: !animate });
+  }
+  const onAddons = (typeof currentConsolePage === 'string' && currentConsolePage === 'social-v2') && currentV2MainTab === 'addons';
+  for (const id of valid) {
+    const el = document.getElementById(id);
+    if (el) el.hidden = !(onAddons && id === next);
+  }
+  if (onAddons && next === 'section-v2-qzone' && typeof loadQzoneStatus === 'function') void loadQzoneStatus({ fillForm: true });
+}
+window.setV2AddonTab = setV2AddonTab;
+document.getElementById('v2AddonsSubTabs')?.addEventListener('click', (ev) => {
+  const btn = ev.target?.closest?.('[data-v2-addon-tab]');
+  if (!btn) return;
+  setV2AddonTab(btn.dataset.v2AddonTab);
+});
 
 (function mountPageJumpNavs() {
   document.querySelectorAll('.page-jump-nav').forEach((nav) => {
@@ -1864,353 +2272,6 @@ document.getElementById('v2StickerSendProb')?.addEventListener('input', function
   if (typeof updateV2PromptOverheadCard === 'function') updateV2PromptOverheadCard();
 });
 
-// ── AI 语音条合成 (TTS) 设置与网页一键试听 ─────────────────────────────────
-function syncTtsEnginePanels() {
-  const engine = document.getElementById('v2TtsEngine')?.value || 'edge';
-  const show = (id, on) => { const el = document.getElementById(id); if (el) el.hidden = !on; };
-  show('v2TtsEdgePanel', engine === 'edge');
-  show('v2TtsDoubaoPanel', engine === 'doubao');
-  show('v2TtsGeminiPanel', engine === 'gemini');
-  show('v2TtsGoogleCloudPanel', engine === 'googlecloud');
-  show('v2TtsBreezePanel', engine === 'breeze');
-  show('v2TtsFishPanel', engine === 'fish');
-  show('v2TtsOpenaiPanel', engine === 'openai');
-  show('v2TtsGptPanel', engine === 'gptsovits');
-  const pill = document.getElementById('v2TtsStatusPill');
-  if (pill) {
-    const enabled = document.getElementById('v2TtsEnabled')?.checked === true;
-    const names = { edge: 'Edge-TTS', doubao: '豆包语音', system: '系统语音', gemini: 'Gemini TTS', googlecloud: 'Google Cloud TTS', breeze: 'BreezeBlue 云端语音', fish: 'Fish Audio · Drama 3', openai: 'OpenAI 兼容', gptsovits: 'GPT-SoVITS' };
-    pill.textContent = `${enabled ? '🟢 已启用' : '⏸ 未启用'} · ${names[engine] || engine}`;
-    pill.className = enabled ? 'pill g' : 'pill';
-  }
-}
-
-function parseTtsSliderInt(raw, def = 0, min = -50, max = 100) {
-  const m = /-?\d+/.exec(String(raw ?? ''));
-  if (!m) return def;
-  const n = Number(m[0]);
-  return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.round(n))) : def;
-}
-
-function formatTtsRate(val) {
-  const n = parseTtsSliderInt(val, 0, -50, 100);
-  return `${n >= 0 ? '+' : ''}${n}%`;
-}
-
-function formatTtsPitch(val) {
-  const n = parseTtsSliderInt(val, 0, -50, 50);
-  return `${n >= 0 ? '+' : ''}${n}Hz`;
-}
-
-function syncTtsSliderLabels() {
-  const rateEl = document.getElementById('v2TtsRate');
-  const rateVal = document.getElementById('v2TtsRateVal');
-  if (rateEl) {
-    if (rateVal) rateVal.textContent = formatTtsRate(rateEl.value);
-    if (typeof setLgSliderPct === 'function') setLgSliderPct(rateEl);
-  }
-  const pitchEl = document.getElementById('v2TtsPitch');
-  const pitchVal = document.getElementById('v2TtsPitchVal');
-  if (pitchEl) {
-    if (pitchVal) pitchVal.textContent = formatTtsPitch(pitchEl.value);
-    if (typeof setLgSliderPct === 'function') setLgSliderPct(pitchEl);
-  }
-}
-
-let v2TtsRoleVoicesState = {};
-
-function renderTtsRoleBindingsList() {
-  const box = document.getElementById('v2TtsRoleBindList');
-  if (!box) return;
-  const entries = Object.entries(v2TtsRoleVoicesState || {});
-  if (entries.length === 0) {
-    box.textContent = '当前尚未配置角色专属声线绑定。';
-    return;
-  }
-  box.innerHTML = entries.map(([roleName, item]) => {
-    const summary = [
-      item.engine ? `引擎:${item.engine}` : '跟随全局引擎',
-      item.voice || item.doubaoVoice || item.geminiVoice || item.googlecloudVoice || item.breezeVoiceId || item.fishVoiceId || item.openaiVoice || '',
-      item.gptsovitsRefAudio ? `参考音频:${item.gptsovitsRefAudio}` : '',
-    ].filter(Boolean).join(' · ');
-    return `<span class="pill" style="margin:2px 6px 2px 0;display:inline-flex;align-items:center;gap:6px">🎭 <b>${esc(roleName)}</b>（${esc(summary || '默认参数')}）<button type="button" class="small" data-tts-unbind-role="${esc(roleName)}" style="padding:0 6px;min-height:20px">移除</button></span>`;
-  }).join('');
-}
-
-function collectTtsConfigFromForm() {
-  const readTrim = (id) => document.getElementById(id)?.value?.trim() || '';
-  return {
-    enabled: document.getElementById('v2TtsEnabled')?.checked === true,
-    engine: document.getElementById('v2TtsEngine')?.value || 'edge',
-    voice: document.getElementById('v2TtsEdgeVoice')?.value || 'zh-CN-XiaoyiNeural',
-    rate: formatTtsRate(document.getElementById('v2TtsRate')?.value),
-    pitch: formatTtsPitch(document.getElementById('v2TtsPitch')?.value),
-    fallbackToSystem: document.getElementById('v2TtsFallbackSystem')?.checked !== false,
-    fallbackToText: document.getElementById('v2TtsFallbackText')?.checked !== false,
-    strictRoleVoice: document.getElementById('v2TtsStrictRoleVoice')?.checked === true,
-    roleVoices: { ...v2TtsRoleVoicesState },
-    doubaoApiKey: readTrim('v2TtsDoubaoKey'),
-    doubaoVoice: readTrim('v2TtsDoubaoVoice') || 'zh_female_vv_uranus_bigtts',
-    doubaoResourceId: readTrim('v2TtsDoubaoResourceId'),
-    doubaoSpeedRatio: Number(document.getElementById('v2TtsDoubaoSpeed')?.value ?? 1) || 1,
-    geminiApiKey: readTrim('v2TtsGeminiKey'),
-    geminiBaseUrl: readTrim('v2TtsGeminiBaseUrl'),
-    geminiModel: readTrim('v2TtsGeminiModel') || 'gemini-3.8-flash-lite-tts',
-    geminiVoice: readTrim('v2TtsGeminiVoice') || 'Kore',
-    googlecloudApiKey: readTrim('v2TtsGcKey'),
-    googlecloudBaseUrl: readTrim('v2TtsGcBaseUrl'),
-    googlecloudVoice: readTrim('v2TtsGcVoice') || 'cmn-CN-Wavenet-A',
-    googlecloudLanguageCode: readTrim('v2TtsGcLang') || 'cmn-CN',
-    googlecloudSpeakingRate: Number(document.getElementById('v2TtsGcRate')?.value ?? 1) || 1,
-    googlecloudPitch: Number.isFinite(Number(document.getElementById('v2TtsGcPitch')?.value)) ? Number(document.getElementById('v2TtsGcPitch').value) : 0,
-    googlecloudVolumeGainDb: Number.isFinite(Number(document.getElementById('v2TtsGcVolumeGain')?.value)) ? Number(document.getElementById('v2TtsGcVolumeGain').value) : 0,
-    googlecloudEffectsProfile: document.getElementById('v2TtsGcEffectsProfile')?.value || '',
-    breezeApiKey: readTrim('v2TtsBreezeApiKey'),
-    breezeBaseUrl: readTrim('v2TtsBreezeBaseUrl'),
-    breezeVoiceId: readTrim('v2TtsBreezeVoiceId'),
-    breezeModelId: readTrim('v2TtsBreezeModelId') || 'breeze-tts-2',
-    breezeOutputFormat: document.getElementById('v2TtsBreezeOutputFormat')?.value === 'wav' ? 'wav' : 'mp3',
-    breezeInstructions: readTrim('v2TtsBreezeInstructions'),
-    breezeGuidanceScale: Number.isFinite(Number(document.getElementById('v2TtsBreezeGuidanceScale')?.value)) ? Number(document.getElementById('v2TtsBreezeGuidanceScale').value) : 1,
-    breezeSpeakerBoost: document.getElementById('v2TtsBreezeSpeakerBoost')?.checked !== false,
-    fishApiKey: readTrim('v2TtsFishKey'),
-    fishVoiceId: readTrim('v2TtsFishVoice'),
-    fishInstructions: readTrim('v2TtsFishInstructions'),
-    openaiBaseUrl: readTrim('v2TtsOpenaiBaseUrl'),
-    openaiApiKey: readTrim('v2TtsOpenaiKey'),
-    openaiModel: readTrim('v2TtsOpenaiModel') || 'tts-1',
-    openaiVoice: readTrim('v2TtsOpenaiVoice') || 'alloy',
-    gptsovitsUrl: readTrim('v2TtsGptUrl') || 'http://127.0.0.1:9880/tts',
-    gptsovitsRefAudio: readTrim('v2TtsGptRefAudio'),
-    gptsovitsPromptText: readTrim('v2TtsGptPromptText'),
-    gptsovitsSplitMethod: document.getElementById('v2TtsGptSplitMethod')?.value || 'cut0',
-  };
-}
-
-function fillTtsConfigForm(cfg) {
-  if (!cfg || typeof cfg !== 'object') return;
-  const setVal = (id, v) => { const el = document.getElementById(id); if (el && v !== undefined) el.value = String(v); };
-  const setChk = (id, v) => { const el = document.getElementById(id); if (el) el.checked = Boolean(v); };
-  setChk('v2TtsEnabled', cfg.enabled === true);
-  setVal('v2TtsEngine', cfg.engine || 'edge');
-  setVal('v2TtsEdgeVoice', cfg.voice || 'zh-CN-XiaoyiNeural');
-  setVal('v2TtsRate', parseTtsSliderInt(cfg.rate, 0, -50, 100));
-  setVal('v2TtsPitch', parseTtsSliderInt(cfg.pitch, 0, -50, 50));
-  syncTtsSliderLabels();
-  setChk('v2TtsFallbackSystem', cfg.fallbackToSystem !== false);
-  setChk('v2TtsFallbackText', cfg.fallbackToText !== false);
-  setVal('v2TtsDoubaoVoice', cfg.doubaoVoice || 'zh_female_vv_uranus_bigtts');
-  const dbPreset = document.getElementById('v2TtsDoubaoVoicePreset');
-  if (dbPreset) {
-    const matched = Array.from(dbPreset.options).some((o) => o.value === cfg.doubaoVoice);
-    if (matched) dbPreset.value = cfg.doubaoVoice;
-  }
-  setVal('v2TtsDoubaoResourceId', cfg.doubaoResourceId || '');
-  setVal('v2TtsDoubaoSpeed', cfg.doubaoSpeedRatio ?? 1);
-  const dbKeyEl = document.getElementById('v2TtsDoubaoKey');
-  if (dbKeyEl) dbKeyEl.placeholder = cfg.hasDoubaoApiKey ? '已保存 Key（留空保持不变）' : '语音技术 → 设置 → API Key（与方舟 Key 不通用）';
-  setVal('v2TtsGeminiBaseUrl', cfg.geminiBaseUrl || '');
-  const gmSel = document.getElementById('v2TtsGeminiModel');
-  const targetGm = cfg.geminiModel || 'gemini-3.8-flash-lite-tts';
-  if (gmSel) {
-    if (!Array.from(gmSel.options).some((o) => o.value === targetGm)) {
-      const opt = document.createElement('option');
-      opt.value = targetGm;
-      opt.textContent = targetGm;
-      gmSel.appendChild(opt);
-    }
-    gmSel.value = targetGm;
-  }
-  const targetGv = cfg.geminiVoice || 'Kore';
-  setVal('v2TtsGeminiVoice', targetGv);
-  const gvPreset = document.getElementById('v2TtsGeminiVoicePreset');
-  if (gvPreset) {
-    const matched = Array.from(gvPreset.options).some((o) => o.value === targetGv);
-    if (matched) gvPreset.value = targetGv;
-  }
-  const gk = document.getElementById('v2TtsGeminiKey');
-  if (gk) gk.placeholder = cfg.hasGeminiApiKey ? '已保存 Key（留空保持不变）' : '输入 Gemini API Key';
-  setVal('v2TtsGcBaseUrl', cfg.googlecloudBaseUrl || '');
-  const targetGcVoice = cfg.googlecloudVoice || 'cmn-CN-Wavenet-A';
-  setVal('v2TtsGcVoice', targetGcVoice);
-  setVal('v2TtsGcLang', cfg.googlecloudLanguageCode || 'cmn-CN');
-  const gcPreset = document.getElementById('v2TtsGcVoicePreset');
-  if (gcPreset) {
-    const matched = Array.from(gcPreset.options).some((o) => o.value === targetGcVoice);
-    if (matched) gcPreset.value = targetGcVoice;
-  }
-  setVal('v2TtsGcRate', cfg.googlecloudSpeakingRate ?? 1);
-  setVal('v2TtsGcPitch', cfg.googlecloudPitch ?? 0);
-  setVal('v2TtsGcVolumeGain', cfg.googlecloudVolumeGainDb ?? 0);
-  setVal('v2TtsGcEffectsProfile', cfg.googlecloudEffectsProfile || '');
-  const gcKeyEl = document.getElementById('v2TtsGcKey');
-  if (gcKeyEl) gcKeyEl.placeholder = cfg.hasGooglecloudApiKey ? '已保存 Key（留空保持不变）' : '输入 Google Cloud Text-to-Speech API Key';
-  setVal('v2TtsBreezeBaseUrl', cfg.breezeBaseUrl || '');
-  setVal('v2TtsBreezeVoiceId', cfg.breezeVoiceId || '');
-  setVal('v2TtsBreezeModelId', cfg.breezeModelId || 'breeze-tts-2');
-  setVal('v2TtsBreezeOutputFormat', cfg.breezeOutputFormat === 'wav' ? 'wav' : 'mp3');
-  setVal('v2TtsBreezeGuidanceScale', cfg.breezeGuidanceScale ?? 1);
-  setChk('v2TtsBreezeSpeakerBoost', cfg.breezeSpeakerBoost !== false);
-  setVal('v2TtsBreezeInstructions', cfg.breezeInstructions || '');
-  const brzKeyEl = document.getElementById('v2TtsBreezeApiKey');
-  if (brzKeyEl) brzKeyEl.placeholder = cfg.hasBreezeApiKey ? '已保存 Key（留空保持不变）' : '输入 brz_...（留空保持已存 Key）';
-  setVal('v2TtsFishVoice', cfg.fishVoiceId || '');
-  setVal('v2TtsFishInstructions', cfg.fishInstructions || '');
-  const fishKeyEl = document.getElementById('v2TtsFishKey');
-  if (fishKeyEl) fishKeyEl.placeholder = cfg.hasFishApiKey ? '已保存 Key（留空保持不变）' : '输入 Fish Audio Bearer API Key（留空保持已存 Key）';
-  setVal('v2TtsOpenaiBaseUrl', cfg.openaiBaseUrl || '');
-  setVal('v2TtsOpenaiModel', cfg.openaiModel || 'tts-1');
-  setVal('v2TtsOpenaiVoice', cfg.openaiVoice || 'alloy');
-  const okEl = document.getElementById('v2TtsOpenaiKey');
-  if (okEl) okEl.placeholder = cfg.hasOpenaiApiKey ? '已保存 Key（留空保持不变）' : '输入 Bearer Key';
-  setVal('v2TtsGptUrl', cfg.gptsovitsUrl || 'http://127.0.0.1:9880/tts');
-  setVal('v2TtsGptRefAudio', cfg.gptsovitsRefAudio || '');
-  setVal('v2TtsGptPromptText', cfg.gptsovitsPromptText || '');
-  setVal('v2TtsGptSplitMethod', cfg.gptsovitsSplitMethod || 'cut0');
-  setChk('v2TtsStrictRoleVoice', cfg.strictRoleVoice === true);
-  v2TtsRoleVoicesState = (cfg.roleVoices && typeof cfg.roleVoices === 'object' && !Array.isArray(cfg.roleVoices))
-    ? JSON.parse(JSON.stringify(cfg.roleVoices))
-    : {};
-  renderTtsRoleBindingsList();
-  syncTtsEnginePanels();
-}
-
-async function loadTtsConfig() {
-  try {
-    const r = await api('/api/voice/tts/config');
-    if (r?.ok && r.config) fillTtsConfigForm(r.config);
-  } catch {}
-}
-
-document.getElementById('v2TtsEnabled')?.addEventListener('change', syncTtsEnginePanels);
-document.getElementById('v2TtsEngine')?.addEventListener('change', syncTtsEnginePanels);
-document.getElementById('v2TtsRate')?.addEventListener('input', syncTtsSliderLabels);
-document.getElementById('v2TtsPitch')?.addEventListener('input', syncTtsSliderLabels);
-if (typeof upgradeLgGlassSliders === 'function') upgradeLgGlassSliders();
-syncTtsSliderLabels();
-document.getElementById('v2TtsDoubaoVoicePreset')?.addEventListener('change', function () {
-  const input = document.getElementById('v2TtsDoubaoVoice');
-  if (input && this.value) input.value = this.value;
-});
-document.getElementById('v2TtsGeminiVoicePreset')?.addEventListener('change', function () {
-  const input = document.getElementById('v2TtsGeminiVoice');
-  if (input && this.value) input.value = this.value;
-});
-document.getElementById('v2TtsGcVoicePreset')?.addEventListener('change', function () {
-  const voiceEl = document.getElementById('v2TtsGcVoice');
-  const langEl = document.getElementById('v2TtsGcLang');
-  if (voiceEl && this.value) voiceEl.value = this.value;
-  const opt = this.options?.[this.selectedIndex];
-  const lang = opt?.dataset?.lang || /^([a-z]{2,3}-[A-Z]{2})(?:-|$)/.exec(this.value || '')?.[1];
-  if (langEl && lang) langEl.value = lang;
-});
-
-document.getElementById('v2TtsRoleBindAddBtn')?.addEventListener('click', () => {
-  const roleName = document.getElementById('v2TtsRoleBindName')?.value?.trim() || '';
-  const msgEl = document.getElementById('v2TtsMsg');
-  if (!roleName) {
-    if (msgEl) { msgEl.textContent = '⚠️ 请先输入要绑定的角色卡名称'; msgEl.className = 'meta err'; }
-    return;
-  }
-  const eng = document.getElementById('v2TtsRoleBindEngine')?.value?.trim() || '';
-  const voiceId = document.getElementById('v2TtsRoleBindVoice')?.value?.trim() || '';
-  const gptRef = document.getElementById('v2TtsRoleBindGptRef')?.value?.trim() || '';
-  const gptPrompt = document.getElementById('v2TtsRoleBindGptPrompt')?.value?.trim() || '';
-  const entry = {};
-  if (eng) entry.engine = eng;
-  if (voiceId) {
-    const targetEng = eng || (document.getElementById('v2TtsEngine')?.value || 'edge');
-    if (targetEng === 'doubao') entry.doubaoVoice = voiceId;
-    else if (targetEng === 'gemini') entry.geminiVoice = voiceId;
-    else if (targetEng === 'googlecloud') entry.googlecloudVoice = voiceId;
-    else if (targetEng === 'breeze') entry.breezeVoiceId = voiceId;
-    else if (targetEng === 'fish') entry.fishVoiceId = voiceId;
-    else if (targetEng === 'openai') entry.openaiVoice = voiceId;
-    else entry.voice = voiceId;
-  }
-  if (gptRef) entry.gptsovitsRefAudio = gptRef;
-  if (gptPrompt) entry.gptsovitsPromptText = gptPrompt;
-  if (Object.keys(entry).length === 0) {
-    if (msgEl) { msgEl.textContent = '⚠️ 请至少选择专属引擎、音色 ID 或参考音频中的一项'; msgEl.className = 'meta err'; }
-    return;
-  }
-  v2TtsRoleVoicesState[roleName] = entry;
-  renderTtsRoleBindingsList();
-  if (msgEl) { msgEl.textContent = `🎭 已暂存角色「${roleName}」专属声线，点击「保存语音设置」后正式生效`; msgEl.className = 'meta ok'; }
-});
-
-document.getElementById('v2TtsRoleBindList')?.addEventListener('click', (ev) => {
-  const btn = ev.target.closest('[data-tts-unbind-role]');
-  if (!btn) return;
-  const roleName = btn.getAttribute('data-tts-unbind-role');
-  if (roleName && Object.prototype.hasOwnProperty.call(v2TtsRoleVoicesState, roleName)) {
-    delete v2TtsRoleVoicesState[roleName];
-    renderTtsRoleBindingsList();
-  }
-});
-
-document.getElementById('v2TtsPreviewBtn')?.addEventListener('click', async function () {
-  this.disabled = true;
-  const orig = this.textContent;
-  this.textContent = '⏳ 合成试听中…';
-  const msgEl = document.getElementById('v2TtsMsg');
-  const audioEl = document.getElementById('v2TtsPreviewAudio');
-  if (msgEl) { msgEl.textContent = '⏳ 正在合成试听音频…'; msgEl.className = 'meta'; }
-  try {
-    const text = document.getElementById('v2TtsPreviewText')?.value?.trim() || '主人好呀，这是一条测试语音，听起来自然吗？';
-    const previewRoleName = document.getElementById('v2TtsRoleBindName')?.value?.trim() || '';
-    const r = await api('/api/voice/tts/preview', 'POST', {
-      text,
-      roleName: previewRoleName,
-      config: collectTtsConfigFromForm(),
-    });
-    if (r?.ok && r.audioBase64) {
-      if (audioEl) {
-        audioEl.src = `data:${r.mimeType || 'audio/mpeg'};base64,${r.audioBase64}`;
-        audioEl.hidden = false;
-        audioEl.play?.().catch(() => {});
-      }
-      const kb = Math.max(1, Math.round((r.bytes || 0) / 1024));
-      const roleTag = r.hasRoleBinding ? ` · 角色声线:${r.roleName}` : '';
-      if (msgEl) { msgEl.textContent = `✅ 试听就绪（引擎：${r.engineUsed}${roleTag} · ${kb} KB）`; msgEl.className = 'meta ok'; }
-    } else {
-      if (msgEl) { msgEl.textContent = '❌ ' + (r?.error || '试听失败'); msgEl.className = 'meta err'; }
-    }
-  } catch (err) {
-    if (msgEl) { msgEl.textContent = '❌ ' + (err?.message ?? err); msgEl.className = 'meta err'; }
-  } finally {
-    this.disabled = false;
-    this.textContent = orig;
-  }
-});
-
-document.getElementById('v2TtsSaveBtn')?.addEventListener('click', async function () {
-  this.disabled = true;
-  const msgEl = document.getElementById('v2TtsMsg');
-  try {
-    const r = await api('/api/voice/tts/config', 'POST', { config: collectTtsConfigFromForm() });
-    if (r?.ok && r.config) {
-      for (const kid of ['v2TtsDoubaoKey', 'v2TtsGeminiKey', 'v2TtsGcKey', 'v2TtsBreezeApiKey', 'v2TtsFishKey', 'v2TtsOpenaiKey']) {
-        const kel = document.getElementById(kid);
-        if (kel) kel.value = '';
-      }
-      fillTtsConfigForm(r.config);
-      if (typeof renderV2FeatureHub === 'function') renderV2FeatureHub();
-      if (msgEl) { msgEl.textContent = '✅ 语音合成设置已保存并热生效'; msgEl.className = 'meta ok'; }
-      showConsoleToast('✅ 语音合成设置已保存');
-    } else {
-      if (msgEl) { msgEl.textContent = '❌ ' + (r?.error || '保存失败'); msgEl.className = 'meta err'; }
-    }
-  } catch (err) {
-    if (msgEl) { msgEl.textContent = '❌ ' + (err?.message ?? err); msgEl.className = 'meta err'; }
-  } finally {
-    this.disabled = false;
-  }
-});
-
-syncTtsEnginePanels();
-void loadTtsConfig();
-
 // ── 一键回复速度档位（⚡ 极速秒回 / 💬 轻快自然 / 🐢 拟真慢打）──────────────────
 const V2_REPLY_SPEED_PRESETS = {
   instant: {
@@ -2257,6 +2318,21 @@ const V2_REPLY_SPEED_PRESETS = {
   },
 };
 
+function ensureV2SpeedPillsSegmented() {
+  const bar = document.getElementById('v2SpeedPills');
+  if (!bar) return null;
+  if (!bar.__lgSeg && typeof mountLiquidSegmented === 'function') {
+    mountLiquidSegmented(bar, {
+      itemSelector: '[data-v2-speed-preset]',
+      activeClass: 'is-active',
+      onPick: (btn) => {
+        if (btn && !btn.classList.contains('is-active')) btn.click();
+      },
+    });
+  }
+  return bar;
+}
+
 function syncV2ReplySpeedPills(wakeCfg = {}, sendCfg = {}) {
   const longProb = Number(sendCfg.longGapProbability ?? 0);
   const maxGap = Number(sendCfg.burstIntervalMaxMs ?? 750);
@@ -2268,15 +2344,25 @@ function syncV2ReplySpeedPills(wakeCfg = {}, sendCfg = {}) {
   document.querySelectorAll('[data-v2-speed-preset]').forEach((btn) => {
     const on = btn.dataset.v2SpeedPreset === activeKey;
     btn.classList.toggle('is-active', on);
+    btn.setAttribute('aria-selected', String(on));
     btn.setAttribute('aria-pressed', String(on));
   });
   const noteEl = document.getElementById('v2ReplySpeedNote');
   if (noteEl && activeKey && V2_REPLY_SPEED_PRESETS[activeKey]) {
     noteEl.textContent = `当前生效：${V2_REPLY_SPEED_PRESETS[activeKey].summary}`;
   }
+  const segBar = ensureV2SpeedPillsSegmented();
+  if (segBar?.__lgSeg) {
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => segBar.__lgSeg?.sync?.({ immediate: false }));
+    } else {
+      segBar.__lgSeg.sync({ immediate: false });
+    }
+  }
 }
 
 let v2SpeedPresetApplying = false;
+ensureV2SpeedPillsSegmented();
 document.getElementById('v2ReplySpeedBar')?.addEventListener('click', async (ev) => {
   const btn = ev.target?.closest?.('[data-v2-speed-preset]');
   if (!btn || v2SpeedPresetApplying) return;
@@ -2287,8 +2373,10 @@ document.getElementById('v2ReplySpeedBar')?.addEventListener('click', async (ev)
   document.querySelectorAll('[data-v2-speed-preset]').forEach((el) => {
     const on = el === btn;
     el.classList.toggle('is-active', on);
+    el.setAttribute('aria-selected', String(on));
     el.setAttribute('aria-pressed', String(on));
   });
+  ensureV2SpeedPillsSegmented()?.__lgSeg?.sync?.();
   const noteEl = document.getElementById('v2ReplySpeedNote');
   if (noteEl) noteEl.textContent = `当前生效：${preset.summary}`;
   try {

@@ -64,7 +64,7 @@ async function measureRealMcpToolsList(envOverrides = {}) {
     };
   } finally {
     try { await client.close(); } catch {}
-    await fs.promises.rm(tmpDataDir, { recursive: true, force: true });
+    await fs.promises.rm(tmpDataDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
   }
 }
 
@@ -125,12 +125,19 @@ test('Batch2-1: 免 CLI 单例 MCP client_ls_slim 真实协议层 Schema 砍半 
     'qq_wait_for_messages',
     'qq_roll_dice',
     'douyin_open',
+    'bili_get_user_dynamics',
+    'bili_read_dynamic_comments',
     'bili_send_dm',
     'ncm_room_join',
   ]) {
     assert.equal(slimRes.names.has(mustPrune), false, `冗余/闲置工具 ${mustPrune} 在默认 client_ls_slim 下应物理剔除`);
   }
 
+  for (const name of ['bili_get_user_dynamics', 'bili_read_dynamic_comments']) {
+    assert.equal(resolveMcpToolRegistrationPolicy(name, {
+      mcpHost: 'client-ls', selfKey: '', biliEnabled: true, biliAuthActive: true,
+    }).allowed, true);
+  }
   // 当用户开启跑团 / 抖音 / B站登录 / 睡前观察时，对应工具自动放行
   assert.equal(
     resolveMcpToolRegistrationPolicy('qq_roll_dice', { mcpHost: 'client-ls', selfKey: '', trpgEnabled: true }).allowed,
@@ -189,7 +196,7 @@ test('Batch2-1: 免 CLI 单例 MCP client_ls_slim 真实协议层 Schema 砍半 
     assert.equal(r.refreshed, true);
     assert.equal(refreshRpcCount, 1);
   } finally {
-    await fs.promises.rm(tmpHome, { recursive: true, force: true });
+    await fs.promises.rm(tmpHome, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
   }
 });
 
@@ -326,7 +333,7 @@ test('Batch2-3: executeClientLsTurn 在免思考/低思考模式下从内存 Get
     assert.ok(deltas[0].relMs < 460, `首段流式前缀应在模型结束(520ms)前提前到达，实测 ${deltas[0].relMs}ms`);
     assert.equal(deltas.map((d) => d.delta).join(''), res.response, '增量拼接结果必须与最终回复严丝合缝且零重复');
   } finally {
-    await fs.promises.rm(tmpHome, { recursive: true, force: true });
+    await fs.promises.rm(tmpHome, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
   }
 });
 
@@ -650,6 +657,6 @@ test('Batch2-5: 普通水群日程与陪伴心情按需单行折叠（compact=tr
     assert.ok(savedChars >= 180 && savedRatio >= 0.65, `期望折叠节省 >=65% 且 >=180 字，实测省 ${savedChars} 字 (${(savedRatio * 100).toFixed(1)}%)`);
     assert.ok(fullSched.includes('接下来：17:30') && fullSched.includes('冰拿铁、漫画书'), '非折叠模式（私聊/问日程穿搭）仍完整保留道具与下一时段预告');
   } finally {
-    await fs.promises.rm(tmpRoot, { recursive: true, force: true });
+    await fs.promises.rm(tmpRoot, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
   }
 });
