@@ -8,6 +8,7 @@ import { pathToFileURL } from 'node:url';
 import { connect, home, imageReady } from './mcp.mjs';
 
 import { imagePreset, prepareImage } from './image-settings.mjs';
+import { createLoginMonitor } from './login-monitor.mjs';
 import { browserSession } from './browser-session.mjs';
 import { dimensions, matchesSize } from './dimensions.mjs';
 
@@ -96,8 +97,7 @@ export async function runImage({tool,root=home,project,connected=()=>true,prepar
     let refs;
     try { refs = await references(input.references || [],dir); } catch { return fail('invalid_refs'); }
     const status = await tool('flow_status',{},24000);
-    if (typeof status.flow?.signed_in === 'boolean' && (status.flow.page_ready ||
-        /^https:\/\/accounts\.google\.com\//.test(status.flow.url))) sessionState?.(status.flow.signed_in);
+    sessionState?.(status.flow);
     if (!status.flow?.signed_in || !status.flow.page_ready) {
       console.warn('Flow session unavailable');
       return unavailable();
@@ -112,6 +112,7 @@ export async function runImage({tool,root=home,project,connected=()=>true,prepar
     }
     const probe = await tool('flow_status',{probe:true},10000);
     const current = probe.flow;
+    sessionState?.(current);
     if (!current?.in_project || current.project_id!==project || !current.signed_in ||
         !imageReady(current, refs.frames.length > 0) || !connected() || Date.now()-start > 50000) {
       console.warn('Flow project preflight failed');
@@ -158,19 +159,29 @@ export async function runImage({tool,root=home,project,connected=()=>true,prepar
 async function serve() {
   const project=(await fs.readFile(path.join(home,'hakimi-project'),'utf8')).trim();
   if (!/^[\w-]{4,100}$/.test(project)) throw Error('Invalid dedicated project');
-  let busy=false, paused=false, loginRequired=false;
+  let busy=false, paused=false;
   const browser = browserSession(connect);
+  const login = createLoginMonitor(browser);
   const server=http.createServer(async(req,res)=>{
     const reply = body => {
       if (res.destroyed) return;
       res.writeHead(body.ok ? 200 : 409,{'content-type':'application/json','cache-control':'no-store'});
       res.end(JSON.stringify(body));
     };
-    if(req.url==='/health' && req.method==='GET') return reply({ok:true,busy,paused,model:defaultModel,version:2,browser:browser.state,loginRequired});
-    if(req.method!=='POST' || !['/image','/image/v2'].includes(req.url)) return reply(fail('invalid_request'));
+    if(req.url==='/health' && req.method==='GET') return reply({
+      ok:true,busy:busy || !!login.pending,paused,model:defaultModel,version:2,
+      browser:browser.state,loginRequired:login.loginRequired,
+    });
+    if(req.method!=='POST' || !['/image','/image/v2','/session/check'].includes(req.url)) return reply(fail('invalid_request'));
     if(paused) return reply(fail('account_flagged'));
     const renewing = statSync('/run/hakimi-flow-renewing',{throwIfNoEntry:false});
     if(busy || (renewing && Date.now()-renewing.mtimeMs < 30000)) return reply(unavailable());
+    if (req.url === '/session/check') {
+      if (browser.state === 'verification_needed' || browser.state === 'closing' ||
+          req.headers['transfer-encoding'] || Number(req.headers['content-length'] || 0) !== 0) return reply(unavailable());
+      try { return reply({ok:true,...await login.check()}); }
+      catch { return reply(unavailable()); }
+    }
     busy=true;
     const start=Date.now();
     try {
@@ -183,11 +194,13 @@ async function serve() {
         chunks.push(b);
       }
       const input=JSON.parse(Buffer.concat(chunks).toString());
+      // An overlapping read-only check must not force a fallback or share Chrome concurrently.
+      if (login.pending) await login.pending;
+      if (res.destroyed) return;
       const mcp = await browser.acquire();
       let result;
       try {
-        const sessionState = signedIn => { loginRequired = !signedIn; };
-        result = await runImage({project,tool:mcp.tool,connected:()=>!res.destroyed,sessionState},input);
+        result = await runImage({project,tool:mcp.tool,connected:()=>!res.destroyed,sessionState:login.observe},input);
         if (result.code==='account_flagged') paused=true;
         console.log('Flow',result.ok?'ok':result.code,Date.now()-start,'ms');
         reply(result);

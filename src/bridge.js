@@ -70,6 +70,7 @@ import { createTrpgStore } from './trpg-dice.js';
 import { createFactCheckStore } from './fact-check.js';
 import { createReminderStore } from './reminders.js';
 import { createBridgeRouter } from './routes/index.js';
+import { createFlowOwnerAlert } from './flow-owner-alert.js';
 import { attachOneBotEventDispatch } from './events/onebot-dispatch.js';
 import { createExtensionManager } from './extensions-loader.js';
 import { createExtensionMarket } from './extension-market.js';
@@ -1775,6 +1776,12 @@ async function main() {
     reconnect: true,
   });
 
+  const flowAlert = createFlowOwnerAlert({
+    bot, stateDir: STATE_DIR, getOwner: () => cfg.ownerQQ, log,
+    enabled: () => refImageStore.getStudioConfig({maskSecret:true}).provider === 'flow',
+  });
+  if (flowAlert) setInterval(flowAlert.tick, 30_000).unref();
+
   attachOneBotEventDispatch(bot, {
     getCfg: () => cfg,
     handleIncoming, handlePokeNotice, handleGroupBanNotice, handleGroupIncreaseNotice,
@@ -1792,6 +1799,7 @@ async function main() {
       selfDisplayName = String(nick).trim();
     },
     onOnebotConnected: () => {
+      void flowAlert?.tick();
       triggerOwnerStartupProactiveCheckV2('qq_connected');
       if (cfg.joinRequests?.enabled === true && cfg.joinRequests?.syncOnConnect !== false) {
         void joinRequestManager?.syncFromOneBot().catch(() => {});

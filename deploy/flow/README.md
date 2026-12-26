@@ -59,6 +59,22 @@ ssh -t -o ExitOnForwardFailure=yes -L 127.0.0.1:16087:127.0.0.1:16087 MY_VM "sud
 
 保持 SSH 窗口打开。打开终端显示的本机地址，用一次性桌面密码连接，在独立 Chrome 中登录 Google 并进入 Flow。只在 Google 的页面内输入 Google 密码和验证码。脚本会在登录结束后关闭临时桌面，首次创建 **Hakimipara Studio** 项目，在专用账号的 `~/.flow-mcp/hakimi-project` 中记录项目 ID，以后重用。若创建时中断，请先在 Flow 确认是否已存在该项目，再决定是否重新创建。启动时禁用旧网页快照和自动兼容更新。页面版本不受支持时，优先核对上游发布与页面版本，保留兜底，勿跳过检查。
 
+## 登录失效后私聊主人
+
+在 Hakimipara 主服务的环境变量中配置 `HAKIMI_FLOW_SSH_HOST`，填主人电脑上可以直接使用的 SSH 别名。别名只允许字母、数字、点、短横线和下划线，首字符须为字母或数字。该账号须能使用 `sudo -n /opt/hakimi-flow/login.sh --renew`。未配置别名时关闭此功能。别名、QQ 账号和密钥都不需要写进代码。
+
+如使用 systemd 用户服务，可在 `systemctl --user edit agy-hakimipara` 中加入下列内容，替换 `MY_VM` 并重启主服务。移除变量并重启即可关闭提醒。
+
+```ini
+[Service]
+Environment=HAKIMI_FLOW_SSH_HOST=MY_VM
+```
+
+- 仅在工作室选用 Flow、主人 QQ 号码有效且 OneBot 在线时运行。提醒直接私聊配置的 `ownerQQ`，不通过聊天模型，也不发往发起画图的群。消息附带上面的 SSH 重登命令和操作说明，不含口令、验证码或请求内容。
+- QQ 连上后及每 30 秒通过本机套接字读取 `POST /session/check`。桥接端复用最近的登录状态，通常每两小时才启动一次只读登录检查。正常生图确认在线会顺延检查。空闲检查不生成或上传图片。生图遇到登录页时尽快复核，即使其他引擎兜底成功也可以收到提醒。
+- 连续两次确认登录页面或核实浏览器登录配置已缺失后才提醒。启动失败、网络异常、额度不足、审核拒绝和结果不明不会单独触发提醒。无法判断的检查稍后重试。桥接服务停用或账号处于人工检查状态时不做主动探测。
+- 在 `state/flow-login-notice.json` 保存发送记录。相同失效期间只提醒一次，恢复后再次失效会重新提醒。QQ 断线后等重连，明确未发出则延迟重试，发送结果不明时停止重发。此文件只保留在本机。
+
 ## 验收与回退
 
 在运行 Hakimipara 的账号下检查桥接进程。健康检查不会调用 Google，也不能证明登录有效。
@@ -67,7 +83,7 @@ ssh -t -o ExitOnForwardFailure=yes -L 127.0.0.1:16087:127.0.0.1:16087 MY_VM "sud
 curl --unix-socket /run/hakimi-flow/bridge.sock http://localhost/health
 sudo journalctl -u hakimi-flow.service -n 20 --no-pager
 sudo /opt/hakimi-flow/login.sh --check
-node --test scripts/test-flow-imagegen.mjs scripts/test-flow-service.mjs scripts/test-flow-options.mjs
+node --test scripts/test-flow-imagegen.mjs scripts/test-flow-service.mjs scripts/test-flow-options.mjs scripts/test-flow-login-notice.mjs
 ```
 
 桥接使用独立的有头 Chrome 和虚拟显示器。最后一次请求结束约 135 秒后，确认页面已休眠、没有活跃任务或占用后退出 Chrome，保留登录配置。状态无法确定时不强制退出。下次按需冷启动。健康检查的 `browser` 为 `cold` 是正常状态，`verification_needed` 表示结果或账号需检查。`loginRequired` 只反映之前的登录检测，进程刚启动时无法据此判断 Google 登录状态。`--check` 只检查本地依赖与桥接是否允许重登。
