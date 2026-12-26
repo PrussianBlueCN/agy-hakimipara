@@ -181,6 +181,7 @@ test('Step 1A: MCP 协议层按 QQ_MCP_PROFILE 与群聊作用域动态裁剪 to
     for (const fn of [
       'mcp-onebot-safe.js',
       'qq-model-view.js',
+      'flow-options.js',
       'sensitive.js',
       'runtime-paths.js',
       path.join('onebot-mcp', 'extended-agent-tools.js'),

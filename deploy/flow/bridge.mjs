@@ -1,13 +1,18 @@
 // Only image requests over a permission-restricted Unix socket. No raw MCP pass-through.
 import http from 'node:http';
 import fs from 'node:fs/promises';
+import { statSync } from 'node:fs';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { connect, home, imageReady } from './mcp.mjs';
 
+import { imagePreset, prepareImage } from './image-settings.mjs';
+import { browserSession } from './browser-session.mjs';
+import { dimensions, matchesSize } from './dimensions.mjs';
+
 const MB = 1024 * 1024;
-export const model = 'Nano Banana 2.1';
+const defaultModel = imagePreset().name;
 const aspects = ['1:1','16:9','9:16','4:3','3:4'];
 const fail = code => ({ok:false,code});
 const unknown = () => fail('outcome_unknown');
@@ -58,14 +63,32 @@ async function readImage(root,file) {
   if (!stat.isFile() || stat.nlink !== 1 || stat.size > 20*MB) return;
   const bytes = await fs.readFile(real);
   if (!format(bytes)) return;
-  // The bridge has a dedicated profile. Keep the Flow asset, not a second full-size local copy.
-  await fs.unlink(real).catch(()=>{});
-  return bytes.toString('base64');
+  return {bytes,real};
 }
 
-export async function runImage({tool,root=home,project,connected=()=>true}, input) {
+async function finishImage(root,file,preset,aspect,id) {
+  const data = await readImage(root, file);
+  if (!data) return unknown();
+  const {bytes,real} = data;
+  const size = dimensions(bytes);
+  if (!size) return unknown();
+  if (!matchesSize(size, preset.resolution, aspect)) {
+    console.warn('Flow size mismatch', id, preset.name, preset.resolution, size.width, size.height);
+    // Keep this original in downloads for manual recovery. Never regenerate it.
+    return fail('size_mismatch');
+  }
+  // The bridge has a dedicated profile. Keep the Flow asset, not a second full-size local copy.
+  await fs.unlink(real).catch(()=>{});
+  console.log('Flow image downloaded', id, preset.name, preset.resolution, size.width + 'x' + size.height);
+  return {ok:true, image:bytes.toString('base64'), model:preset.model, resolution:preset.resolution, ...size};
+}
+
+export async function runImage({tool,root=home,project,connected=()=>true,prepare=prepareImage,sessionState}, input) {
   const start = Date.now();
   let submitted = false, dir;
+  const preset = imagePreset(input?.model, input?.resolution);
+  if (!preset) return fail('invalid_preset');
+  const model = preset.name;
   if (!project || !aspects.includes(input?.aspect) || typeof input.prompt !== 'string' ||
       !input.prompt.trim() || input.prompt.length > 3000) return fail('invalid_request');
   try {
@@ -73,6 +96,8 @@ export async function runImage({tool,root=home,project,connected=()=>true}, inpu
     let refs;
     try { refs = await references(input.references || [],dir); } catch { return fail('invalid_refs'); }
     const status = await tool('flow_status',{},24000);
+    if (typeof status.flow?.signed_in === 'boolean' && (status.flow.page_ready ||
+        /^https:\/\/accounts\.google\.com\//.test(status.flow.url))) sessionState?.(status.flow.signed_in);
     if (!status.flow?.signed_in || !status.flow.page_ready) {
       console.warn('Flow session unavailable');
       return unavailable();
@@ -85,13 +110,19 @@ export async function runImage({tool,root=home,project,connected=()=>true}, inpu
         return unavailable();
       }
     }
-    const current = (await tool('flow_status',{probe:true},10000)).flow;
+    const probe = await tool('flow_status',{probe:true},10000);
+    const current = probe.flow;
     if (!current?.in_project || current.project_id!==project || !current.signed_in ||
         !imageReady(current, refs.frames.length > 0) || !connected() || Date.now()-start > 50000) {
       console.warn('Flow project preflight failed');
       return unavailable();
     }
 
+    if (!await prepare(probe, project, preset)) {
+      console.warn('Flow settings not confirmed', model, preset.resolution);
+      return fail('settings_unavailable');
+    }
+    if (!connected() || Date.now()-start > 55000) return unavailable();
     // Never issue a second generation after an ambiguous result or transport error.
     submitted = true;
     let job = await tool('flow_generate',{
@@ -116,10 +147,7 @@ export async function runImage({tool,root=home,project,connected=()=>true}, inpu
       const retry=await tool('flow_download',{match:job.created[0]},17000);
       file=retry.file;
     }
-    const image=await readImage(root,file);
-    if (!image) return unknown();
-    console.log('Flow image downloaded',id,model);
-    return {ok:true,image};
+    return await finishImage(root,file,preset,input.aspect,id);
   } catch (err) {
     return fail(classification(err.message,submitted));
   } finally {
@@ -130,21 +158,19 @@ export async function runImage({tool,root=home,project,connected=()=>true}, inpu
 async function serve() {
   const project=(await fs.readFile(path.join(home,'hakimi-project'),'utf8')).trim();
   if (!/^[\w-]{4,100}$/.test(project)) throw Error('Invalid dedicated project');
-  let mcp, busy=false, paused=false;
-  function client() {
-    if (!mcp || mcp.offline) mcp=connect();
-    return mcp;
-  }
+  let busy=false, paused=false, loginRequired=false;
+  const browser = browserSession(connect);
   const server=http.createServer(async(req,res)=>{
     const reply = body => {
       if (res.destroyed) return;
       res.writeHead(body.ok ? 200 : 409,{'content-type':'application/json','cache-control':'no-store'});
       res.end(JSON.stringify(body));
     };
-    if(req.url==='/health' && req.method==='GET') return reply({ok:true,busy,paused,model});
-    if(req.method!=='POST' || req.url!=='/image') return reply(fail('invalid_request'));
+    if(req.url==='/health' && req.method==='GET') return reply({ok:true,busy,paused,model:defaultModel,version:2,browser:browser.state,loginRequired});
+    if(req.method!=='POST' || !['/image','/image/v2'].includes(req.url)) return reply(fail('invalid_request'));
     if(paused) return reply(fail('account_flagged'));
-    if(busy) return reply(unavailable());
+    const renewing = statSync('/run/hakimi-flow-renewing',{throwIfNoEntry:false});
+    if(busy || (renewing && Date.now()-renewing.mtimeMs < 30000)) return reply(unavailable());
     busy=true;
     const start=Date.now();
     try {
@@ -157,10 +183,15 @@ async function serve() {
         chunks.push(b);
       }
       const input=JSON.parse(Buffer.concat(chunks).toString());
-      const result=await runImage({project,tool:client().tool,connected:()=>!res.destroyed},input);
-      if(result.code==='account_flagged') paused=true;
-      console.log('Flow',result.ok?'ok':result.code,Date.now()-start,'ms');
-      reply(result);
+      const mcp = await browser.acquire();
+      let result;
+      try {
+        const sessionState = signedIn => { loginRequired = !signedIn; };
+        result = await runImage({project,tool:mcp.tool,connected:()=>!res.destroyed,sessionState},input);
+        if (result.code==='account_flagged') paused=true;
+        console.log('Flow',result.ok?'ok':result.code,Date.now()-start,'ms');
+        reply(result);
+      } finally { browser.release(result); }
     } catch { reply(unknown()); }
     finally { busy=false; }
   });
@@ -169,6 +200,6 @@ async function serve() {
   server.maxConnections=5;
   if(process.env.LISTEN_FDS!=='1' || +process.env.LISTEN_PID!==process.pid) throw Error('Requires systemd Unix socket');
   server.listen({fd:3});
-  process.on('SIGTERM',()=>{server.close();mcp?.close();});
+  process.on('SIGTERM',()=>{server.close();browser.stop();});
 }
 if (process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href) await serve();

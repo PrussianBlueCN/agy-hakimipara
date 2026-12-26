@@ -4,6 +4,7 @@ import { createWaitAndInspectRoutes } from './social-v2-wait-and-inspect.js';
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { qqFlowOptions, requestText, normalizeShape, shapeFor } from '../flow-options.js';
 import { generateStudioImage } from '../studio-image.js';
 import { getBeijingParts } from '../agy-daily-schedule.js';
 import { formatForwardResponse } from '../forward.js';
@@ -363,6 +364,25 @@ export function createSocialV2MediaRoutes(ctx) {
         return true;
       }
       if (ctx.shouldBlockSilentReply(canonicalKey)) { sendJson({ ok: false, error: '静默模式已开启，当前不允许发送' }, 403); return true; }
+      const studioCfg = ctx.refImageStore?.getStudioConfig?.({ maskSecret: false });
+      let options;
+      try {
+        if (studioCfg?.provider === 'flow') {
+          const recent = ctx.getSocialV2State?.(canonicalKey)?.recentMessages;
+          options = qqFlowOptions(body, requestText(body, recent));
+        } else {
+          if ((body.model && body.model !== 'auto') || (body.resolution && body.resolution !== 'auto')) {
+            sendJson({ ok:false, code:'invalid_image_options', retryable:false, error:'当前工作室未启用 Google Flow，无法指定 Flow 模型或分辨率。' }, 400);
+            return true;
+          }
+          const ratio = normalizeShape(body.aspect || body.shape);
+          options = { shape:shapeFor(ratio), fallback:body.fallback };
+        }
+      } catch (error) {
+        if (error.code !== 'invalid_image_options') throw error;
+        sendJson({ok:false, code:error.code, retryable:false, error:error.message}, 400, {safeError:true});
+        return true;
+      }
       const hasCodexAt = body.atUserId !== undefined && body.atUserId !== null && String(body.atUserId).trim() !== '';
       const codexReserve = reserveGroupImageQuotaSync(ctx, kind, id, canonicalKey, hasCodexAt);
       if (!codexReserve.allowed) { sendJson({ ok: false, error: codexReserve.reason }, 403); return true; }
@@ -391,7 +411,6 @@ export function createSocialV2MediaRoutes(ctx) {
           if (refBuffers.length >= 3) break;
         }
 
-        const studioCfg = ctx.refImageStore?.getStudioConfig?.({ maskSecret: false });
         const appliedRefImages = [];
         if (refBuffers.length < 3 && body.disableAutoRef !== true && ctx.refImageStore) {
           const stForRef = typeof ctx.getSocialV2State === 'function' ? ctx.getSocialV2State(canonicalKey) : null;
@@ -490,7 +509,7 @@ export function createSocialV2MediaRoutes(ctx) {
         const genRes = await generateStudioImage(studioCfg, {
           agyConfig: ctx.cfg?.agy, dataDir: ctx.ROOT,
           prompt: promptText, referenceImages: refBuffers,
-          shape: String(body.shape || '1:1 square').trim(),
+          ...options,
           transparent: Boolean(body.transparent),
           outputDir: path.join(ctx.ROOT, 'cat-workspace', 'codex-out'),
         });
@@ -509,6 +528,10 @@ export function createSocialV2MediaRoutes(ctx) {
           key,
           messageId: sendRes.messageId,
           elapsedMs: genRes.elapsedMs,
+          ...(studioCfg?.provider === 'flow' ? {
+            provider:genRes.imageProvider, fallbackUsed:genRes.fallbackUsed,
+            model:genRes.model, resolution:genRes.resolution, width:genRes.width, height:genRes.height,
+          } : {}),
           referenceCount: refBuffers.length,
           matchedRefImages: appliedRefImages,
         });

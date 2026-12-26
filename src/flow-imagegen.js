@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
+import { flowPreset, FLOW_ASPECTS } from './flow-options.js';
 import { moderationError } from './image-moderation.js';
 import { detectRefImageMime } from './ref-image-lib.js';
 
@@ -39,12 +40,12 @@ function encodeReferences(items) {
 }
 
 // The private bridge owns the browser session. Never forward account data or follow URLs.
-function submit(socketPath, body, timeoutMs) {
+function submit(socketPath, body, timeoutMs, versioned) {
   if (!path.isAbsolute(socketPath) || socketPath.includes('\0')) throw unavailable('本机服务地址无效');
   return new Promise((resolve, reject) => {
     let connected = false;
     const request = http.request({
-      socketPath, path: '/image', method: 'POST', agent: false,
+      socketPath, path: versioned ? '/image/v2' : '/image', method: 'POST', agent: false,
       headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
       signal: AbortSignal.timeout(timeoutMs),
     }, async response => {
@@ -92,7 +93,7 @@ function decodeImage(image) {
 }
 
 export async function generateImageWithFlow({
-  prompt, referenceImages = [], shape = '1:1 square', transparent = false, outputDir,
+  prompt, model, resolution, referenceImages = [], shape = '1:1 square', transparent = false, outputDir,
   timeoutMs = 100_000, socketPath = process.env.HAKIMI_FLOW_SOCKET || '/run/hakimi-flow/bridge.sock',
 }) {
   const start = Date.now();
@@ -102,18 +103,31 @@ export async function generateImageWithFlow({
   const references = encodeReferences(referenceImages);
   if (transparent) throw unavailable('不支持指定透明背景');
   const aspect = String(shape).trim().split(/\s+/)[0];
-  if (!['1:1', '16:9', '9:16', '4:3', '3:4'].includes(aspect)) throw unavailable('不支持该画幅');
-  const body = JSON.stringify({ prompt: text, aspect, references });
+  if (!FLOW_ASPECTS.includes(aspect)) throw unavailable('不支持该画幅');
+  // Version the endpoint for overrides so an older bridge cannot silently use 2.1.
+  const versioned = model !== undefined || resolution !== undefined;
+  const preset = flowPreset({model, resolution});
+  const body = JSON.stringify({ prompt: text, aspect, references, ...(versioned ? preset : {}) });
   const remaining = Math.floor(timeoutMs - (Date.now() - start));
   if (!Number.isFinite(remaining) || remaining < 1) throw unavailable('提交前等待超时');
-  const { status, payload } = await submit(socketPath, body, remaining);
+  const { status, payload } = await submit(socketPath, body, remaining, versioned);
   if (payload?.ok === false) {
+    if (payload.code === 'size_mismatch') throw flowError('size_mismatch', '成图尺寸与请求不符，已保留原图，未重复提交。');
+    if (payload.code === 'invalid_preset') throw flowError('invalid_image_options', '不支持所选模型和分辨率组合。');
+    if (payload.code === 'settings_unavailable') throw unavailable('未能确认模型或分辨率，尚未提交');
     if (payload.code === 'moderation_blocked') throw moderationError('Google Flow');
     if (payload.code === 'flow_unavailable') throw unavailable('服务暂不可用，尚未提交');
     if (payload.code === 'generation_refused') throw flowError('generation_refused', '拒绝生成图片，已停止，请勿重试。');
     if (payload.code === 'account_flagged') throw flowError('account_flagged', '账号需要人工检查，已停止，请勿重试。');
   }
   if (status !== 200 || payload?.ok !== true) throw unknown();
+  const details = {};
+  if (versioned || payload.model !== undefined) {
+    if (payload.model !== preset.model || payload.resolution !== preset.resolution ||
+        !Number.isSafeInteger(payload.width) || !Number.isSafeInteger(payload.height) ||
+        payload.width < 1 || payload.height < 1) throw unknown();
+    Object.assign(details, preset, { width:payload.width, height:payload.height });
+  }
   const { bytes, ext } = decodeImage(payload.image);
   const outputPath = path.join(outputDir, 'flow_gen_' + randomUUID() + '.' + ext);
   try {
@@ -122,5 +136,5 @@ export async function generateImageWithFlow({
   } catch {
     throw flowError('flow_save_failed', '图片保存失败，请检查服务器磁盘和目录权限，请勿重新生成。');
   }
-  return { ok: true, outputPath, bytes: bytes.length, elapsedMs: Date.now() - start };
+  return { ok: true, ...details, outputPath, bytes: bytes.length, elapsedMs: Date.now() - start };
 }

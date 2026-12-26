@@ -887,7 +887,7 @@ const studioPicked = new Map();
 const studioEl = id => document.getElementById(id);
 const defaultStudioProvider = 'flow';
 const studioProviders = {
-  flow: 'Google Flow · Nano Banana 2.1',
+  flow: 'Google Flow · 默认 Nano Banana 2.1',
   'agy-cli': 'AGY CLI 优先，Codex 兜底',
   codex: 'Codex CLI',
   'agy-native': 'AGY 原生',
@@ -908,7 +908,7 @@ function updateStudioState() {
   else if (provider === 'openai-compat' && (!studioSaved.hasApiKey || !studioSaved.apiBaseUrl)) reason = '请设置接口地址和密钥。';
   const comfyTextOnly = provider === 'comfyui' && !/\{\{REF_IMAGE\}\}|"LoadImage"/.test(studioSaved.comfyuiWorkflowJson || '');
   const tips = {
-    flow: '描述和参考图将发往 Google Flow。确认未提交且服务不可用时，依次尝试 AGY CLI 和 Codex。审核拦截或结果不明时停止。',
+    flow: '描述和参考图将发往 Google Flow。默认使用 2.1 和 1K。QQ 可以单次指定模型和分辨率，原生 2K 用 NB3。自动模式下，服务不可用时依次尝试 AGY CLI 和 Codex。审核拦截或结果不明时停止。',
     'agy-cli': '描述和参考图先交给 AGY。超时、限流等技术故障时转交 OpenAI 一次，安全审核拦截时停止。',
     codex: '使用服务器的 Codex 登录账号，参考图会提交给 OpenAI。',
     'openai-compat': '参考图会提交到已配置的兼容接口。',

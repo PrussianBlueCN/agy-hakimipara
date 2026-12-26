@@ -18,6 +18,7 @@ export function connect() {
     for (const {reject} of calls.values()) reject(new Error('flow_offline'));
     calls.clear();
   }
+  const exited = new Promise(resolve => child.once('close', resolve));
   child.once('error', stop);
   child.once('exit', stop);
   child.stdin.on('error', stop);
@@ -49,7 +50,7 @@ export function connect() {
   ready.catch(()=>{});
   return {
     get offline() { return failed; },
-    close(){ child.stdin.end(); },
+    close(){ child.stdin.end(); return exited; },
     async tool(name,args={},ms=48000) {
       await ready;
       const r = await rpc('tools/call',{name,arguments:args},ms);

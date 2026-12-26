@@ -1,5 +1,6 @@
 // OneBot 安全网关扩展工具子模块：网图/生图/合并转发、日程提醒/主动关怀、网易云一起听与群管/QQ空间 (src/onebot-mcp/extended-agent-tools.js)
 import { z } from 'zod';
+import { FLOW_MODELS, FLOW_RESOLUTIONS, FLOW_ASPECTS, normalizeShape, shapeFor } from '../flow-options.js';
 
 export function registerExtendedMediaTools({ server, cfg, agentApi, agentApiLongPoll, errorText, serializeModelData }) {
   if (cfg.socialV2?.tools?.sendWebImage !== false) {
@@ -46,38 +47,32 @@ export function registerExtendedMediaTools({ server, cfg, agentApi, agentApiLong
 
 if (cfg.socialV2?.tools?.sendGeneratedImage !== false) {
 
-  function normalizeCodexShape(raw) {
-    const s = String(raw || '').trim().toLowerCase();
-    if (!s) return '1:1 square';
-    if (s.includes('9:16') || s.includes('3:4') || s.includes('vertical') || s.includes('portrait') || s.includes('竖')) {
-      return '9:16 vertical';
-    }
-    if (s.includes('16:9') || s.includes('4:3') || s.includes('landscape') || s.includes('horizontal') || s.includes('横')) {
-      return '16:9 landscape';
-    }
-    return '1:1 square';
-  }
-
   server.tool(
     'qq_codex_generate_image',
-    '按生图工作室当前配置生成或参考图片改图，并直接发送到当前会话。默认使用 Google Flow（Nano Banana 2.1），技术故障时宿主按需依次尝试 AGY CLI 和 Codex。参考图按标签自动附带。安全审核拦截或结果不明时告知用户，不要重试、换工具或再次发图。',
+    '按生图工作室当前配置生成或参考图片改图，并直接发送到当前会话。Google Flow 默认用 Nano Banana 2.1。用户指定参数优先，否则你可按任务选择模型和分辨率。无需手动调用兜底。参考图按标签自动附带。安全审核拦截或结果不明时告知用户，不要重试、换工具或再次发图。',
     {
       key: z.string().describe('会话 key，格式 qq:group:群号、qq:private:QQ号 或 wechat:group:ID（原样透传唤醒消息里的会话 key）'),
       token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
       prompt: z.string().min(2).max(3000).describe('详细的画面视觉描述（推荐用清晰的英文或中文描述构图、画风、人物特征与光影；若带了 referenceMessageIds，可用 image 1 / image 2 指代参考图）'),
-      shape: z.string().optional().describe('画幅比例，支持 "1:1 square"（默认）、"16:9 landscape"（横屏）、"9:16 vertical"（竖屏/portrait）'),
+      requestMessageId: z.union([z.string(), z.number()]).optional().describe('本次生图请求的消息 ID，优先传入以匹配用户明确的选项。与参考图片消息 ID 分开。'),
+      model: z.enum(FLOW_MODELS).optional().describe('Flow 单次模型。默认 nb2.1，快速草图 nb2-lite，写实或精细作品 nb3。按用户要求优先。'),
+      resolution: z.enum(FLOW_RESOLUTIONS).optional().describe('原生分辨率，默认 1K。2K 仅限 nb3，单独指定 2K 自动选 nb3。'),
+      aspect: z.enum(FLOW_ASPECTS).optional().describe('图片宽高比，默认 1:1。'),
+      shape: z.string().optional().describe('兼容旧画幅名称，如 16:9 landscape。优先使用 aspect。'),
+      fallback: z.boolean().optional().describe('明确要求只用指定模型或不降级时传 false。审核或结果未知始终不重试。'),
       referenceMessageIds: z.array(z.union([z.string(), z.number()])).max(3).optional().describe('可选，参考图所在的群消息 messageId 列表（最多 3 条），用于按群友发的设计图/原图进行二创改图'),
       referenceTagIds: z.array(z.string()).max(3).optional().describe('可选，手动指定要附带的本地画图参考图库 ID 列表（最多 3 个）'),
       disableAutoRef: z.boolean().optional().describe('可选，设为 true 可在本次调用临时关闭按标签自动参考本地图库'),
       replyToMessageId: z.union([z.string(), z.number()]).optional().describe('可选，发图时引用/回复某条消息的 messageId'),
       atUserId: z.union([z.string(), z.number()]).optional().describe('可选，发图时顺便 @ 某位群友的 QQ 号'),
     },
-    async ({ key, token, prompt, shape, referenceMessageIds, referenceTagIds, disableAutoRef, replyToMessageId, atUserId }) => {
+    async ({ key, token, prompt, model, resolution, aspect, shape, fallback, requestMessageId, referenceMessageIds, referenceTagIds, disableAutoRef, replyToMessageId, atUserId }) => {
       try {
         const body = {
           key,
           prompt,
-          shape: normalizeCodexShape(shape),
+          model, resolution, aspect, shape:shapeFor(aspect || normalizeShape(shape)), fallback,
+          requestMessageId: requestMessageId == null ? undefined : String(requestMessageId),
           referenceMessageIds: Array.isArray(referenceMessageIds) ? referenceMessageIds.map(String) : [],
         };
         if (Array.isArray(referenceTagIds) && referenceTagIds.length > 0) {

@@ -202,6 +202,7 @@ test('MCP validates/forwards read watermarks and wait purposes against an isolat
     await Promise.all([
       'mcp-onebot-safe.js',
       'qq-model-view.js',
+      'flow-options.js',
       'sensitive.js',
       'runtime-paths.js',
       path.join('onebot-mcp', 'extended-agent-tools.js'),
@@ -300,6 +301,23 @@ test('MCP validates/forwards read watermarks and wait purposes against an isolat
       referenceMessageIds: ['1991120879'],
       replyToMessageId: '-1423670169',
     });
+
+    const generator = listed.tools.find(x => x.name === 'qq_codex_generate_image').inputSchema;
+    assert.ok(generator.properties.model.enum.includes('nb3'));
+    assert.ok(generator.properties.resolution.enum.includes('2K'));
+    const drawing = { ...common, prompt:'水面上的纸船', requestMessageId:1999,
+      model:'nb3', resolution:'2K', aspect:'3:4', fallback:false };
+    await client.callTool({name:'qq_codex_generate_image', arguments:drawing});
+    assert.deepEqual(requests.at(-1).body, {
+      key:common.key, prompt:drawing.prompt, requestMessageId:'1999', model:'nb3', resolution:'2K',
+      aspect:'3:4', shape:'3:4 portrait', fallback:false, referenceMessageIds:[],
+    });
+    const drawn = requests.length;
+    for (const change of [{model:'veo'}, {resolution:'8K'}, {aspect:'1:9'}, {fallback:'yes'}]) {
+      const result = await client.callTool({name:'qq_codex_generate_image', arguments:{...drawing, ...change}});
+      assert.equal(result.isError,true);
+    }
+    assert.equal(requests.length,drawn);
 
     for (const value of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1, '21']) {
       const before = requests.length;

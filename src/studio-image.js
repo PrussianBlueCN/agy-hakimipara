@@ -1,5 +1,6 @@
 import { generateImageWithCodex } from './codex-imagegen.js';
 import { detectRefImageMime, generateImageViaComfyUi, generateImageViaOpenAiCompat } from './ref-image-lib.js';
+import { FLOW_LABELS } from './flow-options.js';
 import { generateImageWithFlow } from './flow-imagegen.js';
 import { generateImageWithAgy } from './agy-imagegen.js';
 
@@ -11,12 +12,14 @@ export async function generateFlowFirst(input, flow = generateImageWithFlow, agy
   const start = Date.now();
   try {
     const image = await flow({ ...input, timeoutMs: 120_000 });
-    return { ...image, elapsedMs: Date.now() - start, engineLabel: 'Google Flow' };
+    const detail = image.model ? ' · ' + FLOW_LABELS[image.model] + ' · ' + image.resolution : '';
+    return { ...image, elapsedMs: Date.now() - start, engineLabel: 'Google Flow' + detail,
+      imageProvider:'flow', fallbackUsed:false };
   } catch (error) {
     // A timeout or a missing download may still have created a Flow asset.
-    if (error.code !== 'flow_unavailable') throw error;
+    if (error.code !== 'flow_unavailable' || input.fallback === false) throw error;
     const image = await generateAgyFirst(input, agy, codex, start);
-    return { ...image, elapsedMs: Date.now() - start, engineLabel: image.engineLabel + '（Google Flow 不可用）' };
+    return { ...image, elapsedMs: Date.now() - start, fallbackUsed:true, engineLabel: image.engineLabel + '（Google Flow 不可用）' };
   }
 }
 
@@ -24,14 +27,14 @@ export async function generateAgyFirst(input, agy = generateImageWithAgy, codex 
   const timeoutMs = Math.min(55_000, STUDIO_BUDGET_MS - (Date.now() - start));
   if (timeoutMs < 1000) throw new Error('生图总时限已到，未提交后续请求。');
   try {
-    return { ...await agy({ ...input, timeoutMs }), engineLabel: 'AGY CLI' };
+    return { ...await agy({ ...input, timeoutMs }), imageProvider:'agy-cli', engineLabel: 'AGY CLI' };
   } catch (error) {
-    if (error.code !== 'agy_unavailable') throw error;
+    if (error.code !== 'agy_unavailable' || input.fallback === false) throw error;
     const remaining = STUDIO_BUDGET_MS - (Date.now() - start);
     if (remaining < 1000) throw error;
     try {
       const image = await codex({ ...input, timeoutMs: remaining });
-      return { ...image, elapsedMs: Date.now() - start, engineLabel: 'Codex CLI（' + error.message + '，兜底）' };
+      return { ...image, elapsedMs: Date.now() - start, imageProvider:'codex', engineLabel: 'Codex CLI（' + error.message + '，兜底）' };
     } catch (fallback) {
       if (fallback.code === 'moderation_blocked') throw fallback;
       throw new Error(error.message + '，Codex 兜底失败：' + fallback.message, { cause: fallback });
