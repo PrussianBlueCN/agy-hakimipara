@@ -20,7 +20,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { sniffOptionalChatToolIntents } from './optional-chat-tool-intents.js';
 import { authorizeGeneratedImageTask } from './generated-preview.js';
-import { requestChoices } from './flow-options.js';
+import { isCodexDrawRequest, requestChoices } from './flow-options.js';
 import { SENSITIVE_RE } from './sensitive.js';
 import { SANDBOX_PROMPT_MARKER } from '../hooks/client-guard.mjs';
 import { parsePlatformKey, isPrivateSessionKey } from './platform-key.js';
@@ -536,7 +536,12 @@ export function extractStreamableFastReplyPrefix(rawPartialText, {
     if (allowSentenceSplit) {
       const sentenceFirst = extractSafeSentencePrefix(
         bodyPortion,
-        guidedWake ? { minFirstChars: 6, minTrailingChars: 4, allowClauseSplit: true } : undefined,
+        guidedWake ? {
+          minFirstChars: 6,
+          // Three unambiguous Han characters after a full stop confirm the next sentence.
+          minTrailingChars: /。\s*\p{Script=Han}{3}$/u.test(bodyPortion) ? 3 : 4,
+          allowClauseSplit: true,
+        } : undefined,
       );
       if (sentenceFirst) {
         return {
@@ -1008,10 +1013,18 @@ export function resolveTurnReadOnlyPolicy({
   };
 }
 
+export function computeTurnReadOnlyLeaseMs(cfg = {}) {
+  const fp = cfg?.socialV2?.fastPath || {};
+  const minMs = Math.max(60_000, Number(fp.leaseMinMs) || 210_000);
+  const graceMs = Math.max(10_000, Number(fp.leaseGraceMs) || 60_000);
+  const turnTimeoutMs = Math.max(60_000, Number(cfg?.agy?.turnTimeoutMs) || 600_000);
+  return Math.max(minMs, turnTimeoutMs + graceMs);
+}
+
 /**
  * 域限 MCP 访问护栏（Scoped Read-Only / Session-Locked MCP Guard）：
  * - 严格禁止跨会话读写（阻断跨群/群转私聊横向越权）；
- * - 支持静态 `scopedReadOnlyMcp === true` 或动态唤醒租约 `turnPolicy`（普通群聊闲聊零写工具，按需意图放行）。
+ * - 支持静态 `scopedReadOnlyMcp === true`、`auto` 无租约默认只读兜底，或动态唤醒租约 `turnPolicy`。
  */
 export function evaluateScopedMcpAccess({
   boundKey = '',
@@ -1019,6 +1032,7 @@ export function evaluateScopedMcpAccess({
   toolName = '',
   scopedReadOnlyMcp = false,
   turnPolicy = null,
+  denyWritesWithoutLease = true,
   canonicalizeKey = null,
 } = {}) {
   const cleanBound = normalizeComparableSessionKey(boundKey, canonicalizeKey);
@@ -1037,7 +1051,9 @@ export function evaluateScopedMcpAccess({
   }
 
   const cleanTool = normalizeMcpToolOrRoute(toolName);
-  const enforceTextRo = scopedReadOnlyMcp === true || Boolean(turnPolicy?.enforceTextReadOnly);
+  const isManagedGroup = /(?:^|:)group:/i.test(cleanBound || cleanReq);
+  const autoMissingLease = scopedReadOnlyMcp === 'auto' && isManagedGroup && !turnPolicy && denyWritesWithoutLease !== false;
+  const enforceTextRo = scopedReadOnlyMcp === true || autoMissingLease || Boolean(turnPolicy?.enforceTextReadOnly);
   if (enforceTextRo && WRITE_SIDE_TEXT_MCP_TOOLS.has(cleanTool)) {
     return {
       allowed: false,
@@ -1047,9 +1063,9 @@ export function evaluateScopedMcpAccess({
     };
   }
 
-  if (turnPolicy?.enforceActionGate && ACTION_TOOL_TO_CATEGORY.has(cleanTool)) {
+  if ((turnPolicy?.enforceActionGate || autoMissingLease) && ACTION_TOOL_TO_CATEGORY.has(cleanTool)) {
     const cat = ACTION_TOOL_TO_CATEGORY.get(cleanTool);
-    const allowedList = Array.isArray(turnPolicy.allowedCategories) ? turnPolicy.allowedCategories : [];
+    const allowedList = Array.isArray(turnPolicy?.allowedCategories) ? turnPolicy.allowedCategories : [];
     const allowed = allowedList.includes(cat) || (cat === 'imageSend' && allowedList.includes('imageGen'));
     if (!allowed) {
       return {
@@ -1505,7 +1521,9 @@ export function requestsSelfImage(message, wakeReason) {
 
 function hasDrawIntent(text, selfNames) {
   if (IMAGE_GEN_INTENT_RE.test(text) || hasDynamicRoleDrawIntent(text, selfNames)) return true;
-  if (!text || IMAGE_DELIVERY_INTENT_RE.test(text) || !/[123１２３]|高清/.test(text)) return false;
+  if (!text || IMAGE_DELIVERY_INTENT_RE.test(text)) return false;
+  if (isCodexDrawRequest(text)) return true;
+  if (!/[123１２３]|高清/.test(text)) return false;
   // Reuse the call parser for full-width names, short model choices and quoted/negated options.
   // A bare version number or a discussion of 2K video quality is not a drawing request.
   const { model, resolution } = requestChoices(text);
@@ -1549,6 +1567,7 @@ export function sniffWakePromptIntents({
   const imageRequestParts = [];
   let currentDrawIntent = false;
   const imageGenUserIds = [];
+  const imageRequestIds = [];
   const imageDeliveryUserIds = [];
   for (const m of (Array.isArray(unreadMessages) ? unreadMessages : []).slice(-12)) {
     if (!m) continue;
@@ -1562,6 +1581,7 @@ export function sniffWakePromptIntents({
       const uid = String(m.userId ?? m.senderId ?? '').trim();
       if (hasDrawIntent(request, selfNames)) {
         currentDrawIntent = true;
+        if (m.messageId != null) imageRequestIds.push(String(m.messageId));
         if (uid && !imageGenUserIds.includes(uid)) imageGenUserIds.push(uid);
       }
       if (uid && IMAGE_DELIVERY_INTENT_RE.test(request) && !imageDeliveryUserIds.includes(uid)) {
@@ -1617,7 +1637,7 @@ export function sniffWakePromptIntents({
       // A resend may only deliver the existing artifact, even with all guides enabled.
       needsImageGen: needsImageGen || !needsImageDelivery,
       needsImageDelivery: true,
-      imageGenUserIds,
+      imageGenUserIds, imageRequestIds,
       imageDeliveryUserIds,
       needsMusic,
       needsSongTools,
@@ -1656,7 +1676,7 @@ export function sniffWakePromptIntents({
     needsVideoExtract,
     needsImageGen,
     needsImageDelivery,
-    imageGenUserIds,
+    imageGenUserIds, imageRequestIds,
     imageDeliveryUserIds,
     needsMusic,
     needsSongTools,

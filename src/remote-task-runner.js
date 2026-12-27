@@ -1861,6 +1861,9 @@ export function createRemoteTaskRunner({
     dispatchTask,
     cancelTask,
     tryHandleIncomingMessage,
+    // getStatusSnapshot 会清理历史。审计只读状态，不接触任务内容和原会话。
+    getStartupAuditSnapshot: () => Array.from(tasksById.values(), task => task.status)
+      .filter(s => ['running', 'queued', 'in_progress', 'interrupted', 'interrupted_on_restart'].includes(s)),
     getStatusSnapshot,
     isAuthorizedAdmin,
     flushState,

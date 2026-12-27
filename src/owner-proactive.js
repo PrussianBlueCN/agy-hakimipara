@@ -544,7 +544,9 @@ export function classifyOwnerProactiveEvent({
   const topPromise = Array.isArray(duePromises) && duePromises.length > 0 ? duePromises[0] : null;
   // 0) 最高优先级硬锚点：未了约定账本已到期的承诺（允许穿透忙碌静默护栏准时提醒）
   if (topPromise && topPromise.content) {
-    const actorDesc = topPromise.actor === 'bot' ? '你之前答应过主人' : '主人之前立下约定';
+    const actorDesc = topPromise.actor === 'bot' ? '你之前答应过主人'
+      : /^(?:我)?(?:答应|承诺|保证|发誓)/.test(topPromise.source_quote || '') ? '主人明确答应过'
+        : '主人之前提过的待办';
     return {
       category: 'due_promise',
       label: OWNER_PROACTIVE_EVENT_CATEGORIES.due_promise.label,

@@ -1,3 +1,4 @@
+import { createPluginWorkQuota } from './extensions/work-quota.js';
 import net from 'node:net';
 /**
  * 无密钥独立子进程插件沙箱宿主 (src/plugin-host.js)
@@ -387,6 +388,7 @@ export function createSandboxedPluginHost({
   allowChildProcess = false,
   extraReadDirs = [],
   extraWriteDirs = [],
+  maxOldSpaceMiB = 512,
   nodeExecPath = process.execPath,
   baseEnv = process.env,
   fetchImpl = globalThis.fetch,
@@ -434,10 +436,11 @@ export function createSandboxedPluginHost({
       plugins.push({ id, count: rows.length, errors: rows.filter(r => r.failed).length,
         p50: percentile(0.5), p95: percentile(0.95) });
     }
-    return { state, recoveries, timeouts, failures, pending: pending.size, plugins, resources: resources && { ...resources } };
+    return { state, workQuota: workQuota.snapshot(), recoveries, timeouts, failures, pending: pending.size, plugins, resources: resources && { ...resources } };
   }
   let lastExitPromise = Promise.resolve();
   const pending = new Map();
+  const workQuota = createPluginWorkQuota();
   const activeHostDownloads = new Set();
   const activeGroupSessions = new Map();
 
@@ -548,6 +551,9 @@ export function createSandboxedPluginHost({
           allowChildProcess,
         })
       : [...PLUGIN_HOST_SPAWN_ARGS];
+    // Bound V8 old space in both permission modes. Native buffers remain outside this budget.
+    const budget = Number.isSafeInteger(maxOldSpaceMiB) ? Math.max(64, Math.min(4096, maxOldSpaceMiB)) : 512;
+    spawnArgs.unshift('--max-old-space-size=' + budget);
     const proc = spawn(nodeExecPath, spawnArgs, {
       cwd: safeCwd,
       env: cleanEnv,
@@ -925,11 +931,11 @@ export function createSandboxedPluginHost({
     runCommand: (text, { ctx = {}, configs = {}, disabledIds = [], only = false, menuCatalog = null, timeoutMs = callTimeoutMs } = {}) =>
       callRpc('runCommand', { text, ctx, configs, disabledIds, only, ...(menuCatalog ? { menuCatalog } : {}) }, timeoutMs),
     testCommand: (id, text, { ctx = {}, config = {}, menuCatalog = null, timeoutMs = callTimeoutMs } = {}) =>
-      callRpc('testCommand', { id, text, ctx, config, ...(menuCatalog ? { menuCatalog } : {}) }, timeoutMs),
+      workQuota.run(id, () => callRpc('testCommand', { id, text, ctx, config, ...(menuCatalog ? { menuCatalog } : {}) }, timeoutMs)),
     runAction: (id, actionId, { config = {}, payload = {}, timeoutMs = 10_000 } = {}) =>
-      callRpc('runAction', { id, actionId, config, payload }, timeoutMs),
+      workQuota.run(id, () => callRpc('runAction', { id, actionId, config, payload }, timeoutMs)),
     getSetupGuide: (id, { config = {}, timeoutMs = callTimeoutMs } = {}) =>
-      callRpc('getSetupGuide', { id, config }, timeoutMs),
+      workQuota.run(id, () => callRpc('getSetupGuide', { id, config }, timeoutMs)),
     runConfigChange: (id, { config = {}, timeoutMs = callTimeoutMs } = {}) =>
       callRpc('runConfigChange', { id, config }, timeoutMs),
     observeMessage: (id, ctx, config) => callRpc('observeMessage', { id, ctx, config }),

@@ -860,14 +860,14 @@ function scheduleWakeSlidersAutoSave() {
         if (typeof syncV2PresetCards === 'function') syncV2PresetCards(resolvedPreset);
         else if (typeof markV2ManualPresetState === 'function') markV2ManualPresetState();
         if (typeof updateV2PromptOverheadCard === 'function') updateV2PromptOverheadCard();
-        if (typeof renderV2WakeMonitor === 'function') void renderV2WakeMonitor();
+        if (typeof renderV2WakeMonitor === 'function') void renderV2WakeMonitor({ passive: true });
         if (typeof window !== 'undefined' && window.__lgAppleMotion?.showAutoSaveWhisper) {
           window.__lgAppleMotion.showAutoSaveWhisper('section-social-v2');
         }
         const stkText = snap.stickerProb !== null ? ` · 表情 ${Math.round(snap.stickerProb * 100)}%` : '';
         const concText = snap.concVal !== null ? (snap.concVal === 0 ? ' · 并发不限' : ` · 并发 ${snap.concVal} 路`) : '';
         if (msgEl) {
-          msgEl.textContent = `✅ 已自动保存：接话 ${Math.round(snap.prob * 100)}% · ${snap.hourLimit} 次/时${stkText}${concText}`;
+          msgEl.textContent = `✅ 已自动保存传统概率 ${Math.round(snap.prob * 100)}% · ${snap.hourLimit} 次/时${stkText}${concText}`;
           msgEl.className = 'meta ok';
         }
       } else if (msgEl) {
@@ -951,6 +951,7 @@ document.getElementById('v2ConcurrencySlider')?.addEventListener('change', sched
           if (typeof window !== 'undefined' && window.__lgAppleMotion?.showAutoSaveWhisper) {
             window.__lgAppleMotion.showAutoSaveWhisper('section-social-v2');
           }
+          if (typeof renderV2WakeMonitor === 'function') void renderV2WakeMonitor({ passive: true });
           const msgEl = document.getElementById('v2SliderMsg');
           if (msgEl) {
             msgEl.textContent = '✅ 智能插话与语音设置已自动保存';
@@ -1000,10 +1001,10 @@ document.getElementById('v2ApplyWakeSlidersBtn')?.addEventListener('click', asyn
       const concText = snap.concVal !== null ? (snap.concVal === 0 ? ' · 并发 无限制' : ` · 并发 ${snap.concVal} 路`) : '';
       const riskWarn = snap.concVal !== null && (snap.concVal === 0 || snap.concVal > 2) ? '（注意上游限流与额度消耗）' : '';
       if (msgEl) {
-        msgEl.textContent = `✅ 已同步全群：${Math.round(snap.prob * 100)}% / 每小时 ${snap.hourLimit} 次${stkText}${concText}${countText}`;
+        msgEl.textContent = `✅ 已同步全群传统概率 ${Math.round(snap.prob * 100)}% / 每小时 ${snap.hourLimit} 次${stkText}${concText}${countText}`;
         msgEl.className = 'meta ok';
       }
-      showConsoleToast(`✅ 已同步到全部群会话（${Math.round(snap.prob * 100)}%，上限 ${snap.hourLimit} 次/时${stkText}${concText}）${riskWarn}`);
+      showConsoleToast(`✅ 已同步到全部群会话（传统概率 ${Math.round(snap.prob * 100)}%，上限 ${snap.hourLimit} 次/时${stkText}${concText}）${riskWarn}`);
     } else {
       if (msgEl) {
         msgEl.textContent = '❌ ' + (r?.error || '保存失败');

@@ -40,6 +40,23 @@ import {
 const profilePlatform = (gid) => /^wechat:/i.test(String(gid || '')) ? 'wechat' : 'qq';
 const isPrivateProfile = (gid) => gid === 'private' || gid === 'wechat:private';
 
+const heartId = /^[a-f0-9]{24}$/;
+const heartSettings = ['hints', 'dreams', 'share', 'proactiveMuted', 'dndEnabled', 'dndStartHour', 'dndEndHour', 'maxProactivePerDay'];
+const heartFields = (source, fields) => Object.fromEntries(fields.filter(k => Object.hasOwn(source || {}, k)).map(k => [k, source[k]]));
+
+// 只投影面板使用的字段，群档案不能夹带私聊手记、灵感、梦境或主动设置。
+function heartPanelState(state, group) {
+  if (!state) return null;
+  const common = heartFields(state, ['enabled', 'interests', 'habits', 'blocked']);
+  if (group) return common;
+  return {
+    ...common, ...heartFields(state, ['thought', 'dream', 'wishes', 'sleeping', 'linked', 'hybrid']),
+    wishDetails: (state.wishDetails || []).map(w => heartFields(w, ['id', 'source', 'topic', 'text', 'createdAt', 'remindedAt', 'engagedAt'])),
+    mood: heartFields(state.mood, ['name', 'carryoverFrom']),
+    diary: (state.diary || []).slice(0, 2).map(d => heartFields(d, ['day', 'line'])),
+  };
+}
+
 // 缓存的裸号索引在两平台同号时没有该条记录，优先查询带平台的索引。
 function memoryFriend(contacts, gid, uid, includeVirtual = false) {
   const platform = profilePlatform(gid);
@@ -383,9 +400,85 @@ export function createMemoryV2Routes(ctx) {
       return true;
     }
 
+    if (url.pathname.startsWith('/api/hakimi-heart/')) {
+      if (req.headers['x-agent-token'] !== undefined || req.headers['x-agent-call'] !== undefined) {
+        sendJson({ ok: false, error: '该接口仅控制台管理员可用' }, 403);
+        return true;
+      }
+      const read = req.method === 'GET' && url.pathname === '/api/hakimi-heart/state';
+      const settings = req.method === 'POST' && url.pathname === '/api/hakimi-heart/settings';
+      const action = req.method === 'POST' && url.pathname === '/api/hakimi-heart/action';
+      if (!read && !settings && !action) return false;
+      // 兼容显式注入的独立旧服务。生产环境只用统一成长服务，异常时也不自动打开旧 JSON。
+      const heart = sqliteMemory?.growth ?? ctx.builtinHeart;
+      const unified = heart?.unified === true;
+      const fail = (code, error = '成长档案暂不可用') => { sendJson({ ok: false, error }, code); return true; };
+      if (!heart || (sqliteMemory?.growth && !unified)) return fail(503);
+      const body = read ? {} : (await readBody()) || {};
+      const id = read ? url.searchParams.get('id') : body.id;
+      if ((id != null && (typeof id !== 'string' || !heartId.test(id))) || (read && url.searchParams.getAll('id').length > 1)
+        || (!id && (action || (settings && unified)))) return fail(400, '请明确选择档案');
+      const social = getCfg().socialV2;
+      if (action && (!['停用', '恢复', '完成', '平复', '暂停', '开启'].includes(body.action)
+        || (body.action === '开启' && social?.memoryV2?.enabled === false))) return fail(400, '不支持该操作');
+      try {
+        const nowMs = Date.now();
+        const snap = heart.getUiSnapshot({ id: id || '', nowMs });
+        if (!snap?.ok || (id && snap.id !== id)) return fail(id ? 404 : 503);
+        const profiles = unified
+          ? snap.profiles.filter(p => typeof p.id === 'string' && heartId.test(p.id) && typeof p.group === 'boolean')
+            .map(p => heartFields(p, ['id', 'group', 'enabled', 'label', 'unavailable']))
+          : snap.keys.filter(key => heartId.test(key)).map(key => ({
+            id: key, group: false, label: '主人私聊 · ' + key.slice(0, 6), enabled: key === snap.id && !!snap.state?.enabled,
+          }));
+        const selected = profiles.find(p => p.id === snap.id);
+        if (snap.id ? (!selected || (unified && selected.group !== snap.group)) : profiles.length) return fail(404);
+        const group = selected?.group === true;
+        const unavailable = !!(selected?.unavailable || snap.unavailable);
+        if (unavailable && !read) return fail(503);
+        // 重新检查在读取请求体期间可能变化的记忆开关和档案状态。停用分享不受此限制。
+        const canEnableShare = !!selected && !group && !unavailable && !!snap.config
+          && selected.enabled === true && snap.state?.enabled === true && social?.memoryV2?.enabled !== false;
+        if (read) {
+          sendJson({
+            ok: true, builtin: true, unified, profiles, keys: profiles.map(p => p.id), id: snap.id || '', group, unavailable,
+            activeCount: unified ? profiles.filter(p => p.enabled).length : snap.activeCount,
+            state: selected && !unavailable ? heartPanelState(snap.state, group) : null,
+            ...(selected && !group && !unavailable && snap.config ? {
+              config: heartFields(snap.config, heartSettings), canEnableShare,
+              ownerContactEnabled: social?.enabled !== false && social?.proactive?.ownerPrivateEnabled === true,
+            } : {}),
+          });
+        } else if (group || (unified && !selected)) {
+          return fail(403, '请在主人私聊档案中操作');
+        } else if (settings) {
+          if (unified && Object.hasOwn(body, 'enabled')) return fail(400, '请单独开启或暂停所选私聊档案');
+          const patch = heartFields(body, heartSettings);
+          if (unified && Object.hasOwn(patch, 'share')) {
+            if (typeof patch.share !== 'boolean') return fail(400, '请选择是否允许主动分享');
+            if (patch.share && !canEnableShare) return fail(400, '请先开启长期记忆和本私聊成长');
+          }
+          const saved = unified ? heart.updateConfig(patch, { id }) : heart.updateConfig(patch);
+          if (unified && Object.hasOwn(patch, 'share') && saved?.share !== patch.share) return fail(409, '许可未保存，请刷新后重试');
+          sendJson({ ok: true, config: heartFields(saved, heartSettings) });
+        } else {
+          // 清空或恢复档案后，旧页面上的编号有可能被另一条心愿复用。
+          if (body.action === '完成' && Object.hasOwn(body, 'wishAt')
+            && !snap.state?.wishDetails?.some(w => w.id === body.k && w.createdAt === body.wishAt)) {
+            return fail(409, '心愿已变更，请刷新后重试');
+          }
+          const result = heart.performUiAction({ id, action: body.action, k: typeof body.k === 'string' ? body.k : '', nowMs });
+          if (!result?.ok) return fail(400, '操作未成功');
+          if (body.action === '完成' && !result.changed) return fail(409, '心愿已变更，请刷新后重试');
+          sendJson({ ok: true, changed: result.changed, state: heartPanelState(result.state, false) });
+        }
+        return true;
+      } catch { return fail(503); }
+    }
+
     if (!url.pathname.startsWith('/api/memory-v2/')) return false;
 
-    if (req.headers['x-agent-token'] || req.headers['x-agent-call'] !== undefined) {
+    if (req.headers['x-agent-token'] !== undefined || req.headers['x-agent-call'] !== undefined) {
       sendJson({ ok: false, error: '该接口仅控制台可用' }, 403);
       return true;
     }
@@ -830,15 +923,20 @@ export function createMemoryV2Routes(ctx) {
       let message = '';
       if (req.method === 'POST') {
         const { scope, action, item } = await readBody() || {};
-        const profile = growth.snapshot(scope);
+        const profile = typeof scope === 'string' && scope && growth.snapshot(scope);
         if (!['撤销','停用','恢复','暂停','断开','开启','联动'].includes(action)
+          || (item !== undefined && typeof item !== 'string')
           || !profile || (profile.group && ['联动','断开'].includes(action)) || (cfg.socialV2?.memoryV2?.enabled === false && ['开启','联动'].includes(action))) {
           sendJson({ ok: false, error: '请先在主人私聊中开启成长与长期记忆。' }, 400);
           return true;
         }
         message = growth.command(scope, action, item);
       }
-      sendJson({ ok:true, profiles:growth.profiles(), message });
+      const profiles = growth.profiles().map(p => heartFields(p, [
+        'scope', 'label', 'group', 'enabled', 'linked', 'tone', 'evidence', 'interests', 'habits', 'blocked',
+        'preview', 'events', ...(!p.group ? ['pendingTopic'] : []),
+      ]));
+      sendJson({ ok:true, profiles, message });
       return true;
     }
 
@@ -1027,7 +1125,7 @@ export function createMemoryV2Routes(ctx) {
               groupId: p.groupId,
               userId: p.userId,
               requireLlmEvents: true,
-              llmConsolidate: (args) => semanticAux.consolidateMemberProfileWithLlm(args),
+              llmConsolidate: (args) => semanticAux.consolidateMemberProfileWithLlm({ ...args, roleName: (typeof ctx.resolveSessionRole === 'function' ? ctx.resolveSessionRole(args?.groupId || p.groupId) : '') || (typeof ctx.getSelfDisplayName === 'function' ? ctx.getSelfDisplayName() : '') || '' }),
             });
             if (cr?.insufficientEvents) {
               putBoundedMap(flushNoEventsState, key, { attemptedAt: Date.now(), lastSeenAt: Number(p.lastSeenAt) || 0 });
@@ -1317,7 +1415,7 @@ export function createMemoryV2Routes(ctx) {
         userId: targetUserId,
         forceOverwrite: body?.forceOverwrite === true,
         allowBootstrapPrivate: true,
-        llmConsolidate: useSemantic ? (args) => semanticAux.consolidateMemberProfileWithLlm(args) : null,
+        llmConsolidate: useSemantic ? (args) => semanticAux.consolidateMemberProfileWithLlm({ ...args, roleName: (typeof ctx.resolveSessionRole === 'function' ? ctx.resolveSessionRole(args?.groupId || targetGroupId) : '') || (typeof ctx.getSelfDisplayName === 'function' ? ctx.getSelfDisplayName() : '') || '' }) : null,
       });
       if (res?.ok && res.factsAdded > 0) {
         embedRecentMemberFacts(targetGroupId, targetUserId, res.addedFacts);
@@ -1439,13 +1537,14 @@ export function createMemoryV2Routes(ctx) {
 
     if (req.method === 'POST' && url.pathname === '/api/memory-v2/dlq-replay') {
       const body = await readBody();
+      const resolveRoleFor = (sc = '') => (typeof ctx.resolveSessionRole === 'function' ? ctx.resolveSessionRole(sc) : '') || (typeof ctx.getSelfDisplayName === 'function' ? ctx.getSelfDisplayName() : '') || '';
       const llmScopeFn = typeof semanticAux?.consolidateEventsWithLlm === 'function'
-        ? (args) => semanticAux.consolidateEventsWithLlm(args)
+        ? (args) => semanticAux.consolidateEventsWithLlm({ ...args, roleName: resolveRoleFor(args?.scope) })
         : (typeof semanticAux?.consolidateSleepWithLlm === 'function'
             ? (args) => semanticAux.consolidateSleepWithLlm(args)
             : null);
       const llmMemberFn = typeof semanticAux?.consolidateMemberProfileWithLlm === 'function'
-        ? (args) => semanticAux.consolidateMemberProfileWithLlm(args)
+        ? (args) => semanticAux.consolidateMemberProfileWithLlm({ ...args, roleName: resolveRoleFor(args?.groupId) })
         : null;
       if (body?.all === true) {
         const res = await sqliteMemory.replayAllPendingDlq({

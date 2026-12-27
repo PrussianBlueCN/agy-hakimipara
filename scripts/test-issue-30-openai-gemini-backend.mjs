@@ -567,7 +567,7 @@ try {
     unwrap(await manualApi.sessions.create({ sessionId: sid }), 'create manual ext session');
     manualApi.events.follow(sid);
 
-    const runSessionTurn = async (client, sessionId, text) => {
+    const runSessionTurn = async (client, sessionId, text, options = {}) => {
       const collector = createTurnCollector();
       const events = [];
       const ac = new AbortController();
@@ -585,6 +585,7 @@ try {
       })();
       unwrap(await client.sessions.prompt({
         sessionId,
+        ...options,
         content: [{ type: 'text', text }],
       }), 'prompt session');
       return waitMux;
@@ -712,6 +713,46 @@ process.stdin.on('end', () => {
     );
     assert.equal(cliInvocations, 2);
     assert.equal(recoveredTurn.ended.text, '<cat-reply seq="99">AGY额度恢复回归啦</cat-reply>');
+    const bodies = [];
+    const cancelled = new AbortController();
+    let requestAborted = false;
+    const routed = new AgyApiClient({
+      backendMode: 'openai-compat', workspaceDir: path.join(ROOT, 'cat-workspace'),
+      stateFile: path.join(tmpDir, 'routed.json'), defaultModel: 'primary',
+      externalApi: { openaiBaseUrl: 'https://api.example.com', openaiApiKey: 'fake', openaiModel: 'primary' },
+      resolveKey: () => 'qq:private:88',
+      fetchImpl: async (url, init) => {
+        bodies.push(JSON.parse(init.body));
+        if (bodies.at(-1).model === 'broken-light') throw new Error('model timeout');
+        if (bodies.length === 4) {
+          cancelled.abort();
+          requestAborted = init.signal.aborted;
+          throw new Error('aborted');
+        }
+        return mockExtFetch(url, init);
+      },
+    });
+    const rid = 'qq-private-88';
+    unwrap(await routed.sessions.create({ sessionId: rid }), 'create routed');
+    routed.events.follow(rid);
+    await runSessionTurn(routed, rid, 'first-context');
+    const bound = routed._sessions.get(rid).conversationId;
+    await runSessionTurn(routed, rid, 'hello', { guidedWake: true, quickModel: 'light' });
+    await runSessionTurn(routed, rid, 'history');
+    assert.deepEqual(bodies.map(b => b.model), ['primary', 'light', 'primary']);
+    assert.equal(routed._sessions.get(rid).conversationId, bound);
+    assert.ok(JSON.stringify(bodies[2].messages).includes('first-context'));
+    assert.ok(JSON.stringify(bodies[2].messages).includes('hello'));
+    const stopped = await runSessionTurn(routed, rid, 'cancel-this', { recallSignal: cancelled.signal });
+    assert.equal(stopped.ended.reason.kind, 'aborted');
+    assert.equal(requestAborted, true);
+    assert.equal(JSON.stringify(routed._externalConvStore.getMessages(bound)).includes('cancel-this'), false);
+    const quick = { guidedWake: true, quickModel: 'broken-light' };
+    await runSessionTurn(routed, rid, 'wrong-provider', { ...quick, quickProvider: 'gemini-api' });
+    assert.equal(bodies.at(-1).model, 'primary');
+    for (const text of ['try-one', 'try-two', 'use-primary']) await runSessionTurn(routed, rid, text, quick);
+    assert.deepEqual(bodies.slice(-3).map(b => b.model), ['broken-light', 'broken-light', 'primary']);
+    assert.equal(routed._sessions.get(rid).conversationId, bound);
     void TURN_CLOCK;
   });
 

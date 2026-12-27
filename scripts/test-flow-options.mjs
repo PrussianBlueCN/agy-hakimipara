@@ -66,7 +66,7 @@ test('Image references, quotes and recalled messages cannot override this reques
   assert.deepEqual(requestChoices('3:4 构图，天空占三分之二'),{aspect:'3:4'});
 });
 
-test('A forced model never falls back. Automatic requests retain the technical fallback chain',async()=>{
+test('An explicit model blocks fallback by default. An allowed Flow fallback calls Codex once, skipping AGY',async()=>{
   const calls=[];
   const fail=async()=>{calls.push('flow');throw Object.assign(new Error('before submit'),{code:'flow_unavailable'});};
   const agy=async()=>{calls.push('agy');throw Object.assign(new Error('unavailable'),{code:'agy_unavailable'});};
@@ -76,7 +76,10 @@ test('A forced model never falls back. Automatic requests retain the technical f
   const res=await generateFlowFirst(qqFlowOptions({}),fail,agy,codex);
   assert.equal(res.fallbackUsed,true);
   assert.equal(res.imageProvider,'codex');
-  assert.deepEqual(calls.splice(0),['flow','agy','codex']);
+  assert.deepEqual(calls.splice(0),['flow','codex']);
+  const explicit=await generateFlowFirst(qqFlowOptions({},'请用 NB3 2K，允许兜底'),fail,agy,codex);
+  assert.equal(explicit.imageProvider,'codex');
+  assert.deepEqual(calls.splice(0),['flow','codex']);
 });
 
 test('QQ route binds the source, checks permissions before generation and forwards only allowed drawing fields', {

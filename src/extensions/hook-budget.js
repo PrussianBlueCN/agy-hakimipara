@@ -19,11 +19,20 @@ export const NON_BLOCKING_COOLDOWN_HOOKS = Object.freeze(new Set([
 export const DEFAULT_SLOW_HOOK_THRESHOLD_MS = 800;
 export const SLOW_HOOK_STRIKE_LIMIT = 3;
 export const SLOW_HOOK_COOLDOWN_MS = 60_000;
+export const ERROR_CIRCUIT_STRIKE_LIMIT = 5;
+export const ERROR_CIRCUIT_COOLDOWN_MS = 120_000;
 
-export function hookBudgetHealth(record) {
+export function hookBudgetHealth(record, now = Date.now()) {
   const stats = budgetStore.get(record);
   if (!stats) return null;
+  const channels = [...stats.channels.values()];
+  const highest = key => Math.max(0, ...channels.map(channel => channel[key]));
+  const circuitOpenUntil = highest('errorCircuitOpenUntil');
   return {
+    cooldowns: [...stats.channels].flatMap(([name, channel]) => {
+      const until = Math.max(channel.slowRetryAt, channel.errorCircuitOpenUntil);
+      return until > now ? [{ name, until, cause: channel.errorCircuitOpenUntil > now ? 'error' : 'slow' }] : [];
+    }),
     stages: [...stats.stages].map(([name, values]) => {
       const sorted = [...values].sort((a,b) => a-b);
       const pct = p => Math.round(sorted[Math.ceil(p * sorted.length) - 1] * 100) / 100;
@@ -35,9 +44,14 @@ export function hookBudgetHealth(record) {
     lastMs: Math.round(stats.lastMs * 100) / 100,
     slowCount: stats.slowCount,
     timeouts: stats.timeouts,
-    consecutiveSlow: stats.consecutiveSlow,
-    slowRetryAt: stats.slowRetryAt,
+    consecutiveSlow: highest('consecutiveSlow'),
+    slowRetryAt: highest('slowRetryAt'),
     skippedSlow: stats.skippedSlow,
+    consecutiveErrors: highest('consecutiveErrors'),
+    circuitOpen: circuitOpenUntil > now,
+    circuitOpenUntil,
+    circuitTrips: stats.circuitTrips || 0,
+    skippedCircuit: stats.skippedCircuit || 0,
   };
 }
 
@@ -76,7 +90,10 @@ export function filterEligibleHookIds(registry, hookName, candidateIds, now = Da
   for (const id of candidateIds || []) {
     const rec = registry.get(id);
     const stats = rec ? budgetStore.get(rec) : null;
-    if (stats && stats.slowRetryAt > now) {
+    const channel = stats?.channels.get(hookName);
+    if (channel?.errorCircuitOpenUntil > now) {
+      stats.skippedCircuit = (stats.skippedCircuit || 0) + 1;
+    } else if (channel?.slowRetryAt > now) {
       stats.skippedSlow += 1;
     } else {
       allowed.add(id);
@@ -90,6 +107,8 @@ export function recordHookExecution(record, hookName, durationMs, {
   timedOut = false,
   slowThresholdMs = DEFAULT_SLOW_HOOK_THRESHOLD_MS,
   cooldownMs = SLOW_HOOK_COOLDOWN_MS,
+  errorCooldownMs = ERROR_CIRCUIT_COOLDOWN_MS,
+  errorStrikeLimit = ERROR_CIRCUIT_STRIKE_LIMIT,
   now = Date.now(),
 } = {}) {
   if (!record) return;
@@ -102,9 +121,10 @@ export function recordHookExecution(record, hookName, durationMs, {
     lastMs: 0,
     slowCount: 0,
     timeouts: 0,
-    consecutiveSlow: 0,
-    slowRetryAt: 0,
+    channels: new Map(),
     skippedSlow: 0,
+    circuitTrips: 0,
+    skippedCircuit: 0,
   };
   if (['onMessage', 'onBeforeWake', 'onAfterReply', 'onTick', 'onMessageSummary'].includes(hookName)) {
     const samples = stats.stages.get(hookName) || [];
@@ -122,14 +142,30 @@ export function recordHookExecution(record, hookName, durationMs, {
   if (isSlow) stats.slowCount += 1;
 
   if (NON_BLOCKING_COOLDOWN_HOOKS.has(hookName)) {
-    if (isSlow) {
-      stats.consecutiveSlow += 1;
-      if (stats.consecutiveSlow >= SLOW_HOOK_STRIKE_LIMIT) {
-        stats.slowRetryAt = now + cooldownMs;
+    const channel = stats.channels.get(hookName) || {
+      consecutiveSlow: 0, slowRetryAt: 0, consecutiveErrors: 0, errorCircuitOpenUntil: 0,
+    };
+    stats.channels.set(hookName, channel);
+    if (failed || timedOut) {
+      channel.consecutiveErrors = (channel.consecutiveErrors || 0) + 1;
+      if (channel.consecutiveErrors >= Math.max(1, Number(errorStrikeLimit) || ERROR_CIRCUIT_STRIKE_LIMIT)) {
+        if ((channel.errorCircuitOpenUntil || 0) <= now) {
+          stats.circuitTrips = (stats.circuitTrips || 0) + 1;
+        }
+        channel.errorCircuitOpenUntil = now + errorCooldownMs;
       }
-    } else if (!failed) {
-      stats.consecutiveSlow = 0;
-      stats.slowRetryAt = 0;
+    } else {
+      channel.consecutiveErrors = 0;
+      channel.errorCircuitOpenUntil = 0;
+    }
+    if (isSlow) {
+      channel.consecutiveSlow += 1;
+      if (channel.consecutiveSlow >= SLOW_HOOK_STRIKE_LIMIT) {
+        channel.slowRetryAt = now + cooldownMs;
+      }
+    } else {
+      channel.consecutiveSlow = 0;
+      channel.slowRetryAt = 0;
     }
   }
   budgetStore.set(record, stats);

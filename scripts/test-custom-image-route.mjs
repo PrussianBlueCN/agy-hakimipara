@@ -110,6 +110,32 @@ test('QQ image request uses the author, parameters and text of the instruction, 
   assert.equal(fs.existsSync(f.deliveries[0].file), false);
 });
 
+test('Manual studio references still work when automatic matching is off', async t => {
+  const f = fixture(t);
+  const matches = [];
+  f.ctx.refImageStore.matchByText = (text, options) => {
+    matches.push({ text, ids: options.explicitIds });
+    return [{ id: 'bird', name: 'kingfisher' }];
+  };
+  f.ctx.refImageStore.readFileBuffer = id => {
+    assert.equal(id, 'bird');
+    return { buffer: Buffer.from(image, 'base64'), mimeType: 'image/png' };
+  };
+  const result = await f.call({ prompt: '画你自己', disableAutoRef: true, referenceTagIds: ['bird'] });
+  assert.equal(result.ok, true, result.error);
+  assert.deepEqual(matches, [{ text: '', ids: ['bird'] }]);
+  assert.equal(f.inputs[0].referenceImages.length, 1);
+  assert.equal(f.inputs[0].referenceImages[0].label, 'kingfisher');
+});
+
+test('Disabling auto references without explicit IDs does not attach a portrait', async t => {
+  const f = fixture(t);
+  const result = await f.call({ prompt: '画你自己', disableAutoRef: true });
+  assert.equal(result.ok, true, result.error);
+  assert.deepEqual(f.matchTexts, []);
+  assert.equal(f.inputs[0].referenceImages.length, 0);
+});
+
 test('Concurrent requests keep independent members, models, references and output files when completion order reverses', async t => {
   const f = fixture(t);
   f.state.unread.push({ userId: '303', messageId: '3', plain: '请用 NB3 2K 画一张帆船' });
@@ -171,7 +197,7 @@ test('Limits reject requests before generation and release only acquired counter
   assert.deepEqual(c.traces, ['image_rate_limit_precheck']);
 });
 
-test('Flow and AGY preflight failures share one reservation and a single final delivery', async t => {
+test('Unavailable Flow goes directly to Codex with one reservation and a single final delivery', async t => {
   const f = fixture(t);
   const engines = [];
   f.ctx.generator = (_, input) => generateFlowFirst(input,
@@ -180,7 +206,9 @@ test('Flow and AGY preflight failures share one reservation and a single final d
     async () => { engines.push('codex'); return { outputPath: path.join(f.ctx.ROOT, 'fake.png') }; });
   const result = await f.call();
   assert.deepEqual([result.ok, result.provider, result.fallbackUsed], [true, 'codex', true]);
-  assert.deepEqual(engines, ['flow', 'agy', 'codex']);
+  assert.deepEqual(engines, ['flow', 'codex']);
+  assert.equal(result.model, undefined);
+  assert.equal(result.resolution, undefined);
   assert.deepEqual(f.events, ['reserve', 'group', 'precheck', 'generate', 'send']);
 });
 

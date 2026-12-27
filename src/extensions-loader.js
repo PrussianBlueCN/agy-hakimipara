@@ -53,6 +53,7 @@ const ACTION_TIMEOUT_MS = 10_000;
 export function createExtensionManager({
   extensionsDir = '',
   stateDir = '',
+  reservedIds = [],
   sandboxHomeDir = '',
   sandbox = true,
   baseEnv = process.env,
@@ -87,7 +88,11 @@ export function createExtensionManager({
       })
     : null;
 
-  const disabledIds = new Set();
+  // Runtime reservations (e.g. a MOD replaced by a built-in) must not change
+  // the user's preferences if the previous application version is restored.
+  const reserved = new Set(reservedIds);
+  const userDisabled = new Set();
+  const disabledIds = new Set(reserved);
   const configsById = new Map(); // id -> plain config object
   const registry = new Map(); // id -> record
   const subscriptions = createReplySubscriptions({ registry, disabledIds, dispatch: dispatchHook });
@@ -243,28 +248,42 @@ export function createExtensionManager({
     reloadTimer.unref?.();
   }
 
-  function loadDisabledState() {
+  function reservedConflict(id) {
+    if (!reserved.has(String(id || '').trim())) return null;
+    return { ok: false, status: 409, error: '该扩展已由内置功能接管，旧档案和配置已保留。' };
+  }
+
+  function syncDisabledIds() {
+    // Keep the same Set instance for subscriptions and both dispatch paths.
     disabledIds.clear();
-    if (!stateFile) return;
+    for (const id of reserved) disabledIds.add(id);
+    for (const id of userDisabled) disabledIds.add(id);
+  }
+
+  function loadDisabledState() {
+    userDisabled.clear();
     try {
-      if (!fs.existsSync(stateFile)) return;
+      if (!stateFile || !fs.existsSync(stateFile)) return;
       const raw = JSON.parse(fs.readFileSync(stateFile, 'utf8').replace(/^\uFEFF/, ''));
       if (Array.isArray(raw?.disabled)) {
         for (const id of raw.disabled) {
           const clean = String(id || '').trim();
-          if (clean) disabledIds.add(clean);
+          if (clean) userDisabled.add(clean);
         }
       }
-    } catch {}
+    } catch {} finally {
+      syncDisabledIds();
+    }
   }
 
   function saveDisabledState() {
+    syncDisabledIds();
     if (!stateFile) return;
     try {
       fs.mkdirSync(path.dirname(stateFile), { recursive: true });
       fs.writeFileSync(
         stateFile,
-        `${JSON.stringify({ updatedAt: Date.now(), disabled: [...disabledIds].sort() }, null, 2)}\n`,
+        `${JSON.stringify({ updatedAt: Date.now(), disabled: [...userDisabled].sort() }, null, 2)}\n`,
         { encoding: 'utf8', mode: 0o600 },
       );
     } catch (err) {
@@ -317,6 +336,7 @@ export function createExtensionManager({
 
   function getConfig(id, { maskSecrets = false } = {}) {
     const clean = String(id || '').trim();
+    if (maskSecrets && reserved.has(clean)) return {}; // No loaded schema to mask legacy settings.
     const rec = registry.get(clean);
     const persisted = configsById.get(clean) || {};
     const merged = { ...(rec?.defaultConfig || {}) };
@@ -574,15 +594,19 @@ export function createExtensionManager({
     return sandboxHost ? Promise.resolve(sandboxHost.close()) : Promise.resolve();
   }
 
-  const list = () => [...registry.values()].map((r) => formatExtensionRegistryEntry(r, { disabledIds, useSandbox, getConfig, getSecretConfiguredMap }));
+  const list = () => [...registry.values()].map((r) => {
+    const item = formatExtensionRegistryEntry(r, { disabledIds, useSandbox, getConfig, getSecretConfiguredMap });
+    const conflict = reservedConflict(r.id);
+    return conflict ? { ...item, reserved: true, description: conflict.error } : item;
+  });
   const getMenuCatalog = () => buildMenuCatalogFromRegistry(registry, disabledIds, typeof getCfg === 'function' ? getCfg() : null);
   const hasMatchingMenuConsumer = (field, name, selected = null) => hasMatchingMenuConsumerInRegistry(registry, disabledIds, field, name, selected);
 
   function purgeState(id) {
     const clean = String(id || '').trim();
-    if (!clean) return false;
+    if (!clean || reserved.has(clean)) return false;
     let changed = false;
-    if (disabledIds.delete(clean)) {
+    if (userDisabled.delete(clean)) {
       saveDisabledState();
       changed = true;
     }
@@ -595,6 +619,8 @@ export function createExtensionManager({
 
   async function createScaffold({ id = '', name = '', description = '', module = 'ops', author = 'Local Developer' } = {}) {
     const cleanId = String(id || '').trim();
+    const conflict = reservedConflict(cleanId);
+    if (conflict) return conflict;
     if (!EXT_ID_RE.test(cleanId)) {
       return { ok: false, status: 400, error: '插件 ID 必须以小写字母开头，仅含小写字母、数字和短横线（2~40 字符）' };
     }
@@ -637,13 +663,15 @@ export function createExtensionManager({
   }
 
   function setEnabled(id, enabled) {
+    const conflict = reservedConflict(id);
+    if (conflict) return conflict;
     subscriptions.reset();
     const clean = String(id || '').trim();
     const rec = registry.get(clean);
     if (!rec) return { ok: false, error: '扩展不存在' };
-    if (enabled) disabledIds.delete(clean);
+    if (enabled) userDisabled.delete(clean);
     else {
-      disabledIds.add(clean);
+      userDisabled.add(clean);
       discardObservations(clean);
     }
     const wasEnabled = rec.enabled;
@@ -656,6 +684,8 @@ export function createExtensionManager({
   }
 
   async function updateConfig(id, patch = {}, { clearSecrets = [], replaceAll = false } = {}) {
+    const conflict = reservedConflict(id);
+    if (conflict) return conflict;
     subscriptions.reset();
     await waitForPlugin(id);
     const clean = String(id || '').trim();
@@ -1242,6 +1272,7 @@ export function createExtensionManager({
     stopWatch,
     close,
     list,
+    reservedConflict,
     getMenuCatalog,
     setEnabled,
     getConfig,
@@ -1254,6 +1285,7 @@ export function createExtensionManager({
     runCommand,
     observeIncomingMessage,
     runHook,
+    prewarmWakeQuota: () => maybeSyncQuotaSense({ force: false, maxAgeMs: 90_000 }),
     canRunTick(id) {
       const rec = registry.get(id);
       return !!(rec && !rec.loadFailed && !disabledIds.has(id) && rec.hooks?.onTick);

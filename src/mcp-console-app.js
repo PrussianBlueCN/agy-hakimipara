@@ -551,6 +551,13 @@ const MCP_SLIM_SECTIONS = [
   'section-sticker-ops',
   'section-companion-state',
   'section-group-styles',
+  'section-image-studio',
+  'section-slang',
+  'section-join-requests',
+  'section-bili-config',
+  'section-douyin-browser',
+  'section-douyin-config',
+  'section-douyin-social',
 ];
 
 /**

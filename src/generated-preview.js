@@ -1,6 +1,10 @@
 import path from 'node:path';
 import fs from 'node:fs';
 import { sniffImage } from './media-normalize.js';
+import { requestText } from './flow-options.js';
+import { sessionSendConfig } from './send-limits.js';
+import { captionAlreadySent, captureImageCaptionTurn, selectImageCaption } from './image-caption-policy.js';
+import { evaluateContinuationRateLimit, prepareOutboundV2Messages } from './bridge/outbound-reply-pipeline.js';
 
 const receipts = new Map();
 const authorizedTasks = new Map();
@@ -404,6 +408,78 @@ export function verifyGeneratedImageResend({
     };
   }
   return { allowed: true, status: 200, code: 'ok', error: '' };
+}
+
+// Snapshot the request before the potentially long generation. Invoke the
+// returned function only after the image transport has acknowledged delivery.
+export function bindImageCaption(ctx, { canonicalKey, key, kind, id, body, st, agentToken, instruction, resendOnly }) {
+  const claim = captureImageCaptionTurn(st, agentToken);
+  const currentText = () => requestText(body, st?.unread) || requestText(body, st?.recentMessages);
+  const source = instruction ?? currentText();
+  const suppressed = { captionSuppressed: true };
+  return async () => {
+    try {
+      if (!claim() || !source || currentText() !== source) return suppressed;
+      const caption = selectImageCaption({
+        instruction: source, resendOnly: resendOnly || body.resendOnly === true, rawCaption: body.caption,
+        kind, hasKnownTokenFragment: ctx.hasKnownTokenFragment,
+      });
+      if (caption === null) return suppressed;
+      if (!caption) return {};
+      if (captionAlreadySent(st, caption)) return suppressed;
+      const sent = await sendImageCaptionIfAny(ctx, { canonicalKey, key, kind, id, st, rawCaption: caption });
+      return sent ? { captionSent: true } : suppressed;
+    } catch {
+      return suppressed;
+    }
+  };
+}
+
+/** 配文遵守普通出站文字审核。失败不回滚图片，也不把待发文案或错误载荷写到日志。 */
+export async function sendImageCaptionIfAny(ctx, { canonicalKey, key, kind, id, st, rawCaption }) {
+  if (!rawCaption || typeof ctx.sendMessagesV2 !== 'function') return false;
+  try {
+    // 图片已送达。静默或权限状态不可用时仅放弃配文，保留成功回执。
+    if (ctx.cfg?.socialV2?.enabled === false || ctx.socialV2?.paused || ctx.shouldBlockSilentReply?.(canonicalKey)
+        || ctx.v2SessionAllowed?.(canonicalKey) === false || ctx.v2ToolEnabled?.('sendMessage') === false) return false;
+    const sendCfg = sessionSendConfig(ctx.cfg, canonicalKey, ctx.isOwnerChatSessionKey);
+    const prepared = prepareOutboundV2Messages({
+      rawMessages: [rawCaption], st, socialV2Cfg: { ...ctx.cfg?.socialV2, send: sendCfg },
+      hasKnownTokenFragment: ctx.hasKnownTokenFragment,
+    });
+    if (!prepared.ok || prepared.messages.length !== 1 || prepared.messages[0] !== rawCaption) return false;
+    const now = Date.now();
+    const times = st ? (st.sendTimes ??= []) : [];
+    if (!evaluateContinuationRateLimit({
+      sendTimes: times, now, maxPerMin: sendCfg.maxSendPerMinute, maxPerHr: sendCfg.maxSendPerHour, requestedCount: 1,
+    }).allowed) return false;
+    if (kind === 'group') {
+      const permission = ctx.botPermissions?.evaluate({
+        action: 'sendText', actorRole: 'autonomous', groupId: String(id), sessionKey: canonicalKey, commit: true,
+      });
+      if (!permission?.allowed) return false;
+    }
+    times.push(now);
+    let sent;
+    try {
+      sent = await ctx.sendMessagesV2(canonicalKey, prepared.messages, [400]);
+      if (!Array.isArray(sent) || !sent.length) return false;
+    } finally {
+      if (!Array.isArray(sent) || !sent.length) {
+        const i = times.lastIndexOf(now);
+        if (i >= 0) times.splice(i, 1);
+      } else if (times.length > 500) times.splice(0, times.length - 500);
+    }
+    try {
+      await ctx.recordSentMessagesV2?.(canonicalKey, sent);
+    } catch {
+      ctx.log?.(`[image-caption] 配文已送达，写入消息记录失败 ${key}`);
+    }
+    return true;
+  } catch {
+    ctx.log?.(`[image-caption] 配文发送失败 ${key}`);
+    return false;
+  }
 }
 
 export function clearGeneratedImageTasksForTest() {

@@ -1,3 +1,5 @@
+import { analyzeAddresseeTarget, detectTopicClosure } from './group-intelligence.js';
+import { safeModelLabel } from './sensitive.js';
 /**
  * 沉默轮旁路判官 (src/silence-judge.js)
  *
@@ -159,6 +161,11 @@ export function createSilenceJudge(initialConfig = DEFAULT_SILENCE_JUDGE_CONFIG,
     text = '',
     recentMessages = [],
     isDirect = false,
+    senderId = '',
+    mentionedUserIds = [],
+    replyToUserId = '',
+    selfUserId = '',
+    selfNames = [],
     nowMs = Date.now(),
   } = {}) {
     const cleanText = String(text ?? '').trim();
@@ -216,6 +223,29 @@ export function createSilenceJudge(initialConfig = DEFAULT_SILENCE_JUDGE_CONFIG,
       reasons.push('命中关键词');
     }
 
+    // 5. P5-4 话题收尾与双人私下对话防抢话扣分
+    const closure = detectTopicClosure(cleanText, recentMessages);
+    if (closure.closed && !NOISE_ONLY_RE.test(cleanText)) {
+      score -= 0.22;
+      reasons.push('话题自然收尾');
+    }
+    if (senderId || (Array.isArray(mentionedUserIds) && mentionedUserIds.length > 0) || replyToUserId) {
+      const addr = analyzeAddresseeTarget({
+        text: cleanText,
+        senderId,
+        mentionedUserIds,
+        replyToUserId,
+        selfUserId,
+        selfNames,
+        recentMessages,
+        nowMs,
+      });
+      if (addr.target === 'peer_to_peer') {
+        score -= 0.28;
+        reasons.push(`他人对话防抢话(${addr.reason})`);
+      }
+    }
+
     const boundedScore = Math.max(0, Math.min(1, Number(score.toFixed(2))));
     const shouldSkip = boundedScore < config.threshold;
     const blocked = config.mode === 'active' && shouldSkip;
@@ -262,11 +292,19 @@ export function createSilenceJudge(initialConfig = DEFAULT_SILENCE_JUDGE_CONFIG,
     text = '',
     recentMessages = [],
     isDirect = false,
+    senderId = '',
+    mentionedUserIds = [],
+    replyToUserId = '',
+    selfUserId = '',
+    selfNames = [],
     nowMs = Date.now(),
     llmJudge = null,
     backgroundShadow = false,
   } = {}) {
-    const base = evaluate({ key, reason, text, recentMessages, isDirect, nowMs });
+    const base = evaluate({
+      key, reason, text, recentMessages, isDirect,
+      senderId, mentionedUserIds, replyToUserId, selfUserId, selfNames, nowMs,
+    });
     if (base.bypassed || config.judgeDriver === 'rule-only' || typeof llmJudge !== 'function') {
       return base;
     }
@@ -289,7 +327,10 @@ export function createSilenceJudge(initialConfig = DEFAULT_SILENCE_JUDGE_CONFIG,
       const llmRes = await llmJudge({ key, text, recentMessages });
       const conf = Number(llmRes?.confidence);
       if (typeof llmRes?.speak === 'boolean' && (!Number.isFinite(conf) || conf >= 0.6)) {
-        decision = { skip: !llmRes.speak, reason: llmRes.reason || (llmRes.speak ? '建议接话' : '建议略过') };
+        decision = {
+          skip: !llmRes.speak, reason: llmRes.reason || (llmRes.speak ? '建议接话' : '建议略过'),
+          model: safeModelLabel(llmRes.model),
+        };
       }
     } catch { /* 异常与低置信度统一回退到规则判断。 */ }
 
@@ -316,11 +357,13 @@ export function createSilenceJudge(initialConfig = DEFAULT_SILENCE_JUDGE_CONFIG,
     if (trace) {
       trace.verdict = blocked ? 'blocked' : (wouldSkip ? 'shadow_skip' : 'pass');
       trace.reason = redact(reason);
+      if (decision?.model) trace.llmModel = decision.model;
     }
     scheduleSave();
     return {
       ...base, speak: !blocked, blocked, wouldSkip, reason,
       ...(decision ? { llmUsed: true, llmOverride: changed } : { llmFallback: true }),
+      ...(decision?.model ? { llmModel: decision.model } : {}),
     };
   }
 
@@ -340,8 +383,10 @@ export function createSilenceJudge(initialConfig = DEFAULT_SILENCE_JUDGE_CONFIG,
       llmEvaluated: stats.llmEvaluated,
       llmOverrides: stats.llmOverrides,
       llmFallbacks: stats.llmFallbacks,
-      recentDecisions: stats.recentDecisions.slice(-20).reverse().map(({ ts, key, trigger, text, score, verdict, reason }) =>
-        ({ ts, key, trigger, text: text.slice(0, 36), score, verdict, reason })),
+      recentDecisions: stats.recentDecisions.slice(-20).reverse().map(({ ts, key, trigger, text, score, verdict, reason, llmModel }) => {
+        const model = safeModelLabel(llmModel);
+        return { ts, key, trigger, text: text.slice(0, 36), score, verdict, reason, ...(model ? { llmModel: model } : {}) };
+      }),
     };
   }
 

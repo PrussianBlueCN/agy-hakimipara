@@ -7,7 +7,7 @@ import { atomicWriteJson, readJsonSafe } from '../src/bridge/bootstrap-fs-and-lo
 import { createStableUpdateNotice, integratedUpstreamBase, isCustomUpdateRoot } from '../src/bridge/stable-update-notice.js';
 import { DEFAULT_GITHUB_REPO, INSTALL_META_FILE } from '../src/self-updater.js';
 
-const base = '81a0d5a2a5c79731dd115b13242119cf49400e04';
+const base = '8b8878eab1ced5b8e4d557e9f41afa59c7604b84';
 const repo = DEFAULT_GITHUB_REPO;
 const local = 'c'.repeat(40);
 const owner = '12345678';
@@ -86,6 +86,25 @@ test('custom notifies only the QQ owner with public immutable compare endpoints 
   assert.ok(f.state().notifiedAt > 0);
   atomicWriteJson(path.join(f.root, INSTALL_META_FILE), { branch: 'main' });
   assert.equal(isCustomUpdateRoot(f.root, readJsonSafe), false);
+});
+
+test('installed custom 4.9.10 uses its public release baseline and only announces a later stable version', async t => {
+  const f = fixture(t);
+  const meta = { branch: 'custom', version: '4.9.10', commitSha: local };
+  fs.writeFileSync(path.join(f.root, INSTALL_META_FILE), '\uFEFF' + JSON.stringify(meta));
+  assert.equal(isCustomUpdateRoot(f.root), true);
+  assert.equal(await integratedUpstreamBase(f.root), base);
+  f.head = base;
+  f.version = meta.version;
+  await f.notify(f.root);
+  assert.equal(f.messages.length, 0);
+  assert.equal(f.requests.some(url => url.includes('/compare/')), false);
+  f.head = 'e'.repeat(40);
+  f.version = '4.9.11';
+  await f.notify(f.root);
+  assert.equal(f.messages.length, 1);
+  assert.match(f.messages[0].message, /稳定版 v4\.9\.11（当前 v4\.9\.10）/);
+  assert.ok(f.messages[0].message.includes(`/compare/${base}...${f.head}`));
 });
 
 test('same-version commits, previews and rollbacks are silent, even on the main branch', async t => {

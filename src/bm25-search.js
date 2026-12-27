@@ -417,7 +417,7 @@ function recentForSummary(messages, owner) {
   const tail = [];
   for (let i = messages.length - 1; i >= 0 && tail.length < 8; i--) {
     const msg = messages[i];
-    if (msg && (msg.plain || msg.text)) tail.push(msg);
+    if (msg && !msg.heartShare && (msg.plain || msg.text)) tail.push(msg);
   }
   return tail.reverse();
 }

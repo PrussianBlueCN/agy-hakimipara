@@ -1,4 +1,10 @@
 import { ONEBOT_MODES, ONEBOT_PRESETS, createOneBotDiscoveryTools } from './onebot/presets-and-local-discovery.js';
+import {
+  classifyGroupSendError,
+  createConfirmedGroupMessageRegistry,
+  normalizeGroupSendRecoveryConfig,
+  probeGroupSendRecovery,
+} from './onebot/group-send-recovery.js';
 /**
  * 通用 OneBot v11 协议适配器（零第三方私有依赖，基于 Node.js 原生模块实现 RFC 6455）
  *
@@ -1630,13 +1636,85 @@ export class OneBotClient extends EventEmitter {
     throw new Error(`OneBot 尚未连接（${modeHint}），无法调用 ${action}`);
   }
 
-  async call(action, params = {}, options = {}) {
-    const response = await this.request(action, params, options);
-    const ok = response?.status === 'ok' || response?.status === 'async' || response?.retcode === 0 || response?.retcode === 1;
-    if (!ok || (typeof response?.retcode === 'number' && response.retcode !== 0 && response.retcode !== 1)) {
-      throw new OneBotApiError(response, action);
+  // 同一代反向 WS 中也可能切换 API peer。登录回执和历史消息只对发起请求的连接有效。
+  _groupDeliveryContext() {
+    const peer = this._getActiveActionPeer();
+    const key = `${this._connectionEpoch}:${this._httpEpoch}:${peer?.peerId || ''}`;
+    if (this._groupDelivery?.key !== key) {
+      const declared = String(peer?.selfId || '').trim();
+      const verified = String(peer?.verifiedSelfId || '').trim();
+      this._groupDelivery = {
+        key, declared, selfId: declared && declared !== verified ? '' : verified,
+        registry: createConfirmedGroupMessageRegistry(), pending: [],
+      };
     }
-    return normalizeIncomingOneBotPayload(response.data);
+    return this._groupDelivery;
+  }
+
+  _recordGroupLogin(ctx, requestId, userId) {
+    if (ctx.loginRequest !== requestId || ctx !== this._groupDeliveryContext()) return;
+    const id = String(userId ?? '').trim();
+    const selfId = id && id !== '0' && (!ctx.declared || ctx.declared === id) ? id : '';
+    // 暂时查不到登录信息时使在途探测失效，只在确认换号后清除已登记的消息。
+    if (ctx.selfId && ctx.selfId !== selfId) ctx = this._groupDelivery = { ...ctx };
+    ctx.selfId = selfId;
+    if (!selfId) return;
+    ctx.registry.resetIfSelfChanged(selfId);
+    // 初次登录元数据仍在途时，正常发送的 ID 也要排除。
+    for (const [gid, mid] of ctx.pending) ctx.registry.mark(selfId, gid, mid);
+    ctx.pending.length = 0;
+  }
+
+  async call(action, params = {}, options = {}) {
+    const startedAtMs = Date.now();
+    const groupSend = action === 'send_group_msg' && params?.group_id != null;
+    const ctx = groupSend || action === 'get_login_info' ? this._groupDeliveryContext() : null;
+    // 连接初始化时分发器和元数据刷新可同时查询登录身份，迟到的旧响应不覆盖新身份。
+    const loginRequest = action === 'get_login_info' ? Symbol() : null;
+    if (loginRequest) ctx.loginRequest = loginRequest;
+    try {
+      const response = await this.request(action, params, options);
+      const ok = response?.status === 'ok' || response?.status === 'async' || response?.retcode === 0 || response?.retcode === 1;
+      if (!ok || (typeof response?.retcode === 'number' && response.retcode !== 0 && response.retcode !== 1)) {
+        throw new OneBotApiError(response, action);
+      }
+      const data = normalizeIncomingOneBotPayload(response.data);
+      if (loginRequest) this._recordGroupLogin(ctx, loginRequest, data?.user_id);
+      if (groupSend && data?.message_id != null && ctx === this._groupDeliveryContext()) {
+        if (ctx.selfId) ctx.registry.mark(ctx.selfId, params.group_id, data.message_id);
+        else {
+          ctx.pending.push([params.group_id, data.message_id]);
+          if (ctx.pending.length > 250) ctx.pending.shift();
+        }
+      }
+      return data;
+    } catch (err) {
+      if (loginRequest) this._recordGroupLogin(ctx, loginRequest, null);
+      if (groupSend && options?.skipRecovery !== true && ctx === this._groupDeliveryContext()) {
+        const kind = classifyGroupSendError(err);
+        if (kind === 'ambiguous') {
+          const recoveryCfg = normalizeGroupSendRecoveryConfig(options?.groupSendRecovery ?? this.groupSendRecovery);
+          const recovered = await probeGroupSendRecovery({
+            groupId: params.group_id,
+            sentMessage: params.message,
+            startedAtMs,
+            config: recoveryCfg,
+            registry: ctx.registry,
+            getSelfId: async () => {
+              if (!ctx.selfId) await this.getLoginInfo({ timeoutMs: 2000, skipRecovery: true });
+              return ctx === this._groupDeliveryContext() ? ctx.selfId : '';
+            },
+            fetchHistory: async ({ group_id, count, timeoutMs }) => {
+              if (ctx !== this._groupDeliveryContext()) return null;
+              const history = await this.call('get_group_msg_history', { group_id, count }, { timeoutMs, skipRecovery: true });
+              return ctx === this._groupDeliveryContext() ? history : null;
+            },
+          });
+          if (recovered && ctx === this._groupDeliveryContext()) return recovered;
+        }
+      }
+      throw err;
+    }
   }
 
   raw(action, params = {}, options = {}) {

@@ -4,6 +4,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { HUMAN_GROUP_EVENT, PUBLIC_GROUP_FACT } from './plan-group-scope.js';
 
 export function initSqliteMemorySchema(db, log = () => {}) {
   db.exec(`
@@ -173,7 +174,25 @@ export function initSqliteMemorySchema(db, log = () => {}) {
       created_at INTEGER NOT NULL,
       resolved_at INTEGER NOT NULL DEFAULT 0
     );
+    CREATE INDEX IF NOT EXISTS idx_conflicts_pending_owner
+      ON memory_conflicts(scope, owner_uid, created_at DESC, id DESC) WHERE status='pending';
+    CREATE INDEX IF NOT EXISTS idx_conflicts_pair ON memory_conflicts(left_fact_id, right_fact_id);
     CREATE INDEX IF NOT EXISTS idx_conflicts_status ON memory_conflicts(status, created_at DESC);
+
+    -- Unverified observations have no fact ID, FTS row, embedding or source quote.
+    CREATE TABLE IF NOT EXISTS memory_pending_claims (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      scope TEXT NOT NULL,
+      owner_uid TEXT NOT NULL,
+      visibility TEXT NOT NULL CHECK(visibility IN ('public','dm')),
+      fact_key TEXT NOT NULL DEFAULT '',
+      content TEXT NOT NULL,
+      claim_key TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      UNIQUE(scope, owner_uid, visibility, claim_key)
+    );
+    CREATE INDEX IF NOT EXISTS idx_claims_created ON memory_pending_claims(created_at);
 
     CREATE TABLE IF NOT EXISTS memory_embeddings (
       fact_id INTEGER PRIMARY KEY,
@@ -454,6 +473,10 @@ export function initSqliteMemorySchema(db, log = () => {}) {
       WHERE archived = 0 AND importance >= 5 AND COALESCE(no_inject, 0) = 0;
     CREATE INDEX IF NOT EXISTS idx_raw_events_scope_id ON raw_events(scope, id);
     CREATE INDEX IF NOT EXISTS idx_raw_events_group_id ON raw_events(group_id, id);
+    CREATE INDEX IF NOT EXISTS idx_plan_group_facts
+      ON memory_facts(owner_uid, updated_at DESC) WHERE ${PUBLIC_GROUP_FACT};
+    CREATE INDEX IF NOT EXISTS idx_plan_group_events
+      ON raw_events(user_id, created_at DESC, id DESC) WHERE ${HUMAN_GROUP_EVENT};
 
     CREATE VIRTUAL TABLE IF NOT EXISTS raw_events_seg_fts USING fts5(
       terms,

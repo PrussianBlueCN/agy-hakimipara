@@ -48,8 +48,9 @@ const target = resolveUpdaterTarget(savedUpdaterCfg, {
   branch: explicitBranch,
 });
 const channelLabel = target.channel === 'beta' ? `🧪 Beta 尝鲜版 (${target.branch})` : `🛡️ 正式版 (${target.branch})`;
-const managed = requiresManualMerge(CODE_ROOT);
-const targetPluginDir = managed ? CODE_ROOT : getInstalledPluginDir();
+const managedSource = requiresManualMerge(CODE_ROOT);
+const targetPluginDir = managedSource ? CODE_ROOT : getInstalledPluginDir();
+const managed = managedSource || requiresManualMerge(targetPluginDir);
 if (managed && !checkOnly) {
   console.error(CUSTOM_UPDATE_NOTICE);
   process.exit(1);

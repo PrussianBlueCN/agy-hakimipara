@@ -24,7 +24,7 @@ import {
 } from './text-and-member-heuristics.js';
 
 export function createAffectionAndProfileMethods({
-  db,
+  db, purgePrivateHeart,
   isClosed,
   getMoodState,
   getAffectionConfig,
@@ -299,11 +299,13 @@ export function createAffectionAndProfileMethods({
         db.prepareCached(`DELETE FROM memory_conflicts WHERE left_fact_id IN (${targetFacts}) OR right_fact_id IN (${targetFacts})`)
           .run(...factArgs, ...factArgs);
         db.prepareCached(`DELETE FROM memory_facts WHERE ${factWhere}`).run(...factArgs);
+        db.prepareCached(`DELETE FROM memory_pending_claims WHERE ${factWhere}`).run(...factArgs);
         db.prepareCached(`DELETE FROM member_relations WHERE scope IN (${scopeHolders}) AND (owner_uid = ? OR target_uid = ?)`).run(...compatScopes, uid, uid);
         db.prepareCached(`DELETE FROM member_affection_logs WHERE group_id = ? AND user_id = ?`).run(gid, uid);
         db.prepareCached(`DELETE FROM cat_promises WHERE owner_uid = ? AND scope IN (${scopeHolders})`).run(uid, ...compatScopes);
         db.prepareCached(`DELETE FROM cat_special_days WHERE owner_uid = ? AND scope IN (${scopeHolders})`).run(uid, ...compatScopes);
         if (privateScope) {
+          if (String(userId).trim() === uid) purgePrivateHeart?.(scopeKey);
           db.prepareCached(`DELETE FROM memory_wiki WHERE scope IN (${scopeHolders})`).run(...compatScopes);
           db.prepareCached(`DELETE FROM memory_dlq WHERE scope IN (${scopeHolders})`).run(...compatScopes);
           db.prepareCached(`DELETE FROM raw_events WHERE scope IN (${scopeHolders})`).run(...compatScopes);

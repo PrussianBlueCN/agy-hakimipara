@@ -1,4 +1,5 @@
 import { createConsoleAdminTransportsAndRolesRoutes } from './console-admin-transports-and-roles.js';
+import { normalizeHeartIcebreakerGroupIds, proactiveGroupKey } from '../bridge/config-and-token-guard.js';
 import { createSoulMarketRoutes } from './soul-market-routes.js';
 import { createSoulMarketManager } from '../soul-market.js';
 import { parseRoleFrontmatter, ROLE_FRONTMATTER_FIELD_ORDER, serializeRoleFrontmatter } from '../role-card.js';
@@ -170,6 +171,38 @@ export function resolveAllowedLocalOpenUrl(raw) {
   } catch {
     return '';
   }
+}
+
+function groupSelection(entries, allowShort = true) {
+  const keys = new Map();
+  for (const id of Array.isArray(entries) ? entries : []) {
+    const key = proactiveGroupKey(id, allowShort);
+    if (key && !keys.has(key)) keys.set(key, String(id).trim());
+  }
+  return keys;
+}
+
+function canSelectGroup(ctx, cfg, key, listed) {
+  if (!key) return false;
+  const [platform, , id] = key.split(':');
+  const blacklist = (cfg.groupAccessMode ?? cfg.accessMode) === 'blacklist';
+  if (!listed && !blacklist) return false;
+  if (typeof ctx.allowed === 'function') return ctx.allowed('group', id, cfg, platform) === true;
+  return listed && !groupSelection(cfg.deny?.groups).has(key);
+}
+
+function cancelGroupCheck(ctx, key) {
+  ctx.cancelProactiveCheckV2(key);
+  if (key.startsWith('qq:group:')) ctx.cancelProactiveCheckV2(key.slice(3));
+}
+
+function writeGroupSelection(ctx, file, selection, hearts) {
+  file.proactiveGroupIds = [...selection.values()];
+  const modes = normalizeHeartIcebreakerGroupIds([...hearts], file.proactiveGroupIds);
+  if (modes.length || Object.hasOwn(file, 'heartIcebreakerGroupIds')) file.heartIcebreakerGroupIds = modes;
+  ctx.atomicWriteJson(path.join(ctx.ROOT, 'config.json'), file);
+  ctx.cfg.proactiveGroupIds = file.proactiveGroupIds;
+  ctx.cfg.heartIcebreakerGroupIds = modes;
 }
 
 export function createConsoleAdminRoutes(ctx) {
@@ -429,57 +462,54 @@ export function createConsoleAdminRoutes(ctx) {
     if (await ctx._slangAdminHandler(req, _res, url, { readBody, sendJson })) return true;
 
     // ── 白名单可视化编辑 ──────────────────────────────────────────────────
+    if ((url.pathname === '/api/whitelist/proactive-groups' || url.pathname === '/api/whitelist')
+      && (req.headers?.['x-agent-token'] !== undefined || req.headers?.['x-agent-call'] !== undefined)) {
+      sendJson({ ok: false, error: '仅控制台可管理群准入及主动发言' }, 403);
+      return true;
+    }
     if (url.pathname === '/api/whitelist/proactive-groups' && req.method === 'GET') {
       ctx.seedContactsCacheFromDisk();
-      const rawGroups = Array.isArray(cfg.allow?.groups) ? cfg.allow.groups.map(String) : [];
-      const curSelected = Array.isArray(cfg.proactiveGroupIds) ? cfg.proactiveGroupIds.map(String) : [];
-      const groups = [...new Set(rawGroups)].map((id) => {
-        const lookupKey = /^(?:qq|wechat):group:/i.test(id) ? id : `qq:group:${id}`;
-        const meta = ctx.resolveSessionDisplayMeta(lookupKey) || ctx.resolveSessionDisplayMeta(`group:${id}`);
-        const enabled = curSelected.includes(id)
-          || (/^\d+$/.test(id) && curSelected.includes(`qq:group:${id}`))
-          || (/^qq:group:(\d+)$/i.test(id) && curSelected.includes(id.slice(9)));
-        return {
-          id,
-          name: meta?.groupName || '',
-          enabled,
-        };
-      });
+      const selected = groupSelection(cfg.proactiveGroupIds, false);
+      const hearts = new Set(normalizeHeartIcebreakerGroupIds(cfg.heartIcebreakerGroupIds, cfg.proactiveGroupIds));
+      const groups = [];
+      for (const [key, id] of groupSelection(cfg.allow?.groups)) {
+        if (!canSelectGroup(ctx, cfg, key, true)) continue;
+        const meta = ctx.resolveSessionDisplayMeta(key)
+          || (key.startsWith('qq:') && ctx.resolveSessionDisplayMeta(key.slice(3)));
+        groups.push({ id, name: meta?.groupName || '', enabled: selected.has(key), ...(hearts.has(key) ? { mode: 'heart' } : {}) });
+      }
       sendJson({ ok: true, masterEnabled: cfg.socialV2?.proactive?.enabled === true, groups });
       return true;
     }
     if (url.pathname === '/api/whitelist/proactive-groups' && req.method === 'POST') {
       const body = await readBody();
-      const id = String(body?.groupId ?? '').trim();
-      const allowGroups = Array.isArray(cfg.allow?.groups) ? cfg.allow.groups.map(String) : [];
-      const bareGid = id.replace(/^(?:qq|wechat):(?:group:)?/i, '');
-      const gPlat = /^wechat:/i.test(id) ? 'wechat' : 'qq';
-      const groupPermitted = allowGroups.includes(id) || (bareGid && typeof ctx.allowed === 'function' && ctx.allowed('group', bareGid, cfg, gPlat));
-      if (!id || !groupPermitted || typeof body?.enabled !== 'boolean') {
+      const key = proactiveGroupKey(body?.groupId, true);
+      const listed = groupSelection(cfg.allow?.groups).has(key);
+      if (!canSelectGroup(ctx, cfg, key, listed) || typeof body?.enabled !== 'boolean') {
         sendJson({ ok: false, error: '请选择当前准入列表中的群并指定开关状态' }, 400);
         return true;
       }
-      const selected = new Set(Array.isArray(cfg.proactiveGroupIds) ? cfg.proactiveGroupIds.map(String) : []);
-      if (body.enabled) selected.add(id);
-      else {
-        selected.delete(id);
-        if (/^\d+$/.test(id)) selected.delete(`qq:group:${id}`);
-        if (/^qq:group:(\d+)$/i.test(id)) selected.delete(id.slice(9));
+      const selected = groupSelection(cfg.proactiveGroupIds, false);
+      const hearts = new Set(normalizeHeartIcebreakerGroupIds(cfg.heartIcebreakerGroupIds, cfg.proactiveGroupIds));
+      const previous = !selected.has(key) ? 'off' : hearts.has(key) ? 'heart' : 'random';
+      // Old clients only send enabled. They cannot silently downgrade a heart group to random.
+      const mode = body.mode !== undefined ? body.mode : !body.enabled ? 'off' : previous === 'heart' ? 'heart' : 'random';
+      if (!['off', 'heart', 'random'].includes(mode) || (mode !== 'off') !== body.enabled
+        || (mode === 'heart' && (!key.startsWith('qq:') || !listed))) {
+        sendJson({ ok: false, error: '请选择有效的主动发言模式。人格破冰仅适用于准入列表中的 QQ 群。' }, 400);
+        return true;
       }
-      const configFile = path.join(ROOT, 'config.json');
-      const file = readConfigObject(configFile);
-      file.proactiveGroupIds = [...selected];
-      atomicWriteJson(configFile, file);
-      cfg.proactiveGroupIds = file.proactiveGroupIds;
-      const targetKeys = /^(?:qq|wechat):group:/i.test(id)
-        ? [id, ...(id.toLowerCase().startsWith('qq:group:') ? [`group:${id.slice(9)}`] : [])]
-        : [`qq:group:${id}`, `group:${id}`];
-      if (!body.enabled) {
-        for (const k of targetKeys) ctx.cancelProactiveCheckV2(k);
-      } else {
-        ctx.scheduleProactiveCheckV2(targetKeys[0]);
+      if (previous !== mode) {
+        if (body.enabled) selected.set(key, selected.get(key) ?? (/^\d+$/.test(String(body.groupId)) ? String(body.groupId) : key));
+        else selected.delete(key);
+        if (mode === 'heart') hearts.add(key);
+        else hearts.delete(key);
+        const file = readConfigObject(path.join(ROOT, 'config.json'));
+        writeGroupSelection(ctx, file, selected, hearts);
+        if (previous !== 'off') cancelGroupCheck(ctx, key);
+        if (body.enabled) ctx.scheduleProactiveCheckV2(key);
       }
-      sendJson({ ok: true, enabled: body.enabled });
+      sendJson({ ok: true, enabled: body.enabled, ...(mode === 'heart' ? { mode } : {}) });
       return true;
     }
     if (req.method === 'GET' && url.pathname === '/api/whitelist') {
@@ -576,39 +606,20 @@ export function createConsoleAdminRoutes(ctx) {
       file.accessMode = accessMode;
       file.groupAccessMode = groupAccessMode;
       file.privateAccessMode = privateAccessMode;
-      const allowedGroups = new Set(allow.groups.map(String));
-      const isProactiveGroupAllowed = (id) => {
-        if (groupAccessMode === 'blacklist' && typeof ctx.allowed === 'function') {
-          const bare = String(id || '').replace(/^(?:qq|wechat):(?:group:)?/i, '');
-          const plat = /^wechat:/i.test(String(id || '')) ? 'wechat' : 'qq';
-          return Boolean(bare && ctx.allowed('group', bare, nextAccessCfg, plat));
-        }
-        if (allowedGroups.has(id)) return true;
-        if (/^\d+$/.test(id)) return allowedGroups.has(`qq:group:${id}`) || allowedGroups.has(`qq:${id}`);
-        const mq = /^qq:(?:group:)?(\d+)$/i.exec(id);
-        if (mq) return allowedGroups.has(mq[1]) || allowedGroups.has(`qq:group:${mq[1]}`) || allowedGroups.has(`qq:${mq[1]}`);
-        const mw = /^wechat:(?:group:)?(\d+)$/i.exec(id);
-        if (mw) return allowedGroups.has(`wechat:group:${mw[1]}`) || allowedGroups.has(`wechat:${mw[1]}`);
-        return false;
-      };
-      const curProactive = Array.isArray(cfg.proactiveGroupIds) ? cfg.proactiveGroupIds.map(String) : [];
-      const removed = curProactive.filter((id) => !isProactiveGroupAllowed(id));
-      if (removed.length) {
-        file.proactiveGroupIds = curProactive.filter((id) => isProactiveGroupAllowed(id));
-      }
-      atomicWriteJson(configFile, file);
-      if (removed.length) {
-        cfg.proactiveGroupIds = file.proactiveGroupIds;
-        for (const id of removed) {
-          if (/^(?:qq|wechat):group:/i.test(id)) {
-            ctx.cancelProactiveCheckV2(id);
-            if (id.toLowerCase().startsWith('qq:group:')) ctx.cancelProactiveCheckV2(`group:${id.slice(9)}`);
-          } else {
-            ctx.cancelProactiveCheckV2(`qq:group:${id}`);
-            ctx.cancelProactiveCheckV2(`group:${id}`);
-          }
+      const allowedGroups = groupSelection(allow.groups);
+      const selected = groupSelection(cfg.proactiveGroupIds, false);
+      const hearts = new Set(normalizeHeartIcebreakerGroupIds(cfg.heartIcebreakerGroupIds, cfg.proactiveGroupIds));
+      const removed = [];
+      for (const key of selected.keys()) {
+        // A removed heart group must not become a random one, even after a switch to blacklist mode.
+        const listed = allowedGroups.has(key);
+        if ((!listed && hearts.has(key)) || !canSelectGroup(ctx, nextAccessCfg, key, listed)) {
+          selected.delete(key);
+          removed.push(key);
         }
       }
+      writeGroupSelection(ctx, file, selected, hearts);
+      for (const key of removed) cancelGroupCheck(ctx, key);
       cfg.allow = { private: allow.private, groups: allow.groups };
       cfg.deny = { private: deny.private, groups: deny.groups };
       cfg.ownerQQ = ownerQQ;

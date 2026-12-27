@@ -1,13 +1,15 @@
 import { createRecallScope } from './memory/recall-scope.js';
 import { createLexicalRecall } from './memory/lexical-recall.js';
-import { createGrowthStore } from './memory/growth-store.js';
+import { createUnifiedHeart } from './memory/unified-heart.js';
 import { createEmbeddingSyncMethods } from './memory/embedding-sync.js';
 import { createPromptInjectionMethods } from './memory/prompt-injection.js';
 import { safeParseJsonArray, safeParseJsonObj } from './memory/profile-json.js';
 import { createAffectionSync } from './memory/affection-sync.js';
 import { createVectorRecall } from './memory/vector-recall.js';
 import { memoryTextDigest } from './memory/erasure-guards.js';
-import { createPersonalityGrowth } from './memory/personality-growth.js';
+import { classifyMemoryConfidence } from './memory/memory-v3-intelligence.js';
+import { checkPendingClaim, clearPendingClaims, hasPendingClaim, prunePendingClaims } from './memory/pending-claims.js';
+import { runSqliteMaintenance } from './runtime-stability.js';
 import { createRecallExplainerMethod } from './memory/recall-explainer.js';
 import { blocksHabitCandidate, createSleepConsolidationMethods, HABIT_CORRECTION_CUE, shortHabitEnding } from './memory/sleep-consolidation.js';
 import { createAffectionAndProfileMethods } from './memory/affection-and-profiles.js';
@@ -16,6 +18,15 @@ import { createBackupAndRunStartupMigrations, initSqliteMemorySchema } from './m
 import { createWikiDlqAndRelationMethods } from './memory/wiki-dlq-and-relations.js';
 import { createRoleBondDiaryMethods } from './memory/role-bond-diary.js';
 import { appendLinkedGroupInjections } from './memory/linked-groups.js';
+import {
+  buildClusterWhereSql,
+  createDeleteEpochTracker,
+  createIdentityLinkHelpers,
+  formatProfileScope,
+  isNumericUserUid,
+  isPrivateProfileGroupId,
+  isWechatGroupId,
+} from './memory/sqlite-identity-and-epochs.js';
 /**
  * SQLite 分层长期记忆 + 群友立体画像 + 夜间 Sleep 离线整理 (src/memory-sqlite.js)
  *
@@ -175,110 +186,19 @@ export function createSqliteMemoryEngine({
       return '';
     }
   }
-  function isNumericUserUid(uid) {
-    const s = String(uid || '').trim();
-    return /^\d+$/.test(s) && s !== '0';
-  }
-  function isWechatGroupId(gid) {
-    return String(gid || '').trim().toLowerCase().startsWith('wechat:');
-  }
-  function isPrivateProfileGroupId(gid) {
-    return gid === 'private' || gid === 'wechat:private';
-  }
-  function formatProfileScope(gid, uid) {
-    if (gid === 'wechat:private') return `wechat:private:${uid}`;
-    if (gid === 'private') return `private:${uid}`;
-    if (isWechatGroupId(gid)) return `wechat:group:${String(gid).slice('wechat:'.length)}`;
-    return `group:${gid}`;
-  }
-  function resolveActiveIdentityLinks() {
-    const ownerQq = resolveOwnerQq();
-    const ownerWx = resolveOwnerWechatId();
-    const out = [];
-    const usedQq = new Set();
-    const usedWx = new Set();
-    if (ownerQq && ownerWx) {
-      out.push({ id: '__owner__', label: '主人', qq: ownerQq, wechat: ownerWx, isOwner: true });
-      usedQq.add(ownerQq);
-      usedWx.add(ownerWx);
-    }
-    let rawList = [];
-    try {
-      const v = typeof getIdentityLinks === 'function' ? getIdentityLinks() : getIdentityLinks;
-      if (Array.isArray(v)) rawList = v;
-    } catch {}
-    for (const item of rawList) {
-      if (!item || typeof item !== 'object' || item.enabled === false) continue;
-      const qq = String(item.qq ?? '').trim().replace(/^qq:(?:private:)?/i, '').replace(/\D/g, '');
-      const wx = String(item.wechatResolved ?? item.wechat ?? '').trim().replace(/^wechat:(?:private:)?/i, '').replace(/\D/g, '');
-      if (!isNumericUserUid(qq) || !isNumericUserUid(wx)) continue;
-      if (!item.isOwner && ((ownerQq && qq === ownerQq) || (ownerWx && wx === ownerWx))) continue;
-      if (usedQq.has(qq) || usedWx.has(wx)) continue;
-      usedQq.add(qq);
-      usedWx.add(wx);
-      out.push({
-        id: String(item.id || `link_${qq}_${wx}`).slice(0, 64),
-        label: sanitizeDisplayName(String(item.label || ''), 32),
-        qq,
-        wechat: wx,
-        isOwner: Boolean(item.isOwner),
-      });
-    }
-    return out;
-  }
-  function findIdentityLink(uid, isWechat = false) {
-    const clean = String(uid || '').trim();
-    if (!isNumericUserUid(clean)) return null;
-    const links = resolveActiveIdentityLinks();
-    return links.find((l) => (isWechat ? l.wechat === clean : l.qq === clean)) || null;
-  }
-  function getIdentityCluster(uid, isWechat = false) {
-    const clean = String(uid || '').trim();
-    const wcFlag = isWechat ? 1 : 0;
-    if (!clean) return { members: [], link: null };
-    const link = findIdentityLink(clean, isWechat);
-    const members = [{ uid: clean, wcFlag }];
-    if (link) {
-      const peerUid = isWechat ? link.qq : link.wechat;
-      const peerWcFlag = isWechat ? 0 : 1;
-      if (peerUid && !(peerUid === clean && peerWcFlag === wcFlag)) {
-        members.push({ uid: peerUid, wcFlag: peerWcFlag });
-      }
-    }
-    return { members, link };
-  }
-  function buildClusterWhereSql(members, uidCol = 'user_id', gidCol = 'group_id') {
-    if (!Array.isArray(members) || !members.length) return { sql: '1 = 0', args: [] };
-    const clauses = [];
-    const args = [];
-    for (const m of members) {
-      clauses.push(
-        m.wcFlag === 1
-          ? `(${uidCol} = ? AND LOWER(${gidCol}) LIKE 'wechat:%')`
-          : `(${uidCol} = ? AND LOWER(${gidCol}) NOT LIKE 'wechat:%')`,
-      );
-      args.push(m.uid);
-    }
-    return { sql: clauses.length === 1 ? clauses[0] : `(${clauses.join(' OR ')})`, args };
-  }
-  function isMergedOwner(uid, isWechat = false) {
-    if (affCfg.mergeOwnerAffection === false) return false;
-    const clean = String(uid || '').trim();
-    if (!clean) return false;
-    if (isWechat) {
-      const ownerWx = resolveOwnerWechatId();
-      return Boolean(ownerWx && clean === ownerWx);
-    }
-    const ownerQq = resolveOwnerQq();
-    return Boolean(ownerQq && clean === ownerQq);
-  }
-  function isMergedUser(uid, isWechat = false) {
-    const clean = String(uid || '').trim();
-    if (!isNumericUserUid(clean)) return false;
-    if (affCfg.mergeAllUserAffection !== false) return true;
-    if (isMergedOwner(clean, isWechat)) return true;
-    return Boolean(findIdentityLink(clean, isWechat));
-  }
+  const {
+    resolveActiveIdentityLinks,
+    findIdentityLink,
+    getIdentityCluster,
+    isMergedOwner,
+    isMergedUser,
+  } = createIdentityLinkHelpers({
+    resolveOwnerQq,
+    resolveOwnerWechatId,
+    getIdentityLinks,
+    sanitizeDisplayName,
+    getAffCfg: () => affCfg,
+  });
   function getAffectionConfig() {
     return { ...affCfg };
   }
@@ -624,7 +544,11 @@ export function createSqliteMemoryEngine({
     resolveOwnerWechatId: () => roleBondOwner(getOwnerWechatId, /^wechat:(?:private:)?/i),
     sanitizeDisplayName,
   });
-  const growth = createPersonalityGrowth({ store: createGrowthStore(db), getGrowthMood, resolveOwnerQq, resolveOwnerWechatId, writeAudit, isClosed: () => closed });
+  const { growth, purgePrivateHeart } = createUnifiedHeart({
+    db, stateDir, log, getGrowthMood, writeAudit, isClosed: () => closed,
+    resolveOwnerQq: () => String(roleBondOwner(getOwnerQq, /^qq:(?:private:)?/i) ?? ''),
+    resolveOwnerWechatId: () => String(roleBondOwner(getOwnerWechatId, /^wechat:(?:private:)?/i) ?? ''),
+  });
   function recordEvent({
     scope = '',
     groupId = '',
@@ -633,7 +557,8 @@ export function createSqliteMemoryEngine({
     text = '',
     isSelf = false,
     isDirectToBot = false,
-    habitEvidence = false,
+    habitEvidence,
+    heartShare = false,
     ts = Date.now(),
   } = {}) {
     if (closed) return;
@@ -654,9 +579,13 @@ export function createSqliteMemoryEngine({
       : String(scope || (rawGid ? (isWc ? `wechat:group:${rawGid}` : `group:${rawGid}`) : (uid ? (isWc ? `wechat:private:${uid}` : `private:${uid}`) : 'global')));
     const profileGid = rawGid ? (isWc ? `wechat:${rawGid}` : rawGid) : (pm ? (isWc ? 'wechat:private' : 'private') : '');
     try {
-      const directEvidence = !isSelf && habitEvidence === true && /^\d{1,24}$/.test(uid);
+      const directEvidence = !isSelf && habitEvidence === true && /^[1-9]\d{0,23}$/.test(uid)
+        && String(userId).trim() === uid;
       const evRes = stmtInsertEvent.run(sc, profileGid, uid, cleanName, cleanText, isSelf ? 1 : 0, now, directEvidence ? 1 : 0);
       upsertRawEventSegFts(evRes.lastInsertRowid, cleanName, cleanText);
+      // Retain the cat's words in this conversation only. A shared idea cannot
+      // assert a global persona fact, create a promise or close anyone's task.
+      if (isSelf && heartShare === true) return;
       if (directEvidence && (gm || pm)) {
         try { growth.observe(sc, uid, cleanText, now); }
         catch { log('[memory] 成长记录失败，继续处理普通记忆'); }
@@ -697,7 +626,7 @@ export function createSqliteMemoryEngine({
         recordSelfFactsFromReply(cleanText, { scope: 'global', nowMs: now });
         if (hasPromiseCompletionCue(cleanText)) {
           const botOpenList = listPromises({ scope: sc, ownerUid: peerUidForSelf, status: 'open', limit: 15 });
-          for (const pid of matchCompletedPromises(cleanText, botOpenList, { includeBot: true })) {
+          for (const pid of matchCompletedPromises(cleanText, botOpenList.filter(p => p.actor === 'bot'), { includeBot: true })) {
             completePromise(pid, { nowMs: now });
           }
         }
@@ -709,7 +638,10 @@ export function createSqliteMemoryEngine({
         if (isDesktopPet || isPrivateMemoryScope(sc) || isDirectToBot) {
           noteRoleBondTurn({ scope: sc, userId, peerName: cleanName, nowMs: now });
         }
-        if (hasPromiseCompletionCue(cleanText)) {
+        // Live QQ messages explicitly flag quoted, forwarded or synthetic
+        // content. Older plain-text callers omit the flag.
+        const ownText = !pm || (habitEvidence !== false && uid === pm[1] && String(userId).trim() === uid);
+        if (ownText && hasPromiseCompletionCue(cleanText)) {
           const openList = listPromises({ scope: sc, ownerUid: uid, status: 'open', limit: 15 });
           if (openList.length > 0) {
             for (const pid of matchCompletedPromises(cleanText, openList)) {
@@ -717,7 +649,7 @@ export function createSqliteMemoryEngine({
             }
           }
         }
-        const ownerPromises = extractPromisesFromText(cleanText, { isSelf: false, nowMs: now });
+        const ownerPromises = ownText ? extractPromisesFromText(cleanText, { isSelf: false, nowMs: now }) : [];
         for (const opItem of ownerPromises) {
           addPromise({ scope: sc, ownerUid: uid, actor: 'owner', content: opItem.content, sourceQuote: opItem.sourceQuote, dueAt: opItem.dueAt, nowMs: now });
         }
@@ -947,6 +879,7 @@ export function createSqliteMemoryEngine({
     nowMs = Date.now(),
     source = '',
     autoSupersede = undefined,
+    isDirectSelfReport = undefined,
   } = {}) {
     if (closed) return { ok: false, reason: 'closed' };
     const clean = String(content ?? '').trim();
@@ -975,6 +908,10 @@ export function createSqliteMemoryEngine({
     const cleanIntrinsic = Math.min(5, Math.max(imp, Math.round(Number(intrinsicWeight) || imp)));
     const cleanHooks = buildFactHooks(clean, hooks);
     const cleanQuote = String(quote || '').trim().slice(0, 120);
+    const confEval = classifyMemoryConfidence(clean, quote, { isDirectSelfReport });
+    const candidate = {
+      scope: sc, owner_uid: cleanOwner, visibility: vis, no_inject: noInj, fact_key: cleanKey, content: clean,
+    };
     const cleanValence = (valence !== undefined && Number.isFinite(Number(valence)))
       ? Math.max(-1, Math.min(1, Number(valence)))
       : inferFactValence(clean);
@@ -986,7 +923,18 @@ export function createSqliteMemoryEngine({
           WHERE scope IN (${compatScopes.map(() => '?').join(', ')}) AND archived = 0
           ORDER BY updated_at DESC LIMIT 150
         `).all(...compatScopes);
+    if (cleanKey && confEval.level === 'joke') {
+      const hasSameKeyConfirmed = existingRows.some((r) => String(r.fact_key || '') === cleanKey
+        && r.owner_uid === cleanOwner && r.visibility === vis && Number(r.superseded_by || 0) === 0);
+      if (hasSameKeyConfirmed) {
+        return { ok: false, reason: 'joke_cannot_override_confirmed' };
+      }
+    }
     const activeOwnerQq = resolveOwnerQq();
+    const review = checkPendingClaim(db, candidate, {
+      scopes: compatScopes, source, kind: cleanKind, level: confEval.level, isDirectSelfReport, nowMs, ownerQq: activeOwnerQq, ownerUid,
+    });
+    if (review) return review;
     const activeOwnerWx = resolveOwnerWechatId();
     const seedOwner = activeOwnerQq || activeOwnerWx;
     let firstEraFlag = 0;
@@ -1011,6 +959,11 @@ export function createSqliteMemoryEngine({
         stmtBumpFact.run(imp, cleanIntrinsic, noInj, firstEraFlag, cleanHooks, cleanHooks, cleanQuote, cleanQuote, nowMs, row.id);
         if (!row.hooks && cleanHooks) {
           upsertMemoryFactSegFts(row.id, row.content, row.fact_key || '', cleanHooks);
+        }
+        if (noInj || confEval.level === 'confirmed') {
+          // 只在本人原样重申时补用已有键，不从模糊匹配或模型归纳猜测属性。
+          const exact = !cleanKey && row.content === clean && (isDirectSelfReport === true || noInj);
+          clearPendingClaims(db, exact ? row : candidate);
         }
         return {
           ok: true,
@@ -1086,6 +1039,7 @@ export function createSqliteMemoryEngine({
       visibility: vis,
       content: clean,
     }, remainingForConflict, nowMs);
+    if (noInj || confEval.level === 'confirmed') clearPendingClaims(db, candidate);
     writeAudit('add', 'fact', sc, String(newId), `${vis === 'dm' ? '[私聊]' : ''}[${cleanCat}] ${clean.slice(0, 80)}`, nowMs);
     return {
       ok: true,
@@ -1150,6 +1104,10 @@ export function createSqliteMemoryEngine({
           visibility = ?, no_inject = ?, hooks = ?, quote = ?, valence = ?, updated_at = ?
       WHERE id = ?
     `).run(nextContent, nextCat, nextKind, nextImp, nextIntrinsic, nextKey, nextDate, nextVis, nextNoInject, nextHooks, nextQuote, nextValence, nowMs, numId);
+    if (nextNoInject || nextVis !== cur.visibility || nextContent !== cur.content || nextKey !== cur.fact_key) {
+      clearPendingClaims(db, cur);
+      clearPendingClaims(db, { ...cur, visibility: nextVis, fact_key: nextKey, content: nextContent });
+    }
     if (nextContent !== cur.content || nextKey !== (cur.fact_key || '') || nextHooks !== (cur.hooks || '')) {
       upsertMemoryFactSegFts(numId, nextContent, nextKey, nextHooks);
       if (nextContent !== cur.content) {
@@ -1256,9 +1214,12 @@ export function createSqliteMemoryEngine({
     if (closed) return false;
     const numId = Number(id);
     if (!Number.isSafeInteger(numId) || numId <= 0) return false;
-    const cur = db.prepareCached(`SELECT scope, content FROM memory_facts WHERE id = ?`).get(numId);
+    const cur = db.prepareCached(`SELECT scope, owner_uid, visibility, fact_key, content FROM memory_facts WHERE id = ?`).get(numId);
     const res = db.prepareCached(`UPDATE memory_facts SET archived = 1, topic_approved = 0, ending_approved = 0, updated_at = ? WHERE id = ? AND archived = 0`).run(nowMs, numId);
-    if (res.changes > 0 && cur) writeAudit('archive', 'fact', cur.scope, String(numId), cur.content.slice(0, 80), nowMs);
+    if (res.changes > 0 && cur) {
+      clearPendingClaims(db, cur);
+      writeAudit('archive', 'fact', cur.scope, String(numId), cur.content.slice(0, 80), nowMs);
+    }
     return res.changes > 0;
   }
   function restoreFact(id, nowMs = Date.now()) {
@@ -1316,17 +1277,19 @@ export function createSqliteMemoryEngine({
     if (closed) return false;
     const numId = Number(id);
     if (!Number.isSafeInteger(numId) || numId <= 0) return false;
-    const cur = db.prepareCached(`SELECT scope, owner_uid, visibility, content FROM memory_facts WHERE id=?`).get(numId);
+    const cur = db.prepareCached(`SELECT scope, owner_uid, visibility, fact_key, content FROM memory_facts WHERE id=?`).get(numId);
     if (!cur) return false;
     db.exec('SAVEPOINT erase_fact');
     try {
       const digest = memoryTextDigest(cur.content);
       if (digest) db.prepareCached(`INSERT OR IGNORE INTO memory_fact_erasure(scope,owner_uid,visibility,digest) VALUES(?,?,?,?)`).run(cur.scope, cur.owner_uid, cur.visibility, digest);
+      clearPendingClaims(db, cur, true);
       const res = stmtDeleteFact.run(numId);
       db.prepareCached(`DELETE FROM memory_embeddings WHERE fact_id=?`).run(numId);
       db.prepareCached(`DELETE FROM memory_conflicts WHERE left_fact_id=? OR right_fact_id=?`).run(numId,numId);
       if (res.changes > 0) writeAudit('delete', 'fact', cur.scope, String(numId), '已永久删除事实');
       db.exec('RELEASE erase_fact');
+      if (res.changes > 0) vectorRecall.invalidate(numId);
       return res.changes > 0;
     } catch (err) {
       db.exec('ROLLBACK TO erase_fact; RELEASE erase_fact');
@@ -1342,52 +1305,12 @@ export function createSqliteMemoryEngine({
     isClosed: () => closed,
     invalidateVector: (fid) => vectorRecall.invalidate(fid),
   });
-  let profileDeleteSeq = 0;
-  const profileDeleteEpoch = new Map();
-  const profileDeleteEpochPins = new Map();
-  function normalizeDeleteEpochKey(groupId = '', userId = '') {
-    const gid = normalizeProfileGroupId(groupId);
-    const rawUid = String(userId || '').trim();
-    const digitUid = rawUid.replace(/\D/g, '');
-    const uid = rawUid.startsWith('name:') ? rawUid : (digitUid || rawUid);
-    return (gid && uid) ? `${gid}:${uid}` : '';
-  }
-  function evictUnpinnedDeleteEpochs() {
-    if (profileDeleteEpoch.size <= 1000) return;
-    for (const k of profileDeleteEpoch.keys()) {
-      if (profileDeleteEpoch.size <= 1000) break;
-      if ((profileDeleteEpochPins.get(k) || 0) > 0) continue;
-      profileDeleteEpoch.delete(k);
-    }
-  }
-  function pinProfileDeleteEpoch(groupId = '', userId = '') {
-    const key = normalizeDeleteEpochKey(groupId, userId);
-    if (!key) return 0;
-    profileDeleteEpochPins.set(key, (profileDeleteEpochPins.get(key) || 0) + 1);
-    if (!profileDeleteEpoch.has(key)) profileDeleteEpoch.set(key, 0);
-    return profileDeleteEpoch.get(key) || 0;
-  }
-  function unpinProfileDeleteEpoch(groupId = '', userId = '') {
-    const key = normalizeDeleteEpochKey(groupId, userId);
-    if (!key) return;
-    const next = (profileDeleteEpochPins.get(key) || 0) - 1;
-    if (next > 0) profileDeleteEpochPins.set(key, next);
-    else profileDeleteEpochPins.delete(key);
-    evictUnpinnedDeleteEpochs();
-  }
-  function markProfileDeleted(groupId = '', userId = '') {
-    const key = normalizeDeleteEpochKey(groupId, userId);
-    if (!key) return 0;
-    profileDeleteSeq += 1;
-    profileDeleteEpoch.delete(key);
-    profileDeleteEpoch.set(key, profileDeleteSeq);
-    evictUnpinnedDeleteEpochs();
-    return profileDeleteSeq;
-  }
-  function getProfileDeleteEpoch(groupId = '', userId = '') {
-    const key = normalizeDeleteEpochKey(groupId, userId);
-    return key ? (profileDeleteEpoch.get(key) || 0) : 0;
-  }
+  const {
+    pinProfileDeleteEpoch,
+    unpinProfileDeleteEpoch,
+    markProfileDeleted,
+    getProfileDeleteEpoch,
+  } = createDeleteEpochTracker(normalizeProfileGroupId);
 
   const {
     upsertProfile,
@@ -1402,7 +1325,7 @@ export function createSqliteMemoryEngine({
     applyAffectionDelta,
     getAffectionOverview,
   } = createAffectionAndProfileMethods({
-    db,
+    db, purgePrivateHeart,
     isClosed: () => closed,
     getMoodState,
     getAffectionConfig,
@@ -1468,7 +1391,7 @@ export function createSqliteMemoryEngine({
     }
   }
 
-  const { recallHybrid, stopHistoryScan } = createHybridRecall({
+  const { recallHybrid, stopHistoryScan, getRecallRevision } = createHybridRecall({
     db, dbPath, recall, vectorRecall, isPrivateMemoryScope, buildOwnerInteropPlan, getFactBm25DocKey, metrics,
     isClosed: () => closed,
   });
@@ -1668,7 +1591,7 @@ export function createSqliteMemoryEngine({
 
   function close() {
     if (closed) return;
-    flushTraces();
+    flushTraces({ closing: true });
     closed = true;
     stopHistoryScan();
     vectorRecall.clear();
@@ -1723,6 +1646,16 @@ export function createSqliteMemoryEngine({
     reviewPrivateHabit,
     recordTopicSent,
     setTopicApproval,
+    hasPendingClaim({ scope, ownerUid = '', content, factKey, nowMs = Date.now() } = {}) {
+      if (closed || (typeof ownerUid !== 'string' && !Number.isSafeInteger(ownerUid))) return false;
+      const sc = String(scope || '').trim();
+      const dm = /^(?:(?:qq|wechat):)?private:(\d+)$/.exec(sc);
+      return hasPendingClaim(db, {
+        scope: sc, owner_uid: String(ownerUid || dm?.[1] || '').trim(),
+        visibility: dm || sc === 'desktop:pet' ? 'dm' : 'public',
+        content, fact_key: String(factKey || '').trim().slice(0, 48),
+      }, nowMs);
+    },
     addFact,
     updateFact,
     archiveFact,
@@ -1779,6 +1712,12 @@ export function createSqliteMemoryEngine({
     listWatermarks,
     runSleepConsolidation,
     runSleepConsolidationAsync,
+    getRecallRevision,
+    runMaintenance() {
+      if (closed) return { ok: false, integrityOk: false, error: 'closed' };
+      prunePendingClaims(db);
+      return runSqliteMaintenance(db);
+    },
     enqueueDlq,
     listDlq,
     getDlqStats,

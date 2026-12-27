@@ -1,3 +1,4 @@
+import { createMemoryAndLoopMonitor, buildSanitizedDiagnosticBundle, createStabilityMaintenanceScheduler } from '../runtime-stability.js';
 import { getSoftErrorSnapshot } from '../runtime-error-telemetry.js';
 /**
  * 用量分析（Token / Prompt Audit）、环境体检 Doctor 与系统版本热更新 HTTP 路由模块 (src/routes/usage-and-system.js)
@@ -255,6 +256,41 @@ export function createUsageAndSystemRoutes(ctx) {
           onebotConnected: typeof isOnebotConnected === 'function' ? Boolean(isOnebotConnected()) : null,
         });
         sendJson(report);
+        return true;
+      }
+      if (req.method === 'GET' && url.pathname === '/api/system/stability-diagnostics') {
+        const stability = ctx.stability;
+        const monitor = stability?.memoryMonitor ?? createMemoryAndLoopMonitor();
+        const scheduler = stability?.scheduler ?? createStabilityMaintenanceScheduler({ sqliteMemory, log });
+        const readStats = fn => {
+          try { return fn() ?? null; } catch { return null; }
+        };
+        let memoryHealth, sqliteHealth;
+        try {
+          memoryHealth = readStats(() => {
+            monitor.sampleNow();
+            return monitor.getHealthSummary();
+          });
+          sqliteHealth = readStats(() => url.searchParams.get('maintain') === '1'
+            ? scheduler.runMaintenanceNow() : scheduler.getLastMaintenance());
+        } finally {
+          // 仅释放本次请求创建的资源，常驻实例由 bridge 统一关闭。
+          if (!stability?.scheduler) scheduler.stop();
+          if (!stability?.memoryMonitor) monitor.stop();
+        }
+        // 只读取当前实例已完成的启动审计，打开诊断时不重新处理提醒或任务。
+        const errors = getSoftErrorSnapshot();
+        const diagnostics = buildSanitizedDiagnosticBundle({
+          version: readStats(() => getLocalVersionInfo?.()?.version),
+          memoryHealth, sqliteHealth,
+          queueStats: readStats(() => runtimeDb?.getQueueStats?.() ?? ctx.slowWorkerPool?.stats?.()),
+          pluginStats: readStats(() => ctx.extensionManager?.getStats?.() ?? ctx.extensionManager?.getDiagnostics?.()),
+          silenceJudgeStats: readStats(() => silenceJudge?.getStats?.()),
+          startupRecovery: readStats(() => stability?.startupRecovery),
+          recentErrors: errors.recent,
+          softErrorCount: errors.totalCount,
+        });
+        sendJson({ ok: true, diagnostics });
         return true;
       }
       if (req.method === 'GET' && url.pathname === '/api/system/runtime-queue') {

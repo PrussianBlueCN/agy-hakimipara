@@ -1,7 +1,8 @@
 import { createIncomingExtensions } from './incoming-extensions.js';
-import { allowsDirectAt, evaluateSilence } from './wake-policy.js';
+import { planIncomingWake } from './wake-policy.js';
 import { createPriorityCommands } from './priority-commands.js';
-import { createMessageIntake } from './message-intake.js';
+import { createMessageIntake, cancelPendingRowsByCorrection } from './message-intake.js';
+import { createBotLoopGuard } from '../group-intelligence.js';
 import { createIncomingPreprocess, hasOnlyTextSegments } from './incoming-preprocess.js';
 import { createAdminLegacyAndPokeHandlers, isBuiltinAdminSlashCommand } from './admin-legacy-and-poke.js';
 import { noteSimpleQuestion } from './simple-question-budget.js';
@@ -13,11 +14,10 @@ import path from 'node:path';
 import { observeSmartChimeIncoming } from '../group-enhancements.js';
 import { truncateText, truncateTextTail } from '../md-to-plain.js';
 import { isPrivateSessionKey } from '../platform-key.js';
+import { handleBuiltinCommands, matchesIncomingSender } from './incoming-builtin-commands.js';
+import { markPokeText } from './qq-poke-context.js';
 import { createTabletopStage } from './incoming-tabletop.js';
-import {
-  handleGlobalHelpCommand,
-  rewriteUnifiedSlashForBuiltin,
-} from '../command-hub.js';
+import { rewriteUnifiedSlashForBuiltin } from '../command-hub.js';
 import {
   buildFactCheckDirective,
   detectFactCheckTrigger,
@@ -107,6 +107,7 @@ function videoLinkContext(qqVideo, quoted, quotedText, textContent) {
 }
 
 export function createIncomingCommandAndChatHandler({
+  botLoopGuard = createBotLoopGuard(),
   sessionRegistry = null,
   ROOT,
   STATE_DIR = '',
@@ -446,6 +447,7 @@ export function createIncomingCommandAndChatHandler({
       quotedMetaList = [],
       quoteTargetIsSelf,
       quotedMessageId = null,
+      replyTargetUserId = '',
       isOwner,
       roleState,
       resolvedAtNames = null,
@@ -456,31 +458,13 @@ export function createIncomingCommandAndChatHandler({
       if (sid && /^[1-9]\d{4,12}$/.test(sid)) void warmSelfGroupCard(key, sid).catch(() => {});
     }
 
-    if (await handlePriorityCommands({ kind, id, event, cfg, prep })) return;
+    if (await handlePriorityCommands({ kind, id, event, cfg, prep }) || ticket.recalled) return;
 
-    const globalHelpRes = handleGlobalHelpCommand(plainContent, { cfg, extensionManager, kind, sessionKey: key, isOwner });
-    if (globalHelpRes?.handled) {
-      if (globalHelpRes.reply) {
-        const remoteHint = incomingChannel === 'qq' && /^\/help(?:\s+简版)?$/i.test(plainContent.trim())
-          && remoteTaskRunner?.isAuthorizedAdmin?.({ userId: event.user_id, channel: 'qq', cfg });
-        await sendToQQ(key, globalHelpRes.reply + (remoteHint ? '\n/agyhelp  远程派活指令速查' : ''));
-      }
-      appendActivity?.(`${key} [help] 0-Token 全局命令总览：${plainContent.slice(0, 40)}`);
-      return;
-    }
-
-    if (/^\/成长(?:\s|$)/u.test(plainContent)) {
-      if (!isOwner || ownerContext?.isTargetKey?.(key) || !['private', 'group'].includes(kind)) return;
-      if (kind === 'group' && (!Array.isArray(event.message) || !event.message.length ||
-          !event.message.every(seg => seg?.type === 'text') ||
-          event.message.map(seg => seg.data?.text).join('').trim() !== plainContent.trim())) return;
-      const [, action, item] = plainContent.trim().split(/\s+/);
-      const disabled = cfg.socialV2?.memoryV2?.enabled === false;
-      const reply = disabled && !['暂停','断开','清空'].includes(action)
-        ? '请先开启长期记忆。' : sqliteMemory?.growth?.command(key, action, item);
-      await sendToQQ(key, reply || '成长模块暂不可用。');
-      return;
-    }
+    if (plainContent.trimStart().startsWith('/') && await handleBuiltinCommands({
+      plainContent, cfg, extensionManager, kind, id, key, isOwner, event, ownerContext,
+      sqliteMemory, sendToQQ, appendActivity, incomingChannel, remoteTaskRunner, receivedAt,
+      ticket, isSessionAllowedInCurrentMode,
+    })) return;
     const idiomCfgEarly = normalizeIdiomAnalyzerConfig(cfg.socialV2?.idiomAnalyzer ?? {});
     if (idiomCfgEarly.enabled) {
       const idiomAdmin = parseIdiomAdminCommand({
@@ -597,17 +581,25 @@ export function createIncomingCommandAndChatHandler({
       const allForwardIds = [...new Set([...extractForwardIds(event.message ?? []), ...quotedForwardIds])];
       // Only actual incoming text segments qualify; quoted, forwarded, media and
       // synthetic/system messages remain usable as chat history, not habit proof.
-      const habitEvidence = event.user_id != null
-        && event.self_id != null && String(event.user_id) !== String(event.self_id)
-        && hasOnlyTextSegments(event.message)
+      const habitEvidence = event.self_id != null && hasOnlyTextSegments(event.message)
+        && matchesIncomingSender(kind, id, event, prep)
         && !mediaList.length && !allForwardIds.length
         && event.message.map((seg) => seg.data.text).join('').trim() === String(plainContent || '').trim();
-      const incoming = appendSocialV2Message(key, sender, textContent, plainContent, quoteTargetIsSelf, isOwner, event.message_id ?? event.msg_id ?? null, mediaList, event.user_id ?? null, allForwardIds, receivedAt, habitEvidence, quotedMessageId, explicitAtSelfForBot ? { atSelf: true } : null);
+      const iceHumanReply = kind === 'group' && incomingChannel === 'qq' && quoteTargetIsSelf && quotedMessageId
+        && event.self_id != null && matchesIncomingSender(kind, id, event, prep) && !mediaList.length && !allForwardIds.length;
+      const incoming = appendSocialV2Message(key, sender, textContent, plainContent, quoteTargetIsSelf, isOwner, event.message_id ?? event.msg_id ?? null, mediaList, event.user_id ?? null, allForwardIds, receivedAt, habitEvidence, quotedMessageId, { atSelf: !!explicitAtSelfForBot, iceHumanReply: !!iceHumanReply });
       if (incoming && typeof incoming === 'object' && qqVideo) {
         Object.defineProperty(incoming, 'videoRequestText', { value: qqVideo.text });
         Object.defineProperty(incoming, 'videoRequestTargets', { value: qqVideo.targets });
         if (qqVideo.atOther) Object.defineProperty(incoming, 'atOther', { value: true });
         if (qqVideo.videoAtQuotedAuthorOnly) Object.defineProperty(incoming, 'videoAtQuotedAuthorOnly', { value: true });
+        if (kind === 'group' && habitEvidence && ticket.liveOneBot && !ticket.staleQuote && !ticket.recalled
+          && event.post_type === 'message' && event.message_type === 'group' && String(event.self_id) === String(selfUserId)
+          && !quotedMessageId && !replyTargetUserId && !quoteTargetIsSelf && !qqVideo.atOther && !explicitAtSelfForBot
+          && !event.sender?.is_bot && !event.is_bot && !trpgStore?.isBotListed?.(key, event.user_id)
+          && !botLoopGuard?.isSuspectedBot?.({ userId: event.user_id, senderName: sender })) {
+          markPokeText({ key, msg: incoming, selfId: selfUserId, receivedAt, text: qqVideo.text });
+        }
       }
       flushDeferredExtHistory();
       if (!incoming && qqVideo && isBuiltinVideoSlash) return; // Already recorded this message ID.
@@ -649,6 +641,12 @@ export function createIncomingCommandAndChatHandler({
         return;
       }
       const st = getSocialV2State(key);
+      // 多人合并回合共用取消信号，文字纠正须显式开启。平台撤回仍走独立通知。
+      if (cfg.socialV2?.fastPath?.cancelOnTextCorrection === true
+        && plainContent && event?.user_id != null && Array.isArray(st?.unread) && st.unread.length > 0) {
+        const cancelledByFix = cancelPendingRowsByCorrection(st.unread, event.user_id, plainContent);
+        if (cancelledByFix > 0) log(`[intake] 收到同发言人明确纠正口令，已取消 ${cancelledByFix} 条未发旧回合 (${key})`);
+      }
 
       if (incomingChannel === 'qq' && cfg.socialV2?.fastPath?.simpleQuestionCompact === true) {
         noteSimpleQuestion(key, st.unread?.at(-1), event, receivedAt, selfUserId);
@@ -691,8 +689,9 @@ export function createIncomingCommandAndChatHandler({
           // The recall handler replaces both stored rows with placeholders.
           // Checking the old object's recalled flag alone misses that change.
           const cancelled = () => {
+            if (ticket.recalled || ticket.staleQuote) return true;
             if (!qqVideo) return false;
-            if (ticket.recalled || getSocialV2State(key) !== st || !live(incoming)) return true;
+            if (getSocialV2State(key) !== st || !live(incoming)) return true;
             if (!quote) return false;
             if (quote.recalled || (earlyQuotedVid && !live(earlyQuotedVid))) return true;
             return [st.recentMessages, st.unread].some(rows => rows?.some(m => m?.recalled && String(m.messageId) === replyId));
@@ -723,7 +722,7 @@ export function createIncomingCommandAndChatHandler({
             if (incomingChannel === 'wechat' && whaleAdapter?.isTransportReady?.()) {
               const safeTitle = String(extracted.title || extracted.platform || 'video').replace(/[\\/:*?"<>|\r\n]+/g, '_').trim().slice(0, 48) || 'video';
               await whaleAdapter.enqueueFileSend(key, extracted.filePath, { fileName: `${safeTitle}.mp4` });
-              whaleAdapter.enqueueAsyncTextMessage(key, captionLine);
+              if (!cancelled()) whaleAdapter.enqueueAsyncTextMessage(key, captionLine);
             } else if (typeof sendExtractedVideoV2 === 'function') {
               await sendExtractedVideoV2(key, extracted.filePath, {
                 ai: false,
@@ -1133,32 +1132,34 @@ export function createIncomingCommandAndChatHandler({
         saveSocialV2State({ key });
         scheduleWakeV2(key, 'bootstrap');
       } else {
-        const reason = evaluateWakeTriggerV2(key, st, event, kind, textContent, plainContent, quoteTargetIsSelf);
+        const reason = evaluateWakeTriggerV2(key, st, event, kind, textContent, plainContent, quoteTargetIsSelf, replyTargetUserId,
+          { incoming, isSuspectedBot: botLoopGuard?.isSuspectedBot });
         if (reason) {
-          if (mediaList.length > 0 && typeof warmIncomingMediaForWake === 'function') {
-            try { warmIncomingMediaForWake(key, messageRef ?? incoming?.seq, mediaList); } catch {}
-          }
           if (!st.bootstrapSent) {
             st.bootstrapSent = true;
             saveSocialV2State({ key });
           }
-          const isDirect = isPrivateSessionKey(key)
-            || explicitAtSelfForRepeat
-            || Boolean(quoteTargetIsSelf)
-            || isDirectedWakeReason(reason);
-          const judge = await evaluateSilence({
-            cfg, silenceJudge, semanticAux, key, reason, plainContent, recentMessages: st.recentMessages, isDirect,
-          });
-          if (judge.blocked) {
+          const plan = await planIncomingWake({
+            key, kind, reason, event, cfg, sender, plainContent, recentMessages: st.recentMessages,
+            replyTargetUserId, selfName: getSelfDisplayName?.(),
+            incoming, ticket, incomingChannel, receivedAt, explicitAtSelfForRepeat, selfUserId,
+            quoteTargetIsSelf, mediaList, allForwardIds,
+          }, { isPrivateSessionKey, isDirectedWakeReason, botLoopGuard, silenceJudge, semanticAux });
+          if (plan.action === 'cancel') return;
+          if (plan.action === 'cooldown') {
+            log(`[bot-loop-guard] ${key} 触发多机器人互聊熔断 (${plan.reason}, count=${plan.count})`);
+            return;
+          }
+          if (plan.action === 'silent') {
+            const { judge } = plan;
             globalThis.__hakimiDecisionTrace?.record?.({ key, category: 'wake', outcome: 'blocked', stage: 'silence_judge', reason: `旁路判官拦截（score=${judge.score}）：${judge.reason}`, detail: plainContent.slice(0, 80), actionHint: { label: '调整发言模式与阈值', view: 'social-v2', targetId: 'section-social-v2' } });
             appendActivity(`${key} [silence_judge] 旁路拦截低价值唤醒 (score=${judge.score}, ${judge.reason})`);
             log(`[silence_judge] ${key} 0 Token 拦截唤醒 (${reason}, score=${judge.score}, ${judge.reason})`);
           } else {
-            const direct = allowsDirectAt({
-              cfg, reason, incoming, ticket, incomingChannel, kind, event, receivedAt,
-              explicitAtSelfForRepeat, selfUserId, quoteTargetIsSelf, mediaList, allForwardIds,
-            });
-            if (direct) {
+            if (mediaList.length > 0 && typeof warmIncomingMediaForWake === 'function') {
+              try { warmIncomingMediaForWake(key, messageRef ?? incoming?.seq, mediaList); } catch {}
+            }
+            if (plan.direct) {
               scheduleWakeV2(key, reason, null, {
                 msg: incoming, text: event.message[1].data.text.trim(),
                 intakeClear: () => isClear(key) && getSelfUserId() === selfUserId,

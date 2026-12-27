@@ -7,7 +7,7 @@ import { registerBiliAndDouyinMcpTools, registerOneBotReadAndHistoryTools } from
 // - 发送类工具强制校验白名单：目标群/私聊必须命中 config.json 的
 //   allow.groups / allow.private，否则拒绝 —— agent 只能往被允许的地方发消息。
 // - 所有调用走 OneBot HTTP API（httpUrl + accessToken）。
-import { registerExtendedMediaTools, registerScheduleNcmAndAdminTools } from './onebot-mcp/extended-agent-tools.js';
+import { IMAGE_CAPTION_DESCRIPTION, registerExtendedMediaTools, registerScheduleNcmAndAdminTools } from './onebot-mcp/extended-agent-tools.js';
 import { createMcpRuntimeHttp, errorText } from './onebot-mcp/runtime-config-and-http.js';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -194,7 +194,7 @@ async function legacyReadToolAllowed() {
   return String(status?.mode ?? '') === 'closed-agent';
 }
 
-const server = new McpServer({ name: 'onebot-safe', version: '4.8.1' });
+const server = new McpServer({ name: 'onebot-safe', version: '4.9.10' });
 
 // ── 工具开关必须在**注册期**生效，而不是只在校验期 ──────────────────────────
 //
@@ -537,10 +537,10 @@ const CLIENT_LS_SLIM_TOOL_DESCRIPTIONS = Object.freeze({
   qq_collect_sticker: '将群友消息图片(messageId)或网图(imageUrl)收藏入表情库。',
   qq_speak: '将自然口语短句合成为 QQ 语音条发出（支持阿里云百炼 DashScope / BreezeBlue / Fish Audio Drama 3 的 instructions 语气与 throughSeq 一步收尾）。',
   qq_send_self_image: '发送猫猫自己的形象照（仅在对方明确要看自拍/长相时调用）。',
-  qq_send_generated_image: '发送本会话刚生成的图片。previewOnly=true 仅预览，不发送。',
+  qq_send_generated_image: '发送本会话成图，传 requestMessageId。previewOnly=true 仅预览。只图或补发不传 caption，不另发消息。',
   qq_send_web_image: '将公网 http(s) 图片链接发到当前会话（支持 fallbackUrl 与 caption）。',
   qq_extract_and_send_video: '提取外链视频。QQ 群里点名才看，私聊可直接看。默认供 read_file 观看，明确要求回传 MP4 才传 sendToChat=true。微信默认发。',
-  qq_codex_generate_image: '工作室生图并发送。传请求的 requestMessageId。Flow 默认 nb2.1，按用户指定或自主选模型，2K 只用 nb3。明确指定模型或分辨率时默认不降级。审核拦截或结果不明禁止重试。',
+  qq_codex_generate_image: '生图并发送一次，传 requestMessageId。Flow 默认 nb2.1，2K 用 nb3。仅点名用 Codex/GPT/GPT-Image 画图才传 model=codex，文字、风格不算。指定不降级。只图不另发消息。审核拦截或结果不明不重试。',
   qq_send_poke: '发送 QQ 拍一拍（群聊传 targetUserId 填群友 QQ 号或群昵称，刚被拍也可省略回拍；传 throughSeq 可一步标已读收尾）。',
   qq_react_emoji: '对指定消息贴表情回应（如 76 赞、66 爱心、128077 👍）。',
   qq_recall_message: '撤回机器人自己刚发出的消息。',
@@ -1889,19 +1889,26 @@ if (cfg.socialV2?.tools?.sendSelfImage !== false) {
 if (cfg.socialV2?.tools?.sendGeneratedImage !== false) {
   server.tool(
     'qq_send_generated_image',
-    '把刚用谷歌内置生图工具（invoke_subagent TypeName="image-generator"）画好的本地图片发到当前 QQ 会话。只能发送本次生成的图片路径；同一轮别连续画多张刷屏。',
+    '将本次生成的本地图片发到当前会话，或补发同一会话原请求者的有效成图，传本次请求的 requestMessageId。只图或补发不传 caption，不另发消息或重复正文。要求评价时先用 previewOnly=true 实际看图。已发出的图片不要重复发送。',
     {
       key: z.string().describe('会话 key，格式 qq:group:群号、qq:private:QQ号 或 wechat:group:ID（原样透传唤醒消息里的会话 key）'),
       previewOnly: z.boolean().optional().describe('设为 true 仅回看本会话十分钟内生成的图片，不发消息；确认后再用原路径发送'),
       imagePath: z.string().describe('生图工具返回的本地图片绝对路径（位于 ~/.gemini/{antigravity,antigravity-cli}/brain/ 下）'),
       token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
+      caption: z.string().max(500).optional().describe(IMAGE_CAPTION_DESCRIPTION),
+      requestMessageId: z.union([z.string(), z.number()]).optional().describe('本次发图或补发请求的消息 ID，勿用参考图或引用的 ID，以便核对配文要求。'),
       replyToMessageId: z.union([z.string(), z.number()]).optional().describe('可选，引用/回复某条消息的 messageId'),
       atUserId: z.union([z.string(), z.number()]).optional().describe('可选，顺便 @ 某位群友的 QQ 号')
     },
-    async ({ key, imagePath, token, replyToMessageId, atUserId, previewOnly }) => {
+    async ({ key, imagePath, token, caption, requestMessageId, replyToMessageId, atUserId, previewOnly }) => {
       try {
         // Older bridges must reject previews rather than interpreting them as sends.
         const body = previewOnly ? { key, previewPath: imagePath, previewOnly: true } : { key, imagePath };
+        const requestId = String(requestMessageId ?? '').trim();
+        if (requestId) body.requestMessageId = requestId;
+        if (!previewOnly && typeof caption === 'string' && caption.trim() !== '') {
+          body.caption = caption.trim();
+        }
         if (replyToMessageId !== undefined && replyToMessageId !== null && String(replyToMessageId).trim() !== '') {
           body.replyToMessageId = String(replyToMessageId).trim();
         }

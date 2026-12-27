@@ -489,6 +489,52 @@
   let mktFullDetailId = '';
   let mktSavedScrollY = 0;
 
+  // 包内图片使用控制台的鉴权与分块传输，避免把令牌或文件路径拼入 img.src。
+  const marketImageRequests = new Map();
+  async function loadMarketImage(img) {
+    const url = img.dataset.mktPreview;
+    if (!url || !MARKET_LOCAL_IMAGE.test(url)) return;
+    delete img.dataset.mktPreview;
+    try {
+      let pending = marketImageRequests.get(url);
+      if (!pending) {
+        pending = window.__catFetchChunkedImageDataUrl(url).finally(() => marketImageRequests.delete(url));
+        marketImageRequests.set(url, pending);
+      }
+      const result = await pending;
+      if (!img.isConnected) return;
+      if (result?.ok && /^data:image\/(?:png|jpeg|webp|gif);base64,/.test(result.dataUrl)) {
+        img.src = result.dataUrl;
+        return;
+      }
+    } catch {}
+    if (img.classList.contains('market-custom-icon-img')) img.remove();
+  }
+
+  window.__catLoadMarketImages = (root) => {
+    root.__marketImageObserver?.disconnect();
+    const images = root.querySelectorAll?.('img[data-mkt-preview]');
+    if (!images?.length) return;
+    if (typeof IntersectionObserver !== 'function') {
+      images.forEach(loadMarketImage);
+      return;
+    }
+    const observer = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        observer.unobserve(entry.target);
+        void loadMarketImage(entry.target);
+      }
+    }, { rootMargin: '160px' });
+    root.__marketImageObserver = observer;
+    images.forEach((img) => observer.observe(img));
+  };
+
+  // 自定义图标解码或网络失败时移除图片，显示旁边已有的内置 SVG。
+  document.addEventListener('error', (event) => {
+    if (event.target?.matches?.('img.market-custom-icon-img')) event.target.remove();
+  }, true);
+
   function closeMktFullDetailPage() {
     if (!mktFullDetailId) return;
     mktFullDetailId = '';
@@ -521,14 +567,128 @@
     }, 240);
   }
 
-  function extractMarketTriggerInfo(item) {
+  function marketMenuCommands(item) {
+    return Array.isArray(item?.menuCommands)
+      ? item.menuCommands.filter((entry) => typeof entry?.cmd === 'string' && entry.cmd.trim()).slice(0, 12)
+      : [];
+  }
+
+  // 只解析用法后缀。指令本身可能含 /、竖线或括号，方括号内也可以嵌套枚举和说明。
+  function marketTriggerText(cmd, suffix) {
+    const pairs = { '[': ']', '(': ')', '（': '）', '<': '>' };
+    const closers = [];
+    let requiredStart = -1;
+    let full = '', required = '';
+    const shortTrigger = () => {
+      const short = cmd + required.replace(/\s+/g, ' ').trimEnd();
+      return short.length <= 18 ? short : cmd;
+    };
+    for (let i = 0; i < suffix.length; i++) {
+      const ch = suffix[i];
+      if (!closers.length && '|｜(（'.includes(ch)) break;
+      if (!closers.length && ch === '-' && /\s/.test(suffix[i - 1]) && /\s/.test(suffix[i + 1])) break;
+      if (!closers.length && ch === '/') {
+        // 「 / 」和「[选项]/别名」分隔用法，<成功>/<失败>、1/2 等参数要原样保留。
+        const prev = suffix[i - 1] || '', next = suffix[i + 1] || '';
+        if (/\s/.test(prev) && /\s/.test(next)) break;
+        if ((i === 0 || prev === ']') && /[\p{L}\p{N}_]/u.test(next)) break;
+        // 缩短 [甲]/[乙] 时，连接符也随可选参数一起移除。
+        if (prev === ']' || next === '[') {
+          full += ch;
+          continue;
+        }
+      }
+      if (pairs[ch]) {
+        if (!closers.length && ch === '<') requiredStart = i;
+        closers.push(pairs[ch]);
+      } else if ('])）>'.includes(ch)) {
+        if (!closers.length) return cmd;
+        if (closers.pop() !== ch) return shortTrigger();
+        // 只把完整闭合的顶层尖括号参数计入短形式，内部枚举整体保留。
+        if (!closers.length && requiredStart >= 0) {
+          required += suffix.slice(requiredStart, i + 1);
+          requiredStart = -1;
+        }
+      } else if (!closers.length) required += ch;
+      full += ch;
+    }
+    const first = cmd + full.trimEnd();
+    return !closers.length && first.length <= 16 ? first : shortTrigger();
+  }
+
+  function extractMarketTriggerInfo(item, commands = marketMenuCommands(item)) {
+    const entry = commands.find((c) => !c.ownerOnly) || commands[0];
+    if (entry) {
+      const cmd = entry.cmd.trim();
+      const usage = typeof entry.usage === 'string' ? entry.usage.trim() : '';
+      const display = usage.startsWith(cmd) ? marketTriggerText(cmd, usage.slice(cmd.length)) : cmd;
+      return { cmd: display, usage, mode: 'chat', ownerOnly: Boolean(entry.ownerOnly), isSlash: /^[/!]/.test(cmd) };
+    }
     const desc = String(item?.description || '');
     const cmdMatch = desc.match(/(?:^|[\s（(「『，,、])(\/[\u4e00-\u9fa5a-zA-Z0-9_-]{1,12}|\.[\u4e00-\u9fa5a-zA-Z0-9_-]{1,10})/);
-    if (cmdMatch?.[1]) return { cmd: cmdMatch[1], mode: 'chat' };
     const kwMatch = desc.match(/[「『]([\u4e00-\u9fa5a-zA-Z0-9_/\s]{2,10})[」』]/);
-    if (kwMatch?.[1]) return { cmd: kwMatch[1].trim(), mode: 'chat' };
-    if (item?.capsuleLabel) return { cmd: '', mode: 'panel' };
-    return { cmd: '', mode: 'auto' };
+    const cmd = cmdMatch?.[1] || kwMatch?.[1]?.trim();
+    if (cmd) return { cmd, mode: 'chat', isSlash: /^[/!]/.test(cmd) };
+    return { cmd: '', mode: item?.capsuleLabel ? 'panel' : 'auto' };
+  }
+
+  function renderMarketPreview(item, { commands, trigger, tone, tags, isZeroToken }) {
+    const screenshots = Array.isArray(item.screenshots) ? item.screenshots.filter(isMarketPreviewImage).slice(0, 4) : [];
+    const chat = [];
+    for (const msg of Array.isArray(item.previewChat) ? item.previewChat : []) {
+      if (msg?.role !== 'user' && msg?.role !== 'bot') continue;
+      const text = typeof msg.text === 'string' ? msg.text.trim() : '';
+      const image = isMarketPreviewImage(msg.image) ? msg.image : '';
+      if (text || image) chat.push({ role: msg.role, sender: msg.sender, text, image });
+      if (chat.length === 6) break;
+    }
+    if (!chat.length && !screenshots.length) {
+      const name = item.name || item.id;
+      const description = String(item.description || '安装后即可在控制台或群聊中使用。');
+      const prompt = trigger.cmd
+        ? (trigger.isSlash || trigger.ownerOnly ? trigger.cmd : `@哈基米 ${trigger.cmd}`)
+        : `开启「${name}」试试看`;
+      chat.push(
+        { role: 'user', sender: trigger.ownerOnly ? '管理员' : '群友', text: prompt },
+        { role: 'bot', text: `已响应「${name}」：${description.slice(0, 88)}${description.length > 88 ? '…' : ''}` },
+      );
+    }
+
+    const cards = [];
+    if (chat.length) {
+      const bubbles = chat.map(({ role, sender, text, image }) => {
+        const label = (typeof sender === 'string' && sender.trim()) || (role === 'user' ? '群友' : '哈基米');
+        const picture = image
+          ? `<img class="market-pv-chat-img" loading="lazy" ${marketImageAttribute(image, escHtml)} alt="${escHtml(label)}发送的图片" referrerpolicy="no-referrer">`
+          : '';
+        return `<div class="market-pv-bubble is-${role}"><span class="market-pv-sender">${escHtml(label)}</span><div class="market-pv-msg">${escHtml(text)}${picture}</div></div>`;
+      }).join('');
+      cards.push(`<div class="market-preview-card is-chat" data-mkt-tone="${tone}">
+        <div class="market-pv-chrome"><span class="market-pv-dots"><i></i><i></i><i></i></span><span class="market-pv-title">群聊 / 私聊触发预览</span></div>
+        <div class="market-pv-chat-stage">${bubbles}</div>
+      </div>`);
+    }
+    screenshots.forEach((src, i) => {
+      cards.push(`<div class="market-preview-shot"><img ${marketImageAttribute(src, escHtml)} alt="${escHtml(item.name)} 预览 ${i + 1}" loading="lazy" referrerpolicy="no-referrer"></div>`);
+    });
+
+    const tagChips = (tags.length ? tags.slice(0, 5) : [item.moduleLabel || '扩展插件', isZeroToken ? '0-Token' : '一键即用'])
+      .map((t) => `<span class="market-pv-tag">${escHtml(t)}</span>`).join('');
+    const commandRows = commands.slice(0, 5).map(({ cmd, usage, desc, ownerOnly }) => {
+      const hint = typeof usage === 'string' ? usage.trim() : '';
+      const example = hint && !hint.startsWith(cmd) ? `${cmd} · ${hint}` : hint || cmd;
+      return `<li><code>${escHtml(example)}</code>${ownerOnly ? '<span class="market-pv-tag">仅管理员</span>' : ''}${desc ? `<span class="market-pv-command-desc">${escHtml(desc)}</span>` : ''}</li>`;
+    }).join('');
+    cards.push(`<div class="market-preview-card is-panel" data-mkt-tone="${tone}">
+      <div class="market-pv-chrome"><span class="market-pv-dots"><i></i><i></i><i></i></span><span class="market-pv-title">控制台挂载与能力概览</span></div>
+      <div class="market-pv-panel-stage">
+        <div class="market-pv-mount-row"><span class="market-pv-k">挂载位置</span><strong>左侧边栏 → ${escHtml(item.moduleLabel || '管理与运维')}${item.capsuleLabel ? ` → ${escHtml(item.capsuleLabel)}` : ''}</strong></div>
+        <div class="market-pv-mount-row"><span class="market-pv-k">插件标识</span><code>${escHtml(item.id)}</code></div>
+        <div class="market-pv-mount-row"><span class="market-pv-k">核心标签</span><div class="market-pv-tags">${tagChips}</div></div>
+        ${commandRows ? `<div class="market-pv-mount-row"><span class="market-pv-k">常用指令</span><ul class="market-pv-commands">${commandRows}</ul></div>` : ''}
+      </div>
+    </div>`);
+    return cards.join('');
   }
 
   function ensureMktDetailDrawerDom() {
@@ -729,7 +889,8 @@
     const rankNum = rankIdx >= 0 ? rankIdx + 1 : 0;
     const hay = `${item.name || ''} ${item.description || ''} ${tags.join(' ')}`.toLowerCase();
     const isZeroToken = /0-token|零\s*token|零消耗|纯本地/.test(hay);
-    const trigger = extractMarketTriggerInfo(item);
+    const commands = marketMenuCommands(item);
+    const trigger = extractMarketTriggerInfo(item, commands);
     const verDisplay = item.installed || item.version || '1.0.0';
     const actionBtns = [];
     if (!installed && !item.blocked && !item.foreign) {
@@ -753,41 +914,13 @@
       `<div class="market-ribbon-cell"><span class="market-ribbon-k">排行榜</span><strong class="market-ribbon-v">${rankNum > 0 ? `#${rankNum}` : '新上架'}</strong><span class="market-ribbon-s">${dl > 0 ? `↓ ${dl} 次下载` : escHtml(item.moduleLabel || '商店扩展')}</span></div>`,
       `<div class="market-ribbon-cell"><span class="market-ribbon-k">模型开销</span><strong class="market-ribbon-v${isZeroToken ? ' is-safe' : ''}">${isZeroToken ? '0-Token' : '按需'}</strong><span class="market-ribbon-s">${isZeroToken ? '纯本地省流' : '智能协同'}</span></div>`,
       trigger.cmd
-        ? `<button type="button" class="market-ribbon-cell is-clickable" data-mkt-copy-cmd="${escHtml(trigger.cmd)}" title="点击复制触发指令"><span class="market-ribbon-k">触发指令</span><strong class="market-ribbon-v is-accent">${escHtml(trigger.cmd)}</strong><span class="market-ribbon-s">点击复制</span></button>`
+        ? `<button type="button" class="market-ribbon-cell is-clickable" data-mkt-copy-cmd="${escHtml(trigger.cmd)}" title="${escHtml(trigger.usage || trigger.cmd)}"><span class="market-ribbon-k">触发指令</span><strong class="market-ribbon-v is-accent${trigger.cmd.length > 6 ? ' is-compact' : ''}">${escHtml(trigger.cmd)}</strong><span class="market-ribbon-s">点击复制</span></button>`
         : `<div class="market-ribbon-cell"><span class="market-ribbon-k">使用方式</span><strong class="market-ribbon-v">${item.capsuleLabel ? '面板' : '自动'}</strong><span class="market-ribbon-s">${item.capsuleLabel ? '侧边栏直达' : '后台静默运行'}</span></div>`,
       `<div class="market-ribbon-cell"><span class="market-ribbon-k">权限安全</span><strong class="market-ribbon-v${caps.length === 0 ? ' is-safe' : ''}">${caps.length === 0 ? '零风险' : `${caps.length} 项`}</strong><span class="market-ribbon-s">${caps.length === 0 ? '无敏感权限' : '见下方隐私声明'}</span></div>`,
       `<div class="market-ribbon-cell"><span class="market-ribbon-k">开发者</span><strong class="market-ribbon-v is-compact">${escHtml(item.author || '社区作者')}</strong><span class="market-ribbon-s">${escHtml(item.license || 'MIT')} 协议</span></div>`,
       `<div class="market-ribbon-cell"><span class="market-ribbon-k">版本</span><strong class="market-ribbon-v">v${escHtml(verDisplay)}</strong><span class="market-ribbon-s">${item.update ? `可升 v${escHtml(item.version)}` : (installed ? '已安装' : '最新版本')}</span></div>`,
     ];
-    const screenshots = Array.isArray(item.screenshots)
-      ? item.screenshots.filter((u) => typeof u === 'string' && /^(https?:\/\/|data:image\/)/i.test(u.trim()))
-      : [];
-    let galleryHtml = '';
-    if (screenshots.length) {
-      galleryHtml = screenshots.map((src, i) => `<div class="market-preview-shot"><img src="${escHtml(src)}" alt="${escHtml(item.name)} 预览 ${i + 1}" loading="lazy"></div>`).join('');
-    } else {
-      const shortDesc = String(item.description || '安装后即可在控制台或群聊中使用。').slice(0, 88);
-      const chatUserMsg = trigger.cmd ? `@哈基米 ${trigger.cmd}` : `开启「${item.name || item.id}」试试看`;
-      const chatBotMsg = `已响应「${item.name || item.id}」：${shortDesc}${String(item.description || '').length > 88 ? '…' : ''}`;
-      const tagChips = (tags.length ? tags.slice(0, 5) : [item.moduleLabel || '扩展插件', isZeroToken ? '0-Token' : '一键即用'])
-        .map((t) => `<span class="market-pv-tag">${escHtml(t)}</span>`).join('');
-      galleryHtml = `
-        <div class="market-preview-card is-chat" data-mkt-tone="${tone}">
-          <div class="market-pv-chrome"><span class="market-pv-dots"><i></i><i></i><i></i></span><span class="market-pv-title">群聊 / 私聊触发预览</span></div>
-          <div class="market-pv-chat-stage">
-            <div class="market-pv-bubble is-user"><span class="market-pv-sender">群友</span><div class="market-pv-msg">${escHtml(chatUserMsg)}</div></div>
-            <div class="market-pv-bubble is-bot"><span class="market-pv-sender">哈基米</span><div class="market-pv-msg">${escHtml(chatBotMsg)}</div></div>
-          </div>
-        </div>
-        <div class="market-preview-card is-panel" data-mkt-tone="${tone}">
-          <div class="market-pv-chrome"><span class="market-pv-dots"><i></i><i></i><i></i></span><span class="market-pv-title">控制台挂载与能力概览</span></div>
-          <div class="market-pv-panel-stage">
-            <div class="market-pv-mount-row"><span class="market-pv-k">挂载位置</span><strong>左侧边栏 → ${escHtml(item.moduleLabel || '管理与运维')}${item.capsuleLabel ? ` → ${escHtml(item.capsuleLabel)}` : ''}</strong></div>
-            <div class="market-pv-mount-row"><span class="market-pv-k">插件标识</span><code>${id}</code></div>
-            <div class="market-pv-mount-row"><span class="market-pv-k">核心标签</span><div class="market-pv-tags">${tagChips}</div></div>
-          </div>
-        </div>`;
-    }
+    const galleryHtml = renderMarketPreview(item, { commands, trigger, tone, tags, isZeroToken });
     const capRows = caps.length
       ? caps.map((c) => `<div class="market-detail-cap-card"><span class="market-cap-chip is-${escHtml(c.risk || 'medium')}">${escHtml(c.label || c.id)}</span><span class="meta">${escHtml(c.description || '声明使用该能力')}</span></div>`).join('')
       : '<div class="market-detail-cap-card is-safe-card"><span class="market-cap-chip is-safe">无敏感权限</span><span class="meta">仅在安全沙箱内运行，不读写本地敏感文件，也不发起未声明网络请求。</span></div>';
@@ -833,6 +966,7 @@
       <section class="market-detail-section"><h3>功能简介</h3><p class="market-detail-desc">${escHtml(d.item.description || '暂无详细简介')}</p></section>
       <section class="market-detail-section"><h3>隐私与权限说明</h3><div class="market-detail-cap-grid">${d.capRows}</div></section>
       ${peersHtml}`;
+    window.__catLoadMarketImages(page);
     const body = document.getElementById('marketBody');
     const head = document.querySelector('#section-market > .market-page-head');
     if (body) body.hidden = true;
@@ -872,6 +1006,7 @@
         <section class="market-detail-section"><h3>功能简介</h3><p class="market-detail-desc">${escHtml(d.item.description || '暂无详细简介')}</p></section>
         <section class="market-detail-section"><h3>隐私与权限说明</h3><div class="market-detail-cap-grid">${d.capRows}</div></section>
       </div>`;
+      window.__catLoadMarketImages(bodyEl);
       bodyEl.scrollTop = 0;
     }
 
@@ -913,18 +1048,16 @@
             label.appendChild(chev);
           }
           const syncNavThumbDuringTransition = (containsActive) => {
+            const clr = () => window.__lgSyncDropletLens?.(navEl, { active: false, items: null });
+            clr();
             if (typeof window.syncPrimaryNavThumb !== 'function') return;
             if (containsActive) {
-              // 包含当前激活页的分组折叠/展开：先执行原生水滴弹簧飞跃，动画落定后二次精准校准
               window.syncPrimaryNavThumb({ immediate: false });
-              setTimeout(() => window.syncPrimaryNavThumb?.({ immediate: true }), 270);
+              setTimeout(() => { clr(); window.syncPrimaryNavThumb?.({ immediate: true }); }, 270);
               return;
             }
-            const start = performance.now();
-            const step = (now) => {
-              window.syncPrimaryNavThumb({ immediate: true });
-              if (now - start < 280) requestAnimationFrame(step);
-            };
+            const t0 = performance.now();
+            const step = (t) => { window.syncPrimaryNavThumb({ immediate: true }); if (t - t0 < 280) requestAnimationFrame(step); };
             requestAnimationFrame(step);
           };
           const toggle = () => {

@@ -170,6 +170,20 @@ class ProtectedTokenSet extends Set {
   }
 }
 
+// A bare group ID belongs to QQ. Never strip a WeChat prefix before comparing selections.
+export function proactiveGroupKey(value, allowShort = false) {
+  if (!['number', 'string'].includes(typeof value)) return '';
+  const match = /^(?:(qq|wechat):(group:)?)?([1-9]\d*)$/i.exec(String(value).trim());
+  if (!match || (match[1] && !match[2] && !allowShort) || !Number.isSafeInteger(Number(match[3]))) return '';
+  return (match[1] || 'qq').toLowerCase() + ':group:' + match[3];
+}
+
+export function normalizeHeartIcebreakerGroupIds(raw, selected) {
+  const allowed = new Set((Array.isArray(selected) ? selected : []).map(id => proactiveGroupKey(id)));
+  return [...new Set((Array.isArray(raw) ? raw : []).map(id => proactiveGroupKey(id))
+    .filter(key => key.startsWith('qq:group:') && allowed.has(key)))];
+}
+
 export function createConfigAndTokenGuard({
   ROOT,
   safeResolveAgyBinary,
@@ -236,9 +250,16 @@ export function createConfigAndTokenGuard({
     const p = path.join(ROOT, 'config.json');
     const file = readJsonSafe(p, null, true);
     if (!file || typeof file !== 'object' || Array.isArray(file)) throw new Error(`配置格式错误：${p}`);
+    const market = file.extensions?.market;
     const cfg = {
-      // Only local, explicit installs can enable scheduled plugin notifications.
       extensions: {
+        // The market validates the source mode and registry URL before use.
+        market: {
+          sourceMode: typeof market?.sourceMode === 'string' ? market.sourceMode : 'auto',
+          registryUrl: typeof market?.registryUrl === 'string' ? market.registryUrl : '',
+          allowRemoteImages: market?.allowRemoteImages !== false,
+        },
+        // Only local, explicit installs can enable scheduled plugin notifications.
         scheduler: {
           enabled: file.extensions?.scheduler?.enabled === true,
           allowedExtensions: Array.isArray(file.extensions?.scheduler?.allowedExtensions)
@@ -363,6 +384,7 @@ export function createConfigAndTokenGuard({
       groupAccessMode: file.groupAccessMode !== undefined ? normalizeAccessMode(file.groupAccessMode) : normalizeAccessMode(file.accessMode),
       privateAccessMode: file.privateAccessMode !== undefined ? normalizeAccessMode(file.privateAccessMode) : normalizeAccessMode(file.accessMode),
       proactiveGroupIds: normalizeIdList(file.proactiveGroupIds),
+      heartIcebreakerGroupIds: normalizeHeartIcebreakerGroupIds(file.heartIcebreakerGroupIds, file.proactiveGroupIds),
       allow: {
         private: normalizeIdList(file.allow?.private ?? file.allow?.privates ?? []),
         groups: normalizeIdList(file.allow?.groups ?? file.allow?.group ?? []),
@@ -608,6 +630,7 @@ export function createConfigAndTokenGuard({
           streamSentenceSplit: true,
           compactGroupLifePrompt: true,
           simpleQuestionCompact: true,
+          cancelOnTextCorrection: false,
           promptDiet: true,
           debouncePrewarm: true,
           voiceQueueOverlap: true,
@@ -656,6 +679,7 @@ export function createConfigAndTokenGuard({
         ...file.socialV2.fastPath,
         directAtTurbo: file.socialV2.fastPath.directAtTurbo !== false,
         simpleQuestionCompact: file.socialV2.fastPath.simpleQuestionCompact !== false,
+        cancelOnTextCorrection: file.socialV2.fastPath.cancelOnTextCorrection === true,
       };
     }
 

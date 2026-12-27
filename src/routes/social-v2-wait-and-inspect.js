@@ -31,6 +31,7 @@ import {
 } from '../native-media.js';
 import { SENSITIVE_RE } from '../sensitive.js';
 import { sanitizeCanonicalFactKey } from '../semantic-backend.js';
+import { classifyMemoryConfidence } from '../memory/memory-v3-intelligence.js';
 import { evaluateReplyGuard } from '../v2-hybrid-speedup.js';
 import {
   buildSlangContext,
@@ -1083,24 +1084,56 @@ export function createWaitAndInspectRoutes(ctx) {
       if (req.headers['x-agent-token'] && !ctx.v2SessionAllowed(key)) { sendJson({ ok: false, error: '目标不在当前模式允许范围内' }, 403); return true; }
       if (req.headers['x-agent-token'] && !ctx.v2ToolEnabled('memory')) { sendJson({ ok: false, error: '工具未启用：qq_memory_append' }, 403); return true; }
       const st = ctx.getSocialV2State(key);
-      ctx.appendMemoryV2(st, category, content, extra);
+      const agent = Boolean(req.headers['x-agent-token']);
+      const uncertain = agent && classifyMemoryConfidence(content).level !== 'confirmed';
       if (ctx.cfg.socialV2?.memoryV2?.enabled !== false) {
-        if (category === 'memberImpression' && isGroupSessionKey(key)) {
-          const parsedImp = parsePlatformKey(key);
-          ctx.sqliteMemory.upsertProfile({ groupId: parsedImp?.id || '', userId: String(extra.target || ''), nickname: String(extra.target || ''), summary: content });
+        const session = parsePlatformKey(key);
+        const impression = category === 'memberImpression' && isGroupSessionKey(key);
+        // 昵称不能充当被询问人的 QQ 号，私聊身份取自已鉴权的会话。
+        const target = String(extra.target ?? '').trim();
+        const owner = String(extra.ownerUid ?? extra.userId ?? '').trim();
+        const factKey = sanitizeCanonicalFactKey(extra?.factKey);
+        let ownerUid = /^[1-9]\d{0,23}$/.test(owner) ? owner : '';
+        if (agent && session?.kind === 'private') ownerUid = session.id;
+        if (agent && (uncertain || impression) && session?.kind === 'group') {
+          const candidate = impression ? target : ownerUid;
+          ownerUid = /^[1-9]\d{0,23}$/.test(candidate) && Array.isArray(st.recentMessages) && st.recentMessages.some(
+            m => m && !m.isSelf && String(m.userId) === candidate,
+          ) ? candidate : '';
+        }
+        const reportPending = () => {
+          sendJson({ ok: true, recorded: false, pending: true, reason: 'pending_verification',
+            hint: '仅供待核实处理，不能当作事实使用或声称已记住。' });
+          return true;
+        };
+        if (impression && !uncertain) {
+          if (agent && ctx.sqliteMemory.hasPendingClaim?.({ scope: key, ownerUid: target, content, factKey })) {
+            return reportPending();
+          }
+          ctx.sqliteMemory.upsertProfile({ groupId: session?.id || '', userId: target, nickname: target, summary: content });
         } else {
           const addRes = ctx.sqliteMemory.addFact({
             scope: key,
             kind: category,
-            factKey: sanitizeCanonicalFactKey(extra?.factKey),
-            ownerUid: String(extra?.ownerUid ?? extra?.userId ?? '').trim().replace(/\D/g, ''),
+            factKey,
+            ownerUid,
             content,
             importance: 3,
-            source: req.headers['x-agent-token'] ? 'agent' : '',
+            source: agent ? 'agent' : '',
           });
+          // 旧即时记忆会直接进入下一轮提示。只有核验通过后才允许同步。
+          if (addRes?.pending) return reportPending();
+          if (uncertain || (agent && addRes?.ok === false && addRes.reason !== 'rejected_by_quality_gate')) {
+            sendJson({ ok: false, recorded: false, error: '这条信息未经确认或不应写入，未保存为记忆。' }, 400);
+            return true;
+          }
           if (addRes?.ok && addRes?.id) void ctx.embedSingleFactQuietly(addRes.id, content);
         }
+      } else if (uncertain) {
+        sendJson({ ok: false, recorded: false, error: '核实存储未开启，未经证实的信息未保存。' }, 400);
+        return true;
       }
+      ctx.appendMemoryV2(st, category, content, extra);
       sendJson({ ok: true, key, category, content, memory: ctx.formatMemoryV2(st) });
       return true;
     }
@@ -1131,6 +1164,17 @@ export function createWaitAndInspectRoutes(ctx) {
       if (req.headers['x-agent-token'] && !ctx.agentTokenOk(key, req.headers['x-agent-token'])) { sendJson({ ok: false, error: 'agent token 无效' }, 403); return true; }
       if (req.headers['x-agent-token'] && !ctx.v2SessionAllowed(key)) { sendJson({ ok: false, error: '目标不在当前模式允许范围内' }, 403); return true; }
       if (req.headers['x-agent-token'] && !ctx.v2ToolEnabled('memory')) { sendJson({ ok: false, error: '工具未启用：qq_memory_*' }, 403); return true; }
+      // 旧即时记忆更新不经过 addFact，不能让改写后的候选直接覆盖原条目。
+      if (req.headers['x-agent-token'] && newContent) {
+        const session = parsePlatformKey(key);
+        const ownerUid = session?.kind === 'private' ? session.id : category === 'memberImpression' ? target : '';
+        if (classifyMemoryConfidence(newContent).level !== 'confirmed'
+          || (ownerUid && ctx.cfg?.socialV2?.memoryV2?.enabled !== false
+            && ctx.sqliteMemory?.hasPendingClaim?.({ scope: key, ownerUid, content: newContent }))) {
+          sendJson({ ok: false, recorded: false, error: '更新内容尚未核实，原记忆未修改。' }, 400);
+          return true;
+        }
+      }
       const st = ctx.getSocialV2State(key);
       if (category === 'activeTopic' && Array.isArray(st.activeTopics)) {
         const idx = st.activeTopics.findIndex((t) => String(t?.text ?? '') === oldContent);

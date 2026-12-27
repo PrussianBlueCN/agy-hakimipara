@@ -22,6 +22,7 @@
 // - 响应体有大小上限；请求有总超时；查询词在 MCP 层已清洗。
 // - Bing 走 safe-fetch（SSRF 防护 + 多地址故障切换）。
 import crypto from 'node:crypto';
+import { searchSearxng } from './p2-enhancements.js';
 import fs from 'node:fs';
 import { buildMemeCascadePlan } from './meme-suspect.js';
 import os from 'node:os';
@@ -68,10 +69,11 @@ export function loadSearchConfig(root) {
     file = JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
   } catch {}
   const raw = file?.webSearch && typeof file.webSearch === 'object' && !Array.isArray(file.webSearch) ? file.webSearch : {};
-  const provider = raw.provider === 'deepseek' || raw.provider === 'bing' ? raw.provider : 'auto';
+  const provider = raw.provider === 'deepseek' || raw.provider === 'bing' || raw.provider === 'searxng' ? raw.provider : 'auto';
   return {
     ...defaultConfig,
     provider,
+    searxng: raw.searxng && typeof raw.searxng === 'object' ? raw.searxng : null,
     apiKey: typeof raw.apiKey === 'string' ? raw.apiKey.trim() : '',
     apiKeyEnv: typeof raw.apiKeyEnv === 'string' && raw.apiKeyEnv.trim() ? raw.apiKeyEnv.trim() : DEFAULT_API_KEY_ENV,
     baseURL: typeof raw.baseURL === 'string' ? raw.baseURL.trim().replace(/\/+$/, '') : '',
@@ -321,7 +323,7 @@ export async function deepseekSearch(query, config = defaultConfig) {
       'anthropic-version': DEFAULT_API_VERSION,
       'content-type': 'application/json',
       accept: 'application/json',
-      'user-agent': 'agy-hakimi-web-search/4.8.1'
+      'user-agent': 'agy-hakimi-web-search/4.9.10'
     },
     body,
     timeoutMs: config.timeoutMs || DEFAULT_TIMEOUT_MS
@@ -446,7 +448,7 @@ async function bingHtmlDirectSearch(query, { maxResults = 8, fetchImpl = safeFet
   return parseBingHtml(res.body, maxResults);
 }
 
-const cache = new Map(); // `${provider}|${query}` -> { at, value }
+const cache = new Map(); // 请求标识 -> { at, value }
 
 export function clearSearchCache() {
   cache.clear();
@@ -454,14 +456,21 @@ export function clearSearchCache() {
 
 /**
  * 统一入口：按配置选择 provider；`auto` 先试 DeepSeek（与 DSH 同源），失败回退 Bing。
- * @returns {{query:string, provider:'deepseek'|'bing', results:object[], fallbackFrom?:string, note?:string}}
+ * @returns {{query:string, provider:'deepseek'|'bing'|'searxng', results:object[], fallbackFrom?:string, note?:string}}
  */
 export async function webSearch(query, options = {}) {
   const q = String(query ?? '').trim();
   if (!q) throw new Error('查询词为空');
   const config = { ...loadSearchConfig(options.root ?? process.cwd()), ...(options.config ?? {}) };
   const wanted = options.provider ?? config.provider;
-  const cacheKey = `${wanted}|${q}|${config.maxResults}`;
+  const sxCfg = config.searxng || {};
+  // 同一关键词可发往不同实例或页码。缓存键只保留摘要，避免记录服务地址中的凭据。
+  const cacheKey = wanted === 'searxng'
+    ? crypto.createHash('sha256').update(JSON.stringify([
+      wanted, q, config.maxResults, String(sxCfg.baseUrl || '').trim().replace(/\/+$/, ''),
+      String(options.pageno || 1), String(options.timeRange || '').toLowerCase(), sxCfg.fallback === 'bing',
+    ])).digest('hex')
+    : `${wanted}|${q}|${config.maxResults}`;
   const cached = cache.get(cacheKey);
   if (cached && Date.now() - cached.at < CACHE_TTL_MS) return cached.value;
 
@@ -475,7 +484,25 @@ export async function webSearch(query, options = {}) {
   };
 
   let value;
-  if (wanted === 'deepseek') {
+  if (wanted === 'searxng') {
+    const sxRes = await searchSearxng({
+      baseUrl: sxCfg.baseUrl || '',
+      query: q,
+      limit: config.maxResults,
+      pageno: options.pageno || 1,
+      timeRange: options.timeRange || '',
+      timeoutMs: sxCfg.timeoutMs || config.timeoutMs,
+      maxResponseKiB: sxCfg.maxResponseKiB || 512,
+    });
+    if (sxRes.ok && sxRes.items.length > 0) {
+      value = { query: q, provider: 'searxng', results: sxRes.items };
+    } else if (sxCfg.fallback === 'bing') {
+      const fb = await attemptBing();
+      value = { ...fb, fallbackFrom: 'searxng', note: `SearXNG 不可用(${sxRes.error || '空结果'})，已回退 Bing` };
+    } else {
+      value = { query: q, provider: 'searxng', results: [] };
+    }
+  } else if (wanted === 'deepseek') {
     value = await attemptDeepSeek();
   } else if (wanted === 'bing') {
     value = await attemptBing();

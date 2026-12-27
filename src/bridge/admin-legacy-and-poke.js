@@ -381,6 +381,7 @@ export function createAdminLegacyAndPokeHandlers({
 
   async function handlePokeNoticeImpl(event, cfg) {
     if (!event || event.sub_type !== 'poke') return;
+    const receivedAt = Date.now();
     const selfId = event.self_id;
     const groupId = event.group_id ?? event.groupId ?? null;
     const senderIdRaw = event.sender_id ?? event.user_id ?? event.sender?.user_id ?? null;
@@ -448,6 +449,14 @@ export function createAdminLegacyAndPokeHandlers({
     // 私聊若网关显式上报了 targetId 与 selfId 且目标非自身（如对方拍自己），同样不触发唤醒。
     if (kind === 'group' ? !targetIsSelf : (Boolean(targetId) && selfId != null && !targetIsSelf)) return;
     const st = getSocialV2State(key);
+    if (kind === 'group' && pokeChannel === 'qq') {
+      if (!senderId || st.wakeConfig?.triggers?.poke === false) return;
+      // 首次被拍同样分批。不要提前授予追问资格，也不能让 bootstrap 强制调用模型。
+      if (!st.bootstrapSent || st.wakeConfig?.triggers?.poke) {
+        scheduleWakeV2(key, st.bootstrapSent ? 'poke' : 'bootstrap', null, { qqPoke: msg, receivedAt });
+      }
+      return;
+    }
     if (kind === 'group' && senderId) recordCatchReplyParticipant(st, senderId);
     if (!st.bootstrapSent) {
       st.bootstrapSent = true;

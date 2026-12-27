@@ -8,6 +8,41 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+
+test('overview reuses unchanged panels and refreshes only changed rows or remounted nodes', async () => {
+  const { runInNewContext } = await import('node:vm');
+  const src = fs.readFileSync(path.join(REPO_ROOT, 'public/views/overview-dashboard.js'), 'utf8');
+  let created = 0;
+  const node = () => ({
+    children: [], style: {}, get firstChild() { return this.children[0]; },
+    append(...items) { this.children.push(...items); },
+    appendChild(item) { this.append(item); },
+    replaceChildren(...items) { this.children = items; },
+  });
+  const dom = new Map();
+  const ctx = { document: {
+    createElement() { created++; return node(); },
+    getElementById(id) { if (!dom.has(id)) dom.set(id, node()); return dom.get(id); },
+    querySelectorAll: () => [],
+  } };
+  runInNewContext(src.slice(src.indexOf('function renderConcurrencyPanel('), src.indexOf('let __ovClsEventsBound')), ctx);
+  const cls = { concurrency: { live: {}, peak: {}, top: [], stages: {} },
+    performance: { stages: {}, qqFirstReply: [{ backend: 'client-ls', conversation: 'first', n: 1, stages: {} }] } };
+  ctx.renderClientLsSpeedupPanel(cls);
+  const first = created;
+  assert.ok(first > 0);
+  const details = dom.get('ovQqFirstReply').firstChild;
+  details.open = true;
+  ctx.renderClientLsSpeedupPanel(structuredClone(cls));
+  assert.equal(created, first);
+  cls.concurrency.live.slots = 2;
+  ctx.renderClientLsSpeedupPanel(cls);
+  assert.equal(dom.get('ovLoadCards').children[1].children[1].textContent, 2);
+  assert.equal(dom.get('ovQqFirstReply').firstChild, details);
+  dom.set('ovChainRows', node());
+  ctx.renderClientLsSpeedupPanel(cls);
+  assert.ok(dom.get('ovChainRows').children.length);
+});
 import { fileURLToPath } from 'node:url';
 
 import { parseIncomingMessageSegments } from '../src/bridge/bootstrap-fs-and-lock.js';
@@ -115,6 +150,7 @@ function buildEndToEndPromptPipeline({ key = 'qq:group:952700', hooks = null, pr
   const timings = [];
   const dispatchedPrompts = [];
   const guidedWakes = [];
+  const quickModels = [];
   const budgets = { recall: [], images: [] };
   let inFlightJobs = 0;
 
@@ -128,6 +164,7 @@ function buildEndToEndPromptPipeline({ key = 'qq:group:952700', hooks = null, pr
         timings.push(payload.wakeTiming);
         dispatchedPrompts.push(txt);
         guidedWakes.push(payload.guidedWake === true);
+        quickModels.push(payload.quickModel);
         return { result: { ok: true, value: { accepted: true } } };
       },
     },
@@ -279,6 +316,7 @@ function buildEndToEndPromptPipeline({ key = 'qq:group:952700', hooks = null, pr
     armPendingWakeLease: () => {},
     disarmPendingWakeLease: () => {},
     clearAllPendingWakeLeases: () => {},
+    prewarmWakeTransport: () => queueRuntime.prewarmWakeTransport(),
     prewarmWakeInputs: (...args) => queueRuntime.prewarmWakeInputs(...args),
     deliverPrompt: (...args) => queueRuntime.deliverPromptNow(...args),
     ensureWakeableV2: () => {},
@@ -388,6 +426,7 @@ function buildEndToEndPromptPipeline({ key = 'qq:group:952700', hooks = null, pr
     sessionStats, socialV2,
     dispatchedPrompts, timings,
     guidedWakes,
+    quickModels,
     budgets,
     auditRecords,
     snapRuntime,
@@ -1892,4 +1931,100 @@ test('owner delivery passes through the real wake scheduler and prompt queue wit
   turn.ack(0, '来了', '42');
   turn.seal({ kind: 'reply', throughSeq: 5, messages: ['来了'] }, null, 1, frame);
   assert.deepEqual(seen, [['来了']]);
+});
+
+test('拦截钩子存在时合并期只预热连接和额度，不提前读取记忆或发出提示', async () => {
+  let connections = 0, quota = 0;
+  const env = buildEndToEndPromptPipeline({ hooks: {
+    hasHook: name => name === 'onBeforeWake',
+    prewarmWakeQuota: () => { quota++; },
+    runHook: async () => ({skip:true}),
+  }});
+  env.queueRuntime.prewarmWakeTransport = () => { connections++; };
+  env.cfg.socialV2.fastPath.debouncePrewarm = true;
+  env.pushIncoming(1, '群友', '还记得我吗？');
+  try {
+    env.scheduler.armPendingWakeTimerV2(env.key, env.st, 500, 'atMention');
+    await new Promise(resolve => setTimeout(resolve, 80));
+    assert.equal(connections, 1);
+    assert.equal(quota, 1);
+    assert.equal(env.budgets.recall.length, 0);
+    assert.equal(env.budgets.images.length, 0);
+  } finally {
+    clearTimeout(env.st.pendingWakeTimer);
+  }
+});
+test('完成的图片预热仅复用于相同会话、消息和媒体，过期后重取', async t => {
+  const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'hakimi-warm-'));
+  let calls = 0;
+  const media = [{ kind: 'image', file: 'a' }];
+  const runtime = createSnapshotAndNoticesRuntime({
+    STATE_DIR: dir,
+    findMessageMedia: () => media,
+    fetchMediaData: async () => [{ mimeType: 'image/png', data: Buffer.from(String(++calls)).toString('base64') }],
+  });
+  const read = (key, messageId) => runtime.preCacheWakeSnapshotImages(key, { messages: [{ messageId }] });
+  try {
+    await runtime.warmIncomingMediaForWake('qq:private:1', 'm', media).done;
+    const [img] = await read('qq:private:1', 'm');
+    assert.equal(await fs.promises.readFile(img.filePath, 'utf8'), '1');
+    assert.equal(calls, 1);
+    await read('qq:private:2', 'm');
+    await read('qq:private:1', 'other');
+    media[0].file = 'replacement';
+    await read('qq:private:1', 'm');
+    assert.equal(calls, 4);
+    media[0].file = 'a';
+    const later = Date.now() + 3001;
+    t.mock.method(Date, 'now', () => later);
+    await read('qq:private:1', 'm');
+    assert.equal(calls, 5);
+  } finally {
+    await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 3 });
+  }
+});
+
+test('简单私聊只省略模型已读锚点，未读历史和回忆问题保留', async () => {
+  for (const [text, enabled, keep] of [['什么是CPU', true, false], ['什么是CPU', false, true], ['还记得上次吗', true, true]]) {
+    const env = buildEndToEndPromptPipeline({ key: 'qq:private:88', promptDiet: false });
+    env.cfg.socialV2.fastPath.dynamicPromptBudget = enabled;
+    Object.assign(env.sessionStats, { conversationId: 'active', convTurns: 1 });
+    env.pushIncoming(6, '好友', '未展示');
+    env.pushIncoming(7, '好友', '已展示');
+    env.snapRuntime.acknowledgeMessagesV2(env.st, 7);
+    env.st.modelSeenSeqs = new Set([7]);
+    env.pushIncoming(8, '好友', text);
+    await env.queueRuntime.deliverPromptNow(env.key, '', { wakeReason: 'private' });
+    const snap = extractSnapshotFromPrompt(env.dispatchedPrompts.at(-1));
+    assert.ok(snap.recent.some(row => row.seq === 6));
+    assert.equal(snap.recent.some(row => row.seq === 7), keep);
+  }
+});
+test('撤回正在准备的消息立即停止投递', async () => {
+  const { createMuxPendingAndNoticeHelpers } = await import('../src/bridge/mux-pending-and-notices.js');
+  let notice;
+  const env = buildEndToEndPromptPipeline({ recallDelayMs: 80, onConcurrencyTick: () => notice() });
+  const { handleRecallNotice } = createMuxPendingAndNoticeHelpers({
+    convKey: () => env.key, canonicalV2Key: k => k, getSocialV2: () => env.socialV2,
+    replyInfoCache: new Map(), messageMediaStore: new Map(), seenForwardIds: new Map(),
+    saveSocialV2State() {}, log() {},
+  });
+  notice = () => handleRecallNotice({ notice_type: 'group_recall', group_id: 952700, message_id: 106 });
+  env.pushIncoming(6, '群友', '撤回这条');
+  const result = await env.queueRuntime.deliverPromptNow(env.key, '', { wakeReason: 'atMention' });
+  assert.ok(env.st.unread.at(-1).recalled);
+  assert.equal(result.skipped, true);
+  assert.equal(env.dispatchedPrompts.length, 0);
+});
+
+test('轻量模型仅接收配置启用的简单私聊', async () => {
+  for (const [text, model, expected] of [['什么是CPU', 'light', 'light'], ['你好', 'light', 'light'],
+    ['还记得上次吗', 'light', undefined], ['你好', '', undefined]]) {
+    const env = buildEndToEndPromptPipeline({ key: 'qq:private:88' });
+    env.cfg.socialV2.fastPath.openaiQuickModel = model;
+    env.snapRuntime.acknowledgeMessagesV2(env.st, 5);
+    env.pushIncoming(6, '好友', text);
+    await env.queueRuntime.deliverPromptNow(env.key, '', { wakeReason: 'private' });
+    assert.deepEqual(env.quickModels, [expected], text);
+  }
 });

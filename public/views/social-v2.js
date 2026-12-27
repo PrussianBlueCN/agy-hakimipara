@@ -31,8 +31,8 @@ function summarizeV2CustomPreset(preset) {
   const savedTime = formatCustomPresetSavedAt(preset?.savedAt);
   return {
     hourCap,
-    shortDesc: `${probPct}% 接话 · ${paText} · ${slangText}`,
-    fullDetail: `${probPct}% 随机接话、${paText}、${waitText}、${slangText}（每小时最多 ${hourCap} 次${savedTime ? `，保存于 ${savedTime}` : ''}）。`,
+    shortDesc: `传统概率 ${probPct}% · ${paText} · ${slangText}`,
+    fullDetail: `传统概率 ${probPct}%、${paText}、${waitText}、${slangText}（每小时最多 ${hourCap} 次${savedTime ? `，保存于 ${savedTime}` : ''}）。`,
   };
 }
 
@@ -340,7 +340,7 @@ function updateV2PromptOverheadCard() {
   const probPct = Math.round((Number(document.getElementById('v2RecProb')?.value) || 0) * 100);
   const maxHour = Number(document.getElementById('v2MaxWakeHour')?.value) || 0;
   const wakeCapEl = document.getElementById('v2OhWakeCap');
-  if (wakeCapEl) wakeCapEl.textContent = maxHour > 0 ? `${maxHour} 次/时 · ${probPct}%` : `${probPct}%`;
+  if (wakeCapEl) wakeCapEl.textContent = (maxHour > 0 ? `${maxHour} 次/时 · ` : '') + `传统设置 ${probPct}%`;
 
   const liveEl = document.getElementById('v2OhLiveState');
   if (liveEl) {
@@ -797,7 +797,7 @@ async function saveV2Config(options = {}) {
       updateV2PromptOverheadCard();
       renderV2FeatureHub();
       if (typeof syncWakeSliderLabels === 'function') syncWakeSliderLabels();
-      if (typeof renderV2WakeMonitor === 'function') void renderV2WakeMonitor();
+      if (typeof renderV2WakeMonitor === 'function') void renderV2WakeMonitor({ passive: true });
       if (typeof window !== 'undefined' && window.__lgAppleMotion?.showAutoSaveWhisper) {
         window.__lgAppleMotion.showAutoSaveWhisper('section-social-v2');
       }
@@ -850,7 +850,7 @@ function summarizeToolArgs(tool, args) {
     if (Array.isArray(tr.keywords) && tr.keywords.length) trigs.push('关键词:' + tr.keywords.join(','));
     if (Array.isArray(tr.speakerIds) && tr.speakerIds.length) trigs.push('指定成员:' + tr.speakerIds.join(','));
     if (tr.anyMessage) trigs.push('anyMessage');
-    if (Number(tr.probability) > 0) trigs.push('概率:' + tr.probability);
+    if (Number(tr.probability) > 0) trigs.push('传统概率:' + tr.probability);
     if (trigs.length) push('triggers', trigs.join('|'));
   } else if (t.includes('qq_wait_for_messages')) {
     push('timeoutMs', obj.timeoutMs != null ? obj.timeoutMs : '默认30000');
@@ -931,19 +931,57 @@ document.getElementById('v2ToolLogOutput').addEventListener('click', (ev) => {
 function renderV2Memory() {}
 function loadV2Memory() {}
 
+function wakeReasonLabel(value) {
+  const raw = String(value || '无');
+  if (raw === 'direct:followup') return '点名后追问';
+  if (raw.startsWith('speaker:')) return '指定成员';
+  const tag = raw.split(':', 1)[0].toLowerCase();
+  const labels = typeof LIVE_TRIGGER_TAG_LABELS === 'object' ? LIVE_TRIGGER_TAG_LABELS : {};
+  return Object.hasOwn(labels, tag) ? labels[tag] : raw;
+}
+
+function describeGroupCadence(row) {
+  const d = row?.groupCadence;
+  if (!d || row.isAllowed === false) {
+    return { summary: row?.isAllowed === false ? '未准入' : '暂无插话数据', detail: '' };
+  }
+  const pct = v => Number.isFinite(v) ? Number((v * 100).toFixed(3)) + '%' : '—';
+  const level = { quiet: '冷清', normal: '正常', busy: '热聊', flood: '刷屏' }[d.level];
+  const stop = {
+    disabled: '群聊引擎未开启', paused: '已暂停', muted: '群内禁言', post_mute: '等待明确 @',
+    at_only: '仅 @ 或引用', anyMessage: '全部消息触发，跳过抽选', eco: '省流模式关闭随机插话',
+    zero: '随机插话已关闭',
+  }[d.blocked];
+  const result = stop || (Number.isFinite(d.probability)
+    ? '合格消息抽选率 ' + pct(d.probability) : '暂无抽选数据');
+  const summary = [level, d.dynamic === false && '调频关闭', result,
+    !stop && (d.nightQuiet ? '夜间静默' : d.cooling > 0 && '冷却中')].filter(Boolean).join(' · ');
+  const detail = [
+    Number.isFinite(d.at) && '快照 ' + new Date(d.at).toLocaleTimeString('zh-CN'),
+    level ? '近 5 分钟群友消息 ' + d.messageCount + ' 条' : '暂无活跃度数据',
+    !stop && d.dynamic && Number.isFinite(d.scale) && '调频 ×' + d.scale,
+    d.smartBase == null ? '传统兼容模式' : '智能插话基础概率 ' + pct(d.smartBase),
+    d.followUp && '对话余温生效',
+    '传统概率 ' + pct(d.legacy) + (d.legacyUsed ? '（生效）' : '（未生效）'),
+    d.cooldownSec == null ? '无智能冷却' : '冷却 ' + d.cooldownSec + ' 秒'
+      + (stop ? '（未启用）' : d.cooling > 0 ? '（剩 ' + d.cooling + ' 秒）' : ''),
+  ].filter(Boolean).join(' · ');
+  return { summary, detail };
+}
+
 function formatWakeStatus(r) {
   if (!r || !r.ok) return '<span class="meta">加载失败</span>';
   const wc = r.wakeConfig || {};
   const lines = [];
-  const mode = wc.mode === 'active' ? '活跃（任何消息都会唤醒）' : (wc.mode === 'diving' ? '潜水' : (wc.mode || '未知'));
+  const mode = wc.mode === 'active' ? '活跃' : (wc.mode === 'diving' ? '潜水' : (wc.mode || '未知'));
   lines.push(`<div><b>模式：</b>${esc(mode)}</div>`);
   lines.push(`<div><b>无限期：</b>${wc.infinite ? '是' : '否'}</div>`);
   const safety = r.wakeSafety || {};
   const badge = safety.guaranteed ? '🟢 已保证' : '🔴 无保证';
   lines.push(`<div><b>唤醒保证：</b>${badge}${safety.stale ? '（配置较旧，未确认）' : ''}</div>`);
   let next = '';
-  if (wc.mode === 'active' || wc.triggers?.anyMessage) {
-    next = '任何新消息都会唤醒';
+  if (wc.triggers?.anyMessage && (!r.groupCadence?.blocked || r.groupCadence.blocked === 'anyMessage')) {
+    next = '全部消息参与触发，受当前限频等条件约束';
   } else if (wc.sleepUntil) {
     const until = new Date(wc.sleepUntil).getTime();
     const remain = until - Date.now();
@@ -965,9 +1003,13 @@ function formatWakeStatus(r) {
   if (tr.question) conds.push('提问');
   if (tr.poke) conds.push('拍一拍');
   if (tr.anyMessage) conds.push('任何消息');
-  if (Number(tr.probability) > 0) conds.push('普通消息概率 ' + Number(tr.probability));
   lines.push(`<div><b>提前唤醒条件：</b>${conds.length ? esc(conds.join('；')) : '（无）'}</div>`);
-  lines.push(`<div><b>最近唤醒原因：</b>${esc(r.lastWakeReason || '-')}</div>`);
+  if (/^(?:(?:qq|wechat):)?group:/.test(r.key)) {
+    const { summary, detail } = describeGroupCadence(r);
+    lines.push(`<div><b>随机插话</b> · ${esc(summary)}</div>`);
+    if (detail) lines.push(`<div class="meta">${esc(detail)}。抽选率只针对通过筛选的消息，实际回复还受限频和模型判断影响。</div>`);
+  }
+  lines.push(`<div><b>最近唤醒原因：</b>${esc(wakeReasonLabel(r.lastWakeReason))}</div>`);
   lines.push(`<div><b>唤醒次数：</b>${Number(wc.wakeCount) || 0}</div>`);
   if (wc.confirmedAt) {
     const ago = Math.max(0, Math.round((Date.now() - wc.confirmedAt) / 60000));
@@ -1067,6 +1109,10 @@ function onV2ConfigEdit(ev) {
   if (!el || !el.closest || !el.closest('#section-social-v2')) return;
   if (!el.matches('input,select,textarea')) return;
   if (el.dataset?.noAutosave === '1') return;
+  if (ev.type === 'input' && ['v2ScChimeProb', 'v2ScCooldownSec', 'v2ProbSlider'].includes(el.id)) {
+    const status = document.getElementById('v2SliderMsg');
+    if (status) { status.textContent = '未保存，监控仍显示上次快照'; status.className = 'meta'; }
+  }
   if (V2_SELF_SAVING_CONTROL_IDS.has(el.id)) {
     updateV2PromptOverheadCard();
     return;
@@ -1149,15 +1195,18 @@ async function refreshV2Activity() {
 }
 document.getElementById('v2PauseBtn').addEventListener('click', async () => {
   await api('/api/socialV2/activity', 'POST', { paused: true });
+  if (typeof renderV2WakeMonitor === 'function') void renderV2WakeMonitor({ passive: true });
   refreshV2Activity();
 });
 document.getElementById('v2ResumeBtn').addEventListener('click', async () => {
   await api('/api/socialV2/activity', 'POST', { paused: false });
+  if (typeof renderV2WakeMonitor === 'function') void renderV2WakeMonitor({ passive: true });
   refreshV2Activity();
 });
 document.getElementById('v2ResetBtn')?.addEventListener('click', async () => {
   if (!(await uiConfirm('确定重置二代 AI 状态？\n将清空所有二代会话、唤醒配置、未读消息和定时器；工具调用日志会保留。'))) return;
   const r = await api('/api/socialV2/reset', 'POST', {});
+  if (r.ok && typeof renderV2WakeMonitor === 'function') void renderV2WakeMonitor({ passive: true });
   const msg = document.getElementById('v2ConfigMsg');
   const txt = r.ok ? '✅ 已重置二代状态' : ('❌ ' + (r.error || '失败'));
   if (msg) {

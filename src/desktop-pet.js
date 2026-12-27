@@ -105,7 +105,7 @@ export function buildOwnerRecentCrossChannelDialog({
     const channelLabel = resolveOwnerChannelLabel(k);
     for (let idx = 0; idx < recent.length; idx += 1) {
       const m = recent[idx];
-      if (!m) continue;
+      if (!m || m.heartShare) continue;
       const rawText = String(m.plain ?? m.text ?? '').replace(/\s+/g, ' ').trim();
       if (!rawText) continue;
       const ts = Number(m.ts ?? m.timestamp) || 0;

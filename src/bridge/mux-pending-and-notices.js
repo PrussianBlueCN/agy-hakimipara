@@ -3,6 +3,7 @@
  * (src/bridge/mux-pending-and-notices.js)
  */
 import { finishReplyTurn } from '../reply-completion.js';
+import { cancelRecalledMessage } from './message-intake.js';
 import crypto from 'node:crypto';
 import { createMuxQueue } from '../mux-queue.js';
 import { createTurnCollector } from '../turn-collector.js';
@@ -10,6 +11,7 @@ import { mdToPlain } from '../md-to-plain.js';
 import { sanitizeUntrustedText } from '../qq-model-view.js';
 import { parsePlatformKey, isPrivateSessionKey } from '../platform-key.js';
 import {
+  computeTurnReadOnlyLeaseMs,
   evaluateReplyGuard,
   executeHostLookupAsync,
   sanitizeInterceptPreview,
@@ -20,13 +22,86 @@ import { detectEmptyToolPromise, buildEmptyPromiseNudgePrompt } from '../empty-p
 import { lookupMemeOnline, sanitizeMemeLookupTerm } from '../web-search.js';
 import { cleanSuspectedMemePhrase } from '../meme-suspect.js';
 import { SENSITIVE_RE } from '../sensitive.js';
+import { optionalImageCaption } from '../image-caption-policy.js';
 import { isSuppressedSendToolArgs, isSuppressedSendToolResult } from './bootstrap-fs-and-lock.js';
 import { recordGenerated, rememberGeneratedCallTask, takeGeneratedCallTask } from '../generated-preview.js';
 import { observeFactCheckToolCall, observeFactCheckToolResult } from '../fact-check.js';
 import { loadMonitor } from '../load-monitor.js';
 import { resolveEffectiveContextGuard } from '../agy-client.js';
+import { QQ_POKE_TURN, clearQqPokeTurn, getQqPokeTurn, setQqPokeTurn, qqPokeTextClaims } from './qq-poke-turn.js';
+
+// Keep the bound turn through final XML processing. A later wake can already
+// have installed a different context on the same conversation.
+export function bindMuxPokeTurn(st, key, data, previous) {
+  const expected = data?.wakeTiming?.[QQ_POKE_TURN];
+  if (previous && previous.expected !== expected) clearQqPokeTurn(previous.st, previous.expected);
+  const target = parsePlatformKey(key);
+  if (!st || target?.kind !== 'group' || (target.platform && target.platform !== 'qq')) return null;
+  const marker = expected === undefined ? getQqPokeTurn(st) : expected;
+  if (expected && !getQqPokeTurn(st)) setQqPokeTurn(st, expected);
+  // An ordinary turn can supersede a poke before its final event arrives.
+  // Retain its identity to reject that stale event but leave its actions alone.
+  if (!marker && !previous) return null;
+  return { st, expected: marker, pure: marker?.kind === 'reply', turnId: data?.turnId, turn: data?.turn };
+}
+
+export function releaseMuxPokeTurn(bound, data) {
+  if (!bound) return null;
+  if ((bound.turnId && data?.turnId && String(bound.turnId) !== String(data.turnId))
+      || (bound.turn != null && data?.turn != null && String(bound.turn) !== String(data.turn))) return false;
+  if (!bound.expected) return null;
+  clearQqPokeTurn(bound.st, bound.expected);
+  return bound;
+}
+
+// Remove only the action. Preserve text, reply target and read watermark even
+// for a model that emitted a poke on a reply or a standalone silent envelope.
+export function applyMuxPokePolicy(env, bound) {
+  if (bound?.pure && env?.kind === 'reply' && qqPokeTextClaims.has(bound.expected)) {
+    return { kind: 'silent', throughSeq: env.throughSeq };
+  }
+  if (!bound || !env?.pokeTarget) return env;
+  const attrs = { ...env.attrs };
+  for (const name of ['poke', 'pokeUserId', 'poke-user']) delete attrs[name];
+  return { ...env, attrs, pokeTarget: '' };
+}
 
 const HARD_PROOF_OR_CODE_RE = /(?:证明|推导|微积分|矩阵|定理|方程|复杂度|源码|编译|报错|stack\s*trace|function\s*\(|```|\$\$|\\frac|\\int|\\sum)/i;
+
+const IMAGE_SEND_TOOL = /^mcp__(?:onebot|onebot-safe)__qq_(?:codex_generate_image|send_generated_image)$/;
+
+// 配文一旦交给工具处理，即便回执未注明 captionSent 也不重试，避免重复或绕过禁发。
+function bareImageCall(tool, rawArgs) {
+  if (!IMAGE_SEND_TOOL.test(tool)) return false;
+  try {
+    const args = typeof rawArgs === 'string' ? JSON.parse(rawArgs) : rawArgs;
+    const nested = args?.arguments ?? args?.input ?? args;
+    const body = typeof nested === 'string' ? JSON.parse(nested) : nested;
+    return !!body && typeof body === 'object' && !Array.isArray(body) && !body.resendOnly
+      && !String(args?.caption ?? '').trim() && !String(body.caption ?? '').trim();
+  } catch {
+    return false;
+  }
+}
+
+function bareImageReceipt(tool, text, key) {
+  if (!IMAGE_SEND_TOOL.test(tool)) return false;
+  try {
+    const receipt = JSON.parse(text);
+    return receipt?.ok === true && key && receipt.key === key && !receipt.captionSuppressed
+      && (receipt.captionSent === undefined || receipt.captionSent === false);
+  } catch {
+    return false;
+  }
+}
+
+// 发图后只接受明确的单条文字回复。不要让宽松协议解析再次触发拍一拍、查询或其他动作。
+export function isExplicitImageReply(env, text, key, hasKnownTokenFragment) {
+  return env.kind === 'reply' && env.tagName === 'cat-reply' && env.messages.length === 1 && !env.recoveredLenient
+    && /^\s*<cat-reply(?:\s[^<>]*)?>[^<>]+<\/cat-reply\s*>\s*$/i.test(text)
+    && optionalImageCaption(env.messages[0], parsePlatformKey(key)?.kind, hasKnownTokenFragment)
+    && Object.keys(env.attrs || {}).every(k => ['seq', 'throughSeq', 'through-seq', 'reply', 'replyTo', 'replyToMessageId'].includes(k));
+}
 
 export function createMuxPendingAndNoticeHelpers({
   ownerContext,
@@ -202,6 +277,7 @@ export function createMuxPendingAndNoticeHelpers({
     const originals = [...(st.recentMessages || []), ...(st.unread || [])]
       .filter((m) => m && String(m.messageId ?? '') === messageId);
     if (!originals.length) return false;
+    for (const original of originals) cancelRecalledMessage(original);
 
     const placeholder = (m) => ({
       ...m,
@@ -315,7 +391,7 @@ export function createMuxPendingAndNoticeHelpers({
     const lkp = await runAsyncHostLookupForSession(key, lookupEnv, stFast);
     const prevLease = activeTurnReadOnlyLeases.get(canonFastKey);
     if (prevLease) {
-      activeTurnReadOnlyLeases.set(canonFastKey, { ...prevLease, expiresAt: Date.now() + 90_000 });
+      activeTurnReadOnlyLeases.set(canonFastKey, { ...prevLease, expiresAt: Date.now() + computeTurnReadOnlyLeaseMs(cfg) });
     }
     log(`[reserved2] ⚡ 同栈原位代查 <lookup type="${lkp.lookupType}" query="${lkp.query}"/> (${key}, 来源=${lkp.source || 'local'}, 命中 ${lkp.hitCount} 条)，0 拆建热续写二跳`);
     return {
@@ -529,7 +605,8 @@ export function createMuxPendingAndNoticeHelpers({
         return;
       }
       if (sendToolSucceeded) {
-        log(`工具已发送消息，跳过自动转发 (${key})`);
+        // 显式配文已由结构化回复路径处理；后备路径绝不转发标签原文。
+        if (!fastEnvelopeHandled) log(`工具已发送消息，跳过自动转发 (${key})`);
         resetExitingFarewell(`社交模式：${key} 工具发送后退场完成，回到观望`);
         return;
       }
@@ -763,7 +840,7 @@ export function createMuxPendingAndNoticeHelpers({
               armPendingWakeLease(key);
               const prevLease = activeTurnReadOnlyLeases.get(canonRescueKey);
               if (prevLease) {
-                activeTurnReadOnlyLeases.set(canonRescueKey, { ...prevLease, expiresAt: Date.now() + 90_000 });
+                activeTurnReadOnlyLeases.set(canonRescueKey, { ...prevLease, expiresAt: Date.now() + computeTurnReadOnlyLeaseMs(cfg) });
               }
               log(`[reserved2] 🚀 触发防长思考联网查梗救援 (${key}, query="${cleanMemeQuery}", hits=${lkp.hitCount})`);
               void deliverPrompt(key, rescuePrompt, {
@@ -918,7 +995,15 @@ export function createMuxPendingAndNoticeHelpers({
       const callId = frame.event.data?.callId;
       const rawArgs = frame.event.data?.arguments ?? frame.event.data?.input ?? frame.event.data;
       const effectiveSendCall = isSendToolName(toolName) && !isSuppressedSendToolArgs(rawArgs);
-      if (toolName && !effectiveSendCall) nonSendToolCounts.set(frame.sessionId, (nonSendToolCounts.get(frame.sessionId) || 0) + 1);
+      const turn = wakeTimings?.get(frame.sessionId);
+      if (effectiveSendCall && turn) {
+        turn.onlyBareImageCall = turn.onlyBareImageCall === undefined && bareImageCall(toolName, rawArgs);
+        turn.allowImageReply = false;
+      }
+      // 生图/补发兼具工具工作与发送。配文不应触发“未兑现承诺”补救，避免二次作画。
+      if (toolName && (!effectiveSendCall || IMAGE_SEND_TOOL.test(toolName))) {
+        nonSendToolCounts.set(frame.sessionId, (nonSendToolCounts.get(frame.sessionId) || 0) + 1);
+      }
       if (key) observeFactCheckToolCall(pendingFactCheckByKey?.get(key), toolName, callId, rawArgs);
       const args = sanitizeToolArgs(rawArgs);
       appendToolLog({ type: 'call', time: new Date().toISOString(), key, sessionId: frame.sessionId, tool: toolName, args });
@@ -972,6 +1057,9 @@ export function createMuxPendingAndNoticeHelpers({
           if (pendingSet.size === 0) pendingSendToolCalls.delete(frame.sessionId);
           if (!resultError) {
             if (!isSuppressedSendToolResult(resultBlock?.text, toolName)) {
+              const turn = wakeTimings?.get(frame.sessionId);
+              if (turn) turn.allowImageReply = turn.onlyBareImageCall && !sendToolSucceededSessions.has(frame.sessionId)
+                && bareImageReceipt(toolName, resultBlock?.text, key);
               sendToolSucceededSessions.add(frame.sessionId);
             }
           } else {
@@ -1099,7 +1187,7 @@ export function createMuxPendingAndNoticeHelpers({
         }
         const prevLease = activeTurnReadOnlyLeases.get(canonFastKey);
         if (prevLease) {
-          activeTurnReadOnlyLeases.set(canonFastKey, { ...prevLease, expiresAt: Date.now() + 90_000 });
+          activeTurnReadOnlyLeases.set(canonFastKey, { ...prevLease, expiresAt: Date.now() + computeTurnReadOnlyLeaseMs(cfg) });
         }
         armPendingWakeLease(key);
         v2TurnStartAt.delete(frame.sessionId);
@@ -1390,6 +1478,7 @@ export function createMuxStreamPumpAndAutoVoice({
       } finally {
         const social = getSocial();
         fastStreamStates.clear();
+        for (const wake of wakeTimings.values()) releaseMuxPokeTurn(wake.pokeTurn);
         wakeTimings.clear();
         activeTurnIds.clear();
         collectors.clear();

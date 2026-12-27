@@ -251,12 +251,19 @@ export function parseRelativeDueAt(text = '', nowMs = Date.now()) {
   return targetUtcMs;
 }
 
-const PROMISE_SKIP_RE = /[?？]|(?:吗|呢|么)$|如果|要是|假如|上次|已经|昨天|前天/;
+// User text can contain a forwarded promise or an idea the cat just proposed.
+// Neither creates a commitment, even if it contains a date or a trigger phrase.
+const PROMISE_INDIRECT_RE = /[「」『』“”"`]|(?:^|\n)\s*[/>]|\[CQ:|引用|转发|原话|你说我|听说|据说|你刚才说|你之前说|你提议|(?:他|她|朋友|同学|同事|家人)(?:说|提醒我)|玩笑|逗你|骗你的|随口说|举个例子|打个比方/;
+const PROMISE_HYPOTHETICAL_RE = /假装|假设|万一|假如|如果|要是/;
+const PROMISE_QUESTION_RE = /[?？]|(?:吗|呢|么|好不好|行不行|怎么样|如何|来着)$|(?:约好|说好|答应|保证).*吧$|要不|可不可以|能不能|不如/;
+const PROMISE_IDEA_RE = /只是想|心愿|愿望|希望我们|想(?:要)?(?:和|跟|与)你|想提醒我自己/;
+const PROMISE_DENIAL_RE = /不算数|取消约定|当我没说|(?:不(?:要|用|必|想|是|需要|会)?|没(?:有)?|别|无需|从未)(?:再|让你|给我|请你|真的|跟你|和你|曾经|和我|跟我|我)*(?:答应|提醒|保证|发誓|约好|说|约定|承诺|打算|准备|决定)/;
 const OWNER_PROMISE_PATTERNS = [
   /(?:记得|别忘了|一定要)?提醒我([^，。！？!?~～\n]{2,28})/,
-  /我(?:答应你|保证|发誓|决定|打算|准备)((?:今晚|明天|明早|明晚|后天|周末|这周末|下周)[^，。！？!?~～\n]{2,26})/,
-  /((?:今晚|明天|明早|明晚|后天|周末|这周末|下周)[^，。！？!?~～\n]{0,12}(?:考完|面完|忙完|写完|弄完|看完|去完)[^，。！？!?~～\n]{0,12}(?:跟你说|告诉你|找你|给你看))/,
-  /(?:我们|咱们)?(?:约好了?|说好了?)([^，。！？!?~～\n]{3,28})/,
+  // A declaration must start its own clause. “你想让我答应你” only reports a request.
+  /(?:^|[，,])\s*(?:另外|还有|然后|那|所以|这次|不过|好的?|行|嗯)?我(?:答应你|保证|发誓|决定|打算|准备)((?:今晚|明天|明早|明晚|后天|周末|这周末|下周)[^，。！？!?~～\n]{2,26})/,
+  /(?:^|[，,])\s*(?:我|那我|我会|等我|等|那就)?((?:今晚|明天|明早|明晚|后天|周末|这周末|下周)[^，。！？!?~～\n]{0,12}(?:考完|面完|忙完|写完|弄完|看完|去完)[^，。！？!?~～\n]{0,12}(?:跟你说|告诉你|找你|给你看))/,
+  /(?:^|[，,])\s*(?:那就|那)?(?:我们|咱们)?(?:就)?(?:约好了?|说好了?)([^，。！？!?~～\n]{3,28})/,
 ];
 const BOT_PROMISE_PATTERNS = [
   /我(?:答应你|帮你记着|到时候提醒你|明早叫你|准时叫你)([^，。！？!?~～\n]{3,28})/,
@@ -268,12 +275,21 @@ const BOT_PROMISE_PATTERNS = [
  */
 export function extractPromisesFromText(text = '', { isSelf = false, nowMs = Date.now() } = {}) {
   const raw = String(text ?? '').trim();
-  if (!raw || raw.length < 4 || raw.length > 220 || SENSITIVE_RE.test(raw)) return [];
+  if (!raw || raw.length < 4 || raw.length > 220 || SENSITIVE_RE.test(raw) || PROMISE_INDIRECT_RE.test(raw)) return [];
   const out = [];
   const patterns = isSelf ? BOT_PROMISE_PATTERNS : OWNER_PROMISE_PATTERNS;
-  for (const seg of raw.split(/[。！？!?~～；;\n]+/)) {
-    const s = seg.trim();
-    if (!s || PROMISE_SKIP_RE.test(s)) continue;
+  // Keep question marks until the clause has been checked for questions.
+  for (const seg of raw.split(/(?<=[?？])|[。！!~～；;\n]+/)) {
+    const sentence = seg.trim();
+    if (!sentence || /上次|已经|昨天|前天/.test(sentence)
+      || PROMISE_QUESTION_RE.test(sentence) || PROMISE_HYPOTHETICAL_RE.test(sentence)
+      || PROMISE_DENIAL_RE.test(sentence)) continue;
+    // A separate explicit request in the same message remains actionable.
+    // Parse its own time, never a date from the neighbouring suggestion.
+    const s = PROMISE_IDEA_RE.test(sentence)
+      ? sentence.split(/[，,]/).find(part => !PROMISE_IDEA_RE.test(part) && /提醒我|我(?:答应你|保证|发誓)/.test(part))?.trim()
+      : sentence;
+    if (!s) continue;
     for (const re of patterns) {
       const m = re.exec(s);
       if (!m) continue;
@@ -307,7 +323,9 @@ const PROMISE_GENERIC_TOKEN_RE = /^(?:明天|明早|明晚|今晚|后天|周末|
 export function matchCompletedPromises(text = '', openPromises = [], { includeBot = false } = {}) {
   const s = String(text ?? '').trim();
   if (!s || !Array.isArray(openPromises) || !openPromises.length) return [];
-  if (!hasPromiseCompletionCue(s) || /[?？]|(?:还没|没有|没能|没做|未能|尚未|没搞|没完成|如果|假如|等我|了吗|了没|了么)/.test(s)) return [];
+  if (!hasPromiseCompletionCue(s) || PROMISE_INDIRECT_RE.test(s) || PROMISE_HYPOTHETICAL_RE.test(s)
+    || PROMISE_IDEA_RE.test(s) || PROMISE_QUESTION_RE.test(s)
+    || /还没|没有|没能|没做|未能|尚未|没搞|没完成|等我|等你|了吗|了没|了么|希望/.test(s)) return [];
   const msgTokens = new Set(tokenizeMultilingual(s).filter((t) => t.length >= 2 && !PROMISE_GENERIC_TOKEN_RE.test(t)));
   const matchedIds = [];
   for (const p of openPromises) {

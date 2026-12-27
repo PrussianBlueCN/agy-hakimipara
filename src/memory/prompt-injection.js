@@ -6,7 +6,13 @@
  * - recheckFacts：预热到正式发送之间的二次可见性与归档状态核验；
  * - enqueueTrace / flushTraces / listRecentRecalls：异步微批落盘最近 300 条召回追踪记录。
  */
-import { formatFactByClarity, tokenizeMultilingual } from '../bm25-search.js';
+import { createRecallTraces } from './recall-traces.js';
+import { computeMemoryClarity, computeMemoryDecayFactor, isShortTermStateFact, formatFactByClarity, tokenizeMultilingual } from '../bm25-search.js';
+import { parsePlatformKey } from '../platform-key.js';
+import { buildConflictConfirmationHint, classifyMemoryConfidence } from './memory-v3-intelligence.js';
+import { hasRelevantPendingClaim } from './pending-claim-hints.js';
+import { resolveOwnPlanHint } from './plan-status.js';
+import { resolvePeerPlanHint } from './plan-peer.js';
 import {
   formatMultiDimAffectionPrompt,
   roundAffectionScore,
@@ -24,6 +30,11 @@ import {
 import { appendLinkedGroupInjections } from './linked-groups.js';
 import { safeParseJsonArray, safeParseJsonObj } from './profile-json.js';
 import { sanitizeDisplayName } from './text-and-member-heuristics.js';
+
+function exactSpeakerId(value) {
+  if (typeof value !== 'string' && !Number.isSafeInteger(value)) return '';
+  return /^[1-9]\d{0,23}$/.test(String(value)) ? String(value) : '';
+}
 
 export function createPromptInjectionMethods({
   db,
@@ -106,7 +117,7 @@ export function createPromptInjectionMethods({
     return '';
   }
 
-  function recheckFacts(candidates, scope, isPrivate, owner, isWechat, interop) {
+  function recheckFacts(candidates, scope, isPrivate, owner, isWechat, interop, nowMs) {
     if (!candidates.length) return [];
     const plan = buildOwnerInteropPlan(scope, isPrivate, owner, isWechat, interop);
     const ids = candidates.filter((f) => f && !f.no_inject && !f.noInject).map((f) => f.id);
@@ -115,59 +126,73 @@ export function createPromptInjectionMethods({
       AND f.scope NOT LIKE 'private:%' AND f.scope NOT LIKE '%:private:%' AND LOWER(f.scope) <> 'desktop:pet'`;
     return prepareRecallStmt(`SELECT f.* FROM json_each(?) ids JOIN memory_facts f ON f.id=ids.value
       WHERE f.archived=0 AND COALESCE(f.no_inject,0)=0 AND ${visibility}
+      AND NOT (f.kind='habit' AND f.category='候选习惯') AND COALESCE(f.superseded_by,0)=0
       AND (f.scope IN (${placeholders})${plan.crossScopeOwnerFts}) ORDER BY ids.key`)
-      .all(JSON.stringify(ids), ...plan.scopes, ...plan.crossOwnerArgs);
+      .all(JSON.stringify(ids), ...plan.scopes, ...plan.crossOwnerArgs)
+      .filter(row => computeMemoryDecayFactor(row.updated_at || row.created_at, nowMs, {
+        isTransient: isShortTermStateFact(row.content), importance: row.importance,
+      }) > 0);
   }
 
-  const traces = [];
-  let traceTimer;
-  function enqueueTrace(row) {
-    if (traces.length >= 128) { traces.shift(); metrics.traceDrops++; }
-    traces.push(row);
-    traceTimer ??= setImmediate(flushTraces);
-  }
+  const { enqueueTrace, flushTraces, listRecentRecalls } = createRecallTraces({ db, metrics, isClosed });
+  const proactiveRecallCooldowns = new Map();
+  const conflictHintCooldowns = new Map();
 
-  function flushTraces() {
-    if (traceTimer) clearImmediate(traceTimer);
-    traceTimer = null;
-    if (!traces.length) return;
-    try {
-      db.exec('SAVEPOINT recall_trace');
-      const insert = db.prepareCached('INSERT INTO memory_recalls(scope,speaker_id,query,hit_count,preview,created_at) VALUES (?,?,?,?,?,?)');
-      for (const row of traces) insert.run(...row);
-      db.exec('DELETE FROM memory_recalls WHERE id < (SELECT id FROM memory_recalls ORDER BY id DESC LIMIT 1 OFFSET 299)');
-      db.exec('RELEASE recall_trace');
-    } catch {
-      try { db.exec('ROLLBACK TO recall_trace; RELEASE recall_trace'); } catch {}
-      metrics.traceDrops += traces.length;
+  function visibleConflictHint({
+    sc, speakerId, roleBondSpeakerId, isPrivate, isWechatScope, ownerInterop, suppressRecentRepeats, nowMs,
+  }) {
+    // 核实只问当事人。群内最后到达的消息可能与本轮触发消息不同，不能据昵称或兜底账号猜身份。
+    const uid = exactSpeakerId(speakerId);
+    if (!uid || exactSpeakerId(roleBondSpeakerId) !== uid) return '';
+    const session = parsePlatformKey(sc);
+    if (!session && !(sc === 'desktop:pet' && uid === resolveOwnerQq())) return '';
+    if (session?.kind === 'private' && session.id !== uid) return '';
+
+    // 冲突记录只提供候选 ID。即使启用了跨端互通或群联动，也只在原会话核实两条本人事实。
+    const scopes = expandQqCompatibleScopes(sc);
+    const pending = db.prepareCached(`
+      SELECT left_fact_id, right_fact_id FROM memory_conflicts
+      WHERE scope IN (${scopes.map(() => '?').join(',')}) AND owner_uid = ? AND status = 'pending'
+      ORDER BY created_at DESC, id DESC LIMIT 8
+    `).all(...scopes, uid);
+    if (!pending.length) return '';
+    const ids = new Set(pending.flatMap(c => [c.left_fact_id, c.right_fact_id]));
+    const checked = recheckFacts(Array.from(ids, id => ({ id })), sc, isPrivate, uid, isWechatScope, ownerInterop, nowMs);
+    const visible = new Map();
+    for (const f of checked) {
+      if (f.owner_uid !== uid || !scopes.includes(f.scope)) continue;
+      if (f.visibility !== 'public' && !(isPrivate && f.visibility === 'dm')) continue;
+      if (f.fact_key?.startsWith('habit-candidate.')) continue;
+      // 自动入库按 ID 排列左右两侧，后补的旧事实可能排在右边。
+      if (classifyMemoryConfidence(f.content, f.quote).level !== 'confirmed') continue;
+      if (suppressRecentRepeats && recentInjectionTracker.isRecentlyInjected(trackingScope(sc), f, nowMs)) continue;
+      // 普通召回只显示模糊印象时，核实提示也不能还原原文。
+      if (['vivid', 'clear'].includes(computeMemoryClarity(f, nowMs).tier)) visible.set(f.id, f);
     }
-    traces.length = 0;
+    for (const pair of pending) {
+      const left = visible.get(pair.left_fact_id);
+      const right = visible.get(pair.right_fact_id);
+      if (!left || !right || left.visibility !== right.visibility) continue;
+      const hint = buildConflictConfirmationHint({
+        oldContent: left.content, newContent: right.content, newQuote: right.quote,
+      });
+      if (hint) return hint;
+    }
+    return '';
   }
 
-  function listRecentRecalls({ scope = '', limit = 40 } = {}) {
-    if (isClosed()) return [];
-    const lim = Math.min(100, Math.max(1, Number(limit) || 40));
-    const sc = String(scope ?? '').trim();
-    flushTraces();
-    const rows = sc
-      ? db.prepareCached(`SELECT * FROM memory_recalls WHERE scope = ? ORDER BY id DESC LIMIT ?`).all(sc, lim)
-      : db.prepareCached(`SELECT * FROM memory_recalls ORDER BY id DESC LIMIT ?`).all(lim);
-    return rows.map((r) => ({
-      id: r.id,
-      scope: r.scope || '',
-      speakerId: r.speaker_id || '',
-      query: r.query || '',
-      hitCount: Number(r.hit_count) || 0,
-      preview: r.preview || '',
-      createdAt: Number(r.created_at) || 0,
-    }));
+  function markHintDelivered(cache, key, nowMs) {
+    nowMs = Math.max(nowMs, cache.get(key) ?? -Infinity);
+    cache.delete(key);
+    if (cache.size >= 2048) cache.delete(cache.keys().next().value);
+    cache.set(key, nowMs);
   }
-
   function buildPromptInjection({
     scope = '',
     query = '',
     speakerId = '',
-    roleBondSpeakerId = speakerId,
+    roleBondSpeakerId: triggerSpeaker,
+    claimTurn = null,
     ownerInterop = null,
     maxChars = 640,
     recordTrace = false,
@@ -181,6 +206,7 @@ export function createPromptInjectionMethods({
     nowMs = Date.now(),
   } = {}) {
     if (isClosed()) return '';
+    const roleBondSpeakerId = triggerSpeaker === undefined ? speakerId : triggerSpeaker;
     const affCfg = getAffectionConfig();
     const sc = String(scope || '');
     const gm = /^(?:(?:qq|wechat):)?(group|private):(\d+)$/i.exec(sc);
@@ -207,7 +233,7 @@ export function createPromptInjectionMethods({
     }
     // 同一轮预热和发送之间可能发生归档、改写或关闭注入。
     const rawFacts = Array.isArray(precomputedFacts)
-      ? recheckFacts(precomputedFacts, sc, isPrivate, resolvedOwnerUid, isWechatScope, ownerInterop)
+      ? recheckFacts(precomputedFacts, sc, isPrivate, resolvedOwnerUid, isWechatScope, ownerInterop, nowMs)
       : recall({
         scope: sc,
         query,
@@ -312,7 +338,8 @@ export function createPromptInjectionMethods({
           const isDueSoon = dueAt > 0 && dueAt <= (Number(nowMs) || Date.now()) + 12 * 3600_000;
           const hasLexOverlap = qToks.size > 0 && tokenizeMultilingual(p.content).some((t) => t.length >= 2 && qToks.has(t));
           if (!isDueSoon && !hasLexOverlap) continue;
-          const actorLabel = p.actor === 'bot' ? '你答应过' : '对方约好';
+          const actorLabel = p.actor === 'bot' ? '你答应过'
+            : /^(?:我)?(?:答应|承诺|保证|发誓)/.test(p.source_quote || '') ? '对方明确答应过' : '对方提过的待办';
           const dueNote = dueAt > 0
             ? (dueAt <= (Number(nowMs) || Date.now()) ? '·已到点' : '·即将到期')
             : '';
@@ -441,16 +468,71 @@ export function createPromptInjectionMethods({
       if (bl.startsWith('- [手账小提醒]')) diaryReminderLine = bl;
       else lines.push(bl);
     }
-    if (!lines.length && !diaryReminderLine) return '';
+    const cooldown = 12 * 3600_000;
+    const conflictKey = JSON.stringify([canonTrackScope, exactSpeakerId(speakerId)]);
+    const canVerify = sc && (nowMs - (conflictHintCooldowns.get(conflictKey) ?? -Infinity)) >= cooldown;
+    const canFollowUp = nowMs - (proactiveRecallCooldowns.get(canonTrackScope) ?? -Infinity) >= cooldown;
+    // query 含昵称和前文。两类追问都只能使用当前快照中核实过的本人原话。
+    const session = claimTurn && parsePlatformKey(sc);
+    const uid = exactSpeakerId(claimTurn?.userId);
+    const personalTurn = uid && session && (!session.platform || session.platform === 'qq')
+      && uid === exactSpeakerId(speakerId) && uid === exactSpeakerId(roleBondSpeakerId)
+      && (session.kind === 'private' ? session.id === uid : triggerSpeaker !== undefined)
+      ? { userId: uid, text: claimTurn.text } : null;
+    let pendingHint = '', conflictHint = '', planHint = '';
+    let needsVerification = false;
+    if (personalTurn && (canVerify || canFollowUp)) {
+      try {
+        needsVerification = hasRelevantPendingClaim({
+          db, scopes: expandQqCompatibleScopes(sc), uid, isPrivate, text: personalTurn.text, nowMs,
+        });
+        if (canVerify && needsVerification) {
+          pendingHint = '- [待核实提示] 只接着对方刚聊的主题，若近况尚未说清，可自然问本人一句。不要暗示已有结论或转述猜测。';
+          lines.unshift(pendingHint);
+        }
+      } catch { needsVerification = true; }
+    }
+    if (canVerify && !pendingHint) {
+      try {
+        conflictHint = visibleConflictHint({
+          sc, speakerId, roleBondSpeakerId, isPrivate, isWechatScope, ownerInterop, suppressRecentRepeats, nowMs,
+        });
+        if (conflictHint) {
+          conflictHint = '- ' + conflictHint;
+          lines.push(conflictHint);
+        }
+      } catch {}
+    }
     const header = isPrivate ? '【L1/L2 私聊与跨场景记忆召回】' : '【L1/L2 分层长期记忆召回】';
-    const rawBody = `${header}\n${lines.join('\n')}`;
+    let rawBody = lines.length ? `${header}\n${lines.join('\n')}` : header;
     const cap = Math.max(150, Math.min(1200, Number(maxChars) || 640));
+    if (personalTurn && canFollowUp && !needsVerification && !conflictHint && rawBody.length < cap) {
+      try {
+        const visible = new Set(renderedFacts.map(f => f.id));
+        const input = {
+          db, currentScope: sc, isPrivateSession: isPrivate, currentTurn: personalTurn, nowMs,
+          expandQqCompatibleScopes, localFacts: facts.filter(f => visible.has(f.id)), precomputedFacts,
+        };
+        // 先核对原群的公开计划。未点名也可匹配，但归属有歧义时不能改问发言人自己的同名计划。
+        const peerHint = isPrivate ? null : resolvePeerPlanHint(input);
+        const hint = peerHint ?? resolveOwnPlanHint(input);
+        if (hint && rawBody.length + 3 + hint.length <= cap) {
+          planHint = '- ' + hint;
+          lines.push(planHint);
+          rawBody += '\n' + planHint;
+        }
+      } catch { /* 查不到来源或后续状态时跳过回访，普通记忆仍可用。 */ }
+    }
+    if (!lines.length && !diaryReminderLine) return '';
     const trimmedBody = lines.length ? (rawBody.length <= cap ? rawBody : `${rawBody.slice(0, cap - 1)}…`) : header;
     const finalText = diaryReminderLine ? `${trimmedBody}\n${diaryReminderLine}` : trimmedBody;
     let confirmed = false;
     const confirm = (prompt) => {
       if (isClosed() || confirmed || !prompt?.includes(finalText)) return;
       confirmed = true;
+      const verification = pendingHint || conflictHint;
+      if (verification && finalText.includes(verification)) markHintDelivered(conflictHintCooldowns, conflictKey, nowMs);
+      if (planHint && finalText.includes(planHint)) markHintDelivered(proactiveRecallCooldowns, canonTrackScope, nowMs);
       const shown = renderedFacts.filter((row) => finalText.includes(row.line));
       metrics.delivered += shown.length;
       metrics.quoted += shown.filter((row) => row.quoted).length;

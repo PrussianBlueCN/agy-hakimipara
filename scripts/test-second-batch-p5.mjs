@@ -1,3 +1,4 @@
+import { createGroupIcebreaker } from '../src/bridge/group-icebreaker.js';
 import { fileURLToPath as __shimFileUrl } from 'node:url';
 import { dirname as __shimDir, resolve as __shimResolve } from 'node:path';
 import { installSplitSourceTestShim as __installSplitShim } from './helpers/split-source-test-shim.mjs';
@@ -533,7 +534,7 @@ test('security P2 batch (P2-1 ~ P2-11): 架构迁移/缓存淘汰/解压限制/�
   assert.equal(setRes.key, 'group:12345');
 
   // P2-2: registerCatClientConversation 内存 Set + renameSync 重试
-  const lsSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'client-ls-runner.js'), 'utf8');
+  const lsSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'client-ls', 'conversation-registry.js'), 'utf8');
   assert.match(lsSrc, /registeredCatConvMemory/);
   assert.match(lsSrc, /EPERM/);
 
@@ -1430,6 +1431,7 @@ test('issue #16 分群冒泡：只调度选中的白名单群、管理员私聊�
   const wakes = [];
   const sandbox = {
     cfg,
+    ice: createGroupIcebreaker({ cfg }),
     currentMode: 'reserved2',
     socialV2: { paused: false },
     parsePlatformKey: (k) => {

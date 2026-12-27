@@ -12,6 +12,7 @@ import zlib from 'node:zlib';
 import { test } from 'node:test';
 import {
   INSTALL_META_FILE,
+  REQUIRED_VERIFY_FILES,
   checkPluginUpdate,
   clearLocalVersionInfoCache,
   compareVersions,
@@ -23,6 +24,7 @@ import {
   normalizeUpdaterConfig,
   performOnlineUpdate,
   readResponseBytesWithIdleTimeout,
+  requiresManualMerge,
   resolveUpdaterTarget,
   runCommandAsync,
 } from '../src/self-updater.js';
@@ -683,6 +685,81 @@ test('BetaUpdater-6: system-proxy 收到响应头后断流 AbortSignal 即时中
   );
   assert.equal(hungChild.timedOut, true);
   assert.equal(hungChild.idleTimedOut, true);
+});
+
+test('无 .git 的 custom 安装副本可检查更新，控制台和更新器在覆盖来源或实际目标前拒绝操作', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'custom-installed-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const target = path.join(dir, 'plugins', 'agy-hakimipara');
+  const meta = path.join(target, INSTALL_META_FILE);
+  seedMinimalPluginDir(target, '4.9.10');
+  assert.equal(requiresManualMerge(target), false);
+  for (const branch of ['main', 'beta', 'custom-demo']) {
+    fs.writeFileSync(meta, JSON.stringify({ branch }));
+    assert.equal(requiresManualMerge(target), false);
+  }
+  assert.equal(getLocalVersionInfo(target, { force: true }).branch, 'custom-demo');
+  const marker = '\uFEFF' + JSON.stringify({ branch: 'custom', version: '4.9.10' });
+  fs.writeFileSync(meta, marker);
+  assert.equal(requiresManualMerge(target), true, '不能受旧版本缓存影响');
+  const handler = createUsageAndSystemRoutes({
+    getCfg: () => ({}), ROOT: dir, CODE_ROOT: dir,
+    getInstalledPluginDir: () => target,
+    checkPluginUpdate: async ({ codeRoot }) => ({ ok: true, checkedRoot: codeRoot }),
+    performOnlineUpdate: async () => assert.fail('不应执行更新'),
+  });
+  const call = async (method, action) => {
+    let result;
+    await handler({ method, headers: {} }, {}, new URL('/api/system/update-' + action, 'http://localhost'), {
+      readBody: async () => assert.fail('拦截前不应读取或持久化更新请求'),
+      sendJson: (body, status = 200) => { result = { body, status }; },
+    });
+    return result;
+  };
+  const check = await call('GET', 'check');
+  assert.equal(check.body.checkedRoot, target);
+  assert.equal(check.body.manualMerge, true);
+  assert.equal((await call('POST', 'apply')).status, 409);
+  for (const [codeRoot, targetPluginDir] of [[dir, target], [target, dir]]) {
+    const events = [];
+    await assert.rejects(performOnlineUpdate({
+      codeRoot, targetPluginDir, branch: 'beta',
+      fetchImpl: () => assert.fail('不应发起下载'),
+      onProgress: evt => events.push(evt.stage),
+    }), /update:preview/);
+    assert.deepEqual(events, []);
+  }
+  assert.equal(fs.readFileSync(meta, 'utf8'), marker);
+  assert.deepEqual(fs.readdirSync(dir), ['plugins']);
+});
+
+test('下载期间目标切换为 custom 时，在写入首个文件之前停止升级', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'custom-during-update-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const target = path.join(dir, 'installed');
+  const source = path.join(dir, 'upstream');
+  seedMinimalPluginDir(target, '4.9.10');
+  seedMinimalPluginDir(source, '4.9.11');
+  for (const parts of REQUIRED_VERIFY_FILES) {
+    const file = path.join(source, ...parts);
+    if (fs.existsSync(file)) continue;
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, 'mock runtime');
+  }
+  const changed = path.join(target, INSTALL_META_FILE);
+  const stages = [];
+  await assert.rejects(performOnlineUpdate({
+    codeRoot: dir, targetPluginDir: target, sourceTarballDir: source,
+    onProgress({ stage }) {
+      stages.push(stage);
+      if (stage === 'download') fs.writeFileSync(changed, JSON.stringify({ branch: 'custom' }));
+    },
+  }), /update:preview/);
+  assert.ok(stages.includes('download'));
+  assert.equal(stages.includes('sync'), false);
+  assert.equal(requiresManualMerge(target), true);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(target, 'package.json'), 'utf8')).version, '4.9.10');
+  assert.deepEqual(fs.readdirSync(dir).sort(), ['installed', 'upstream']);
 });
 
 test('custom 分支保留上游检查并在备份或覆盖前拒绝在线更新', async (t) => {

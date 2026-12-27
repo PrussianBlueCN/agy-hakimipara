@@ -10,7 +10,7 @@
  */
 import { rankByBm25 } from '../bm25-search.js';
 import { getAffectionBeijingDate } from '../affection-system.js';
-import { groundSleepFact } from '../cat-memory-v20.js';
+import { tagSourceTexts, writeSleepFacts } from './claim-sources.js';
 import {
   extractInterestTagsFromTexts,
   filterEventsWithAntiFeedbackFirewall,
@@ -183,7 +183,7 @@ export function createWikiDlqAndRelationMethods({
         ORDER BY created_at DESC LIMIT 80
       `).all(sc, dayWindowStart);
       const speakers = [...new Set(evs.map((e) => sanitizeDisplayName(e.nickname, 24) || e.user_id).filter(Boolean))].slice(0, 8);
-      const hotTags = extractInterestTagsFromTexts(evs.map((e) => e.text), 6);
+      const hotTags = extractInterestTagsFromTexts(tagSourceTexts(evs.map((e) => e.text)), 6);
       const isPriv = /^(?:(?:qq|wechat):)?private:/i.test(sc);
       const diaryScopes = expandQqCompatibleScopes(sc);
       const diaryHolders = diaryScopes.map(() => '?').join(', ');
@@ -438,30 +438,9 @@ export function createWikiDlqAndRelationMethods({
         if (currentJob.payload_json !== row.payload_json) return { ok: false, id: Number(id), error: 'dlq_source_changed_retry' };
         const privM = /^(?:(?:qq|wechat):)?private:(\d+)/i.exec(sc);
         const isPriv = Boolean(privM);
-        const ownerUid = privM ? privM[1] : '';
-        for (const f of (Array.isArray(out?.facts) ? out.facts : [])) {
-          const gCheck = groundSleepFact(f?.content, fw.events);
-          if (!gCheck.ok) {
-            writeAudit('ground_reject', 'fact', sc, '', `${gCheck.reason}: ${String(f?.content || '').slice(0, 72)}`, nowMs);
-            continue;
-          }
-          const added = addFact({
-            scope: sc,
-            kind: 'llm_sleep',
-            source: 'sleep_llm',
-            category: f.category || '其他',
-            factKey: f.factKey || '',
-            ownerUid: f.ownerUid || ownerUid,
-            visibility: isPriv ? 'dm' : 'public',
-            content: f.content,
-            hooks: f.hooks,
-            quote: gCheck.quote,
-            importance: f.importance || 3,
-            nowMs,
-          });
-          if (added.ok && !added.merged) factsAdded += 1;
-        }
-        if (!isPriv && out?.summary) saveGroupMemory({ scope: sc, summary: out.summary, nowMs });
+        const batch = writeSleepFacts({ scope: sc, events: fw.events, out, nowMs, addFact, writeAudit });
+        factsAdded += batch.factsAdded;
+        if (!isPriv && batch.summary) saveGroupMemory({ scope: sc, summary: batch.summary, nowMs });
         if (payload.maxEventId > 0) {
           setWatermark(sc, { lastEventId: payload.maxEventId, lastEventTs: payload.maxEventTs || nowMs, nowMs });
         }

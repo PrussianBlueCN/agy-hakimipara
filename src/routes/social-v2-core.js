@@ -1,12 +1,13 @@
+import { isHeartShareTurn } from '../bridge/owner-heart-share.js';
 import { applyAffectionMood } from '../affection-mood.js';
 import { collectToolDiaryTags } from '../bridge/role-diary-turn.js';
 import { recordReplySuccess } from '../reply-completion.js';
 import { sessionSendConfig } from '../send-limits.js';
+import { isImageCaptionLocked } from '../image-caption-policy.js';
+import { getQqPokeTurn, qqPokeTextClaims } from '../bridge/qq-poke-turn.js';
 import {
-  MAX_CUSTOM_PRESETS,
-  VALID_SOCIAL_V2_PRESETS,
-  clonePlainJson,
-  createSocialV2RouteHelpers,
+  MAX_CUSTOM_PRESETS, VALID_SOCIAL_V2_PRESETS,
+  clonePlainJson, createSocialV2RouteHelpers,
   isPlainObj,
   isValidSocialV2ActivePreset,
   parseOptionalFiniteNumber,
@@ -76,6 +77,26 @@ import {
   buildProviderPersonaBlock,
 } from '../owner-context.js';
 
+
+// send-message and send-burst share one reply opportunity with <cat-reply>.
+// Keep individual guard checks (including line-anchored rules) before joining.
+function preparePokeText(st, target, key, messages, sendCfg, sendJson, hasKnownTokenFragment) {
+  if (target.kind !== 'group' || (target.platform && target.platform !== 'qq')) return null;
+  const turn = getQqPokeTurn(st);
+  if (turn?.kind !== 'reply') return null;
+  if (qqPokeTextClaims.has(turn)) {
+    sendJson({ ok: true, key, sent: 0, sentToChat: false, retryable: false, skippedByPokeTurn: true,
+      nextAction: '本轮拍一拍已回应，不要重复发送。' });
+    return false;
+  }
+  if (messages.length <= 1 || messages.length > (Number(sendCfg.burstMaxMessages) || 8)) return turn;
+  const combined = messages.join(' ');
+  if (combined.length <= (Number(sendCfg.maxMessageChars) || 500)
+      && messages.every(m => evaluateReplyGuard(m, { hasKnownTokenFragment }).allowed)) {
+    messages.splice(0, messages.length, combined);
+  }
+  return turn;
+}
 
 function parseSnapshotMessageId(value) {
   if (typeof value !== 'number' && (typeof value !== 'string' || !/^-?\d+$/.test(value))) return null;
@@ -545,6 +566,12 @@ export function createSocialV2CoreRoutes(ctx) {
         return true;
       }
       const stBurst = ctx.getSocialV2State(key);
+      if (isImageCaptionLocked(stBurst, req.headers['x-agent-token'])) {
+        sendJson({ ok: true, key, sent: 0, skippedByImageCaption: true, retryable: false, nextAction: '图片已送达，本轮不再另发文字，请勿重发或重画。' });
+        return true;
+      }
+      const pokeTurn = preparePokeText(stBurst, target, key, messages, sendCfgBurst, sendJson, ctx.hasKnownTokenFragment);
+      if (pokeTurn === false) return true;
       const prepBurst = prepareOutboundV2Messages({
         rawMessages: messages,
         optKaomoji,
@@ -585,6 +612,7 @@ export function createSocialV2CoreRoutes(ctx) {
         const providerTailBurst = Boolean(useFastRetB && messages.length > 1 && ctx.ownerContext?.isTargetKey?.(key));
         if (providerTailBurst) ctx.ownerContext.beginTailDelivery(key);
         let firstSentAtB = 0;
+        if (pokeTurn) qqPokeTextClaims.add(pokeTurn);
         const sentBurst = await ctx.sendMessagesV2(key, messages, delaysB, null, null, {
           onFirstBubbleSent: (at) => { firstSentAtB = at; },
           returnAfterFirst: useFastRetB,
@@ -604,6 +632,7 @@ export function createSocialV2CoreRoutes(ctx) {
             },
           } : {}),
         });
+        if (pokeTurn && !sentBurst?.length) qqPokeTextClaims.delete(pokeTurn);
         ctx.recordSentMessagesV2(key, sentBurst);
         const queuedTailB = sentBurst?.tailScheduled ? (Number(sentBurst.queuedTailCount) || 0) : 0;
         const acceptedB = sentBurst.length + queuedTailB;
@@ -617,6 +646,8 @@ export function createSocialV2CoreRoutes(ctx) {
         const splitWarnB = ctx.findSplitBoundaryWarning(messages);
         sendJson({ ok: true, key, sent: acceptedB, failed: messages.length - acceptedB, ...(queuedTailB > 0 ? { firstBubbleSent: true, queuedTail: queuedTailB } : {}), ...(prepBurst.kaomojiApplied ? { kaomoji: prepBurst.kaomojiApplied } : {}), ...(burstHintB ? { hint: burstHintB } : {}), ...(spaceWarnB ? { warn: spaceWarnB } : {}), ...(splitWarnB ? { splitWarn: splitWarnB } : {}) });
       } catch (error) {
+        // An empty receipt can also mean an acknowledgement timed out.
+        if (pokeTurn && error?._notSentOverWs === true && !error.sent?.length) qqPokeTextClaims.delete(pokeTurn);
         if (error?.sent?.length) ctx.recordSentMessagesV2(key, error.sent);
         const failedCnt = Math.max(0, messages.length - (Array.isArray(error?.sent) ? error.sent.length : 0));
         for (let i = 0; i < failedCnt; i++) {
@@ -668,6 +699,13 @@ export function createSocialV2CoreRoutes(ctx) {
         sendJson({ ok: false, error: 'replyToMessageId 必须是非零整数（消息 id 可能为负数）' }, 400);
         return true;
       }
+      const st = ctx.getSocialV2State(key);
+      if (isImageCaptionLocked(st, req.headers['x-agent-token'])) {
+        sendJson({ ok: true, key, sent: 0, skippedByImageCaption: true, retryable: false, nextAction: '图片已送达，本轮不再另发文字，请勿重发或重画。' });
+        return true;
+      }
+      const pokeTurn = preparePokeText(st, target, key, messages, sendCfg, sendJson, ctx.hasKnownTokenFragment);
+      if (pokeTurn === false) return true;
       if (kind === 'group') {
         const pText = ctx.botPermissions.evaluate({ action: 'sendText', actorRole: 'autonomous', groupId: String(id), sessionKey: key, commit: false });
         if (!pText.allowed) { sendJson({ ok: false, error: pText.reason }, 403); return true; }
@@ -676,7 +714,6 @@ export function createSocialV2CoreRoutes(ctx) {
           if (!pAt.allowed) { sendJson({ ok: false, error: pAt.reason }, 403); return true; }
         }
       }
-      const st = ctx.getSocialV2State(key);
       const prep = prepareOutboundV2Messages({
         rawMessages: messages,
         optKaomoji,
@@ -776,15 +813,28 @@ export function createSocialV2CoreRoutes(ctx) {
       if (st.sendTimes.length > 500) st.sendTimes = st.sendTimes.slice(-500);
       let quotedInfo = null;
       let actualReplyToMessageId = replyToMessageId;
+      if (pokeTurn) qqPokeTextClaims.add(pokeTurn);
       if (replyToMessageId !== undefined && replyToMessageId !== null && String(replyToMessageId).trim() !== '') {
-        const resolved = await ctx.resolveReplyTargetV2(st, kind, id, String(replyToMessageId).trim(), platform);
-        if (!resolved) {
+        let resolved;
+        try {
+          resolved = await ctx.resolveReplyTargetV2(st, kind, id, String(replyToMessageId).trim(), platform);
+        } catch (error) {
+          if (!pokeTurn) throw error;
+        }
+        const stalePoke = pokeTurn && getQqPokeTurn(st) !== pokeTurn;
+        if (!resolved || stalePoke) {
+          if (pokeTurn) qqPokeTextClaims.delete(pokeTurn);
           // 引用解析失败：回滚已预占的发送额度
           for (let i = 0; i < messages.length; i++) {
             const idx = st.sendTimes.indexOf(now);
             if (idx >= 0) st.sendTimes.splice(idx, 1);
           }
           ctx.saveSocialV2State({ key });
+          if (stalePoke) {
+            sendJson({ ok: true, key, sent: 0, sentToChat: false, retryable: false, skippedByPokeTurn: true,
+              nextAction: '拍一拍回合已结束，不再补发。' });
+            return true;
+          }
           sendJson({ ok: false, error: '无法解析被引用消息，请确认 message id 正确且属于当前会话（可用 qq_get_message_detail 查看）' }, 400);
           return true;
         }
@@ -809,7 +859,7 @@ export function createSocialV2CoreRoutes(ctx) {
         let stickerGateProb = 1;
         let shouldSendSticker = false;
         let autoStickerPicked = false;
-        const rawOptStickerId = typeof body.stickerId === 'string' ? body.stickerId.trim() : '';
+        const rawOptStickerId = !pokeTurn && typeof body.stickerId === 'string' ? body.stickerId.trim() : '';
         let effectiveStickerId = rawOptStickerId;
         if (effectiveStickerId && ctx.cfg.socialV2?.sticker?.enabled !== false && ctx.v2ToolEnabled('sendSticker')) {
           const stickerGate = evaluateStickerTurnGate(st, ctx.cfg.socialV2?.sticker?.sendProbability);
@@ -821,7 +871,7 @@ export function createSocialV2CoreRoutes(ctx) {
             shouldSendSticker = true;
           }
         } else if (
-          !effectiveStickerId
+          !pokeTurn && !effectiveStickerId
           && isPlainObj(ctx.cfg.socialV2?.smartChime)
           && ctx.cfg.socialV2?.sticker?.enabled !== false
           && ctx.v2ToolEnabled('sendSticker')
@@ -868,8 +918,8 @@ export function createSocialV2CoreRoutes(ctx) {
         let sentMessages = null;
         let firstSentAt = 0;
         let autoVoiceResult = null;
-        if (isPlainObj(ctx.cfg.socialV2?.smartChime)) {
-          const canAutoSpeak = platform === 'qq'
+        if (!pokeTurn && isPlainObj(ctx.cfg.socialV2?.smartChime)) {
+          const canAutoSpeak = platform === 'qq' && !isHeartShareTurn(st, key)
             && ctx.cfg.socialV2?.voice?.tts?.enabled === true
             && typeof ctx.speakVoiceV2 === 'function'
             && (kind !== 'group' || typeof ctx.botPermissions?.evaluate !== 'function' || ctx.botPermissions.evaluate({
@@ -945,6 +995,7 @@ export function createSocialV2CoreRoutes(ctx) {
             } : {}),
           });
         }
+        if (pokeTurn && !sentMessages?.length) qqPokeTextClaims.delete(pokeTurn);
         if (!firstSentAt && sentMessages.length) firstSentAt = Date.now();
         if (hasInlineAffection && sentMessages.length > 0) {
           st.lastAffectionEvalAt = now;
@@ -1121,6 +1172,7 @@ export function createSocialV2CoreRoutes(ctx) {
           ...(splitWarn ? { splitWarn } : {}),
         });
       } catch (error) {
+        if (pokeTurn && error?._notSentOverWs === true && !error.sent?.length) qqPokeTextClaims.delete(pokeTurn);
         if (error?.sent?.length) {
           ctx.recordSentMessagesV2(key, error.sent);
           ctx.log(`[reserved2] 工具统一发送部分成功 ${error.sent.length}/${messages.length} 条，已记录已发消息`);

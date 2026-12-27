@@ -582,6 +582,64 @@ test('Speedup 5a & 架构瘦身水位: Python 托管桥采用 0.35s/2.0s 自适�
   }
 });
 
+test('托管 Whale 轮询器只向支持成员定位且获准执行的接口发群拍一拍', (t) => {
+  const pyCheck = spawnSync('python3', ['-c', 'import sys; print(sys.version_info[0])'], { encoding: 'utf8' });
+  if (pyCheck.status !== 0) {
+    t.skip('当前环境无 python3，跳过引导脚本实跑验证');
+    return;
+  }
+  // 实跑生成的 Python 轮询器，用单批模拟响应替代网络和真实客户端。
+  const program = `__name__ = "test_bridge"
+${buildHakimiBridgeBootstrapPy()}
+from types import SimpleNamespace
+
+class StopPoll(BaseException):
+    pass
+
+def exercise(send, approved=True, controlled=True):
+    global _http_json
+    events = []
+    def fake_http(url, token, payload=None, timeout=22):
+        if payload is None:
+            if events:
+                raise StopPoll()
+            events.append(("due", "controlledPat=1" in url))
+            item = dict(id="act", kind="pat", chat="demo", chatUsername="demo@chatroom", patId="pat")
+            if controlled:
+                item.update(controlledPat=True, targetUid="12701", targetName="member")
+            return {"items": [item]}
+        if payload.get("phase") == "begin":
+            events.append(("begin", payload.get("targetUid")))
+            return {"ok": approved, "approved": approved}
+        events.append(("ack", payload["ok"]))
+        return {"ok": True}
+    _http_json = fake_http
+    try:
+        _aux_action_poller("http://localhost", "", SimpleNamespace(RUNTIME=SimpleNamespace(send_pat=send)))
+    except StopPoll:
+        return events
+
+calls = []
+def targeted(chat, wxid, pat_id, *, target_uid, target_name):
+    calls.append((chat, wxid, pat_id, target_uid, target_name))
+    return True
+def legacy(chat, wxid, pat_id):
+    calls.append((chat, wxid, pat_id))
+    return True
+
+assert exercise(targeted) == [("due", True), ("begin", "12701"), ("ack", True)]
+assert calls == [("demo", "demo@chatroom", "pat", "12701", "member")]
+assert exercise(legacy)[-1] == ("ack", False)
+assert exercise(targeted, approved=False)[-1] == ("ack", False)
+assert len(calls) == 1
+assert exercise(legacy, controlled=False)[-1] == ("ack", True)
+assert calls[-1] == ("demo", "demo@chatroom", "pat")
+`;
+  const run = spawnSync('python3', ['-X', 'utf8', '-'], { input: program, encoding: 'utf8', timeout: 10000 });
+  if (run.error?.code === 'ENOENT') return t.skip('未安装 python3');
+  assert.equal(run.status, 0, run.error?.message || run.stderr);
+});
+
 test('Whale 4.x 新版目录结构 (wechatauto 1.3.0.2) 与旧版双兼容: bridge_log 顶层导入、configure(root, path)、reload_config(*, config=) 与防误触发 os._exit(7)', (t) => {
   const pyCheck = spawnSync('python3', ['-c', 'import sys; print(sys.version_info[0])'], { encoding: 'utf8' });
   if (pyCheck.status !== 0) {
@@ -1350,4 +1408,42 @@ test('合并转发消息视频端到端可见性: formatForwardResponse 提取 v
   } finally {
     cleanTmpDir(tmpDir);
   }
+});
+
+test('Issue #328: 微信群聊多别名与唤醒词、180s 连续对话接续窗口与 @他人 拦截及 groupStyleManager 注入', async () => {
+  const {
+    collectWechatSelfAliases,
+    evaluateWechatGroupFollowup,
+    primaryWechatSelfName,
+    recordWechatCatchReply,
+  } = await import('../src/whale/parity-helpers.js');
+
+  assert.equal(primaryWechatSelfName('星璃猫, 小猫、璃宝/X'), '星璃猫');
+  const aliases = collectWechatSelfAliases({
+    selfName: '星璃猫, 小猫、璃宝/X',
+    activeRoleName: '傲娇猫娘',
+    bodySelfNames: ['哈基米'],
+    wakeKeywords: ['点歌', 'a'],
+  });
+  assert.equal(aliases.has('星璃猫'), true);
+  assert.equal(aliases.has('小猫'), true);
+  assert.equal(aliases.has('璃宝'), true);
+  assert.equal(aliases.has('傲娇猫娘'), true);
+  assert.equal(aliases.has('哈基米'), true);
+  assert.equal(aliases.has('点歌'), true);
+  assert.equal(aliases.has('x'), false, '单字符别名不应触发误点名');
+  assert.equal(aliases.has('a'), false, '单字符关键词不应触发误点名');
+
+  const st = { lastAiReplyAt: 100_000 };
+  recordWechatCatchReply(st, 'u1', 100_000);
+  assert.equal(evaluateWechatGroupFollowup(st, 'u1', { text: '然后呢？', nowMs: 110_000 }).isFollowup, true);
+  assert.equal(evaluateWechatGroupFollowup(st, 'u1', { text: '@小明 吃了吗', explicitAtSelf: false, nowMs: 115_000 }).isFollowup, false);
+  for (let i = 0; i < 6; i += 1) {
+    evaluateWechatGroupFollowup(st, `other_${i}`, { text: '路人聊天', nowMs: 120_000 + i * 1000 });
+  }
+  assert.equal(evaluateWechatGroupFollowup(st, 'u1', { text: '继续说', nowMs: 130_000 }).reason, undefined);
+  assert.equal(evaluateWechatGroupFollowup(st, 'u1', { text: '好久不见', nowMs: 320_000 }).isFollowup, false);
+  assert.equal(st._catchReplyMap.size, 0);
+  assert.equal(evaluateWechatGroupFollowup({ lastAiReplyAt: 500_000 }, 'u2', { text: '这个怎么弄？', nowMs: 520_000 }).isFollowup, true);
+  assert.equal(evaluateWechatGroupFollowup({ lastAiReplyAt: 500_000 }, 'u2', { text: '早上好', nowMs: 520_000 }).isFollowup, false);
 });

@@ -106,15 +106,21 @@ function buildTexV3Buffer({ format = 0, width = 16, height = 16, payload }) {
   ]);
 }
 
-test('1. update-apply 路由：400 参数校验失败不锁死 __qqCatUpdateBusy，异步/同步释放语义正确', async () => {
+test('1. update-apply 路由：400 参数校验失败不锁死 __qqCatUpdateBusy，异步/同步释放语义正确，保护分支拒绝覆盖', async (t) => {
   globalThis.__qqCatUpdateBusy = false;
   globalThis.__qqCatUpdateJob = null;
 
   let exitScheduled = false;
-  const routes = createUsageAndSystemRoutes({
+  // A real checkout can be on custom or detached. Use isolated fixtures for both policies.
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'update-route-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const managed = path.join(root, 'protected');
+  fs.mkdirSync(managed);
+  execFileSync('git', ['init', '--quiet', '--initial-branch=custom'], { cwd: managed, windowsHide: true });
+  const makeRoutes = (codeRoot, installed) => createUsageAndSystemRoutes({
     getCfg: () => ({}),
-    ROOT,
-    CODE_ROOT: ROOT,
+    ROOT: root,
+    CODE_ROOT: codeRoot,
     PROCESS_BOOT_ID: 'boot-test-1',
     STATE_DIR: os.tmpdir(),
     tokenLedger: null,
@@ -123,7 +129,7 @@ test('1. update-apply 路由：400 参数校验失败不锁死 __qqCatUpdateBusy
     getAgy: () => null,
     getMcpTransportMode: () => 'stdio',
     getRecentLogs: () => [],
-    getInstalledPluginDir: () => os.tmpdir(),
+    getInstalledPluginDir: () => installed,
     backupUserDataBeforeUpdate: () => {},
     performOnlineUpdate: async () => ({
       ok: true,
@@ -141,7 +147,8 @@ test('1. update-apply 路由：400 参数校验失败不锁死 __qqCatUpdateBusy
     },
   });
 
-  async function callApply(body) {
+  const ordinary = makeRoutes(root, root);
+  async function callApply(body, routes = ordinary) {
     const fakeUrl = { pathname: '/api/system/update-apply', searchParams: new URLSearchParams() };
     let codeOut = 200;
     let payloadOut = null;
@@ -156,6 +163,13 @@ test('1. update-apply 路由：400 参数校验失败不锁死 __qqCatUpdateBusy
   }
 
   try {
+    for (const guarded of [makeRoutes(managed, root), makeRoutes(root, managed)]) {
+      const blocked = await callApply({ channel: 'stable', restart: false }, guarded);
+      assert.equal(blocked.status, 409);
+      assert.match(blocked.json.error, /custom/);
+      assert.equal(globalThis.__qqCatUpdateBusy, false);
+      assert.equal(globalThis.__qqCatUpdateJob, null);
+    }
     const badChan = await callApply({ channel: 'invalid-channel' });
     assert.equal(badChan.status, 400);
     assert.equal(globalThis.__qqCatUpdateBusy, false, '400 channel 校验失败后必须释放 __qqCatUpdateBusy');

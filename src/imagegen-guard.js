@@ -11,6 +11,7 @@
 import crypto from 'node:crypto';
 import { getBeijingParts } from './agy-daily-schedule.js';
 import { parsePlatformKey } from './platform-key.js';
+import { isCodexDrawRequest } from './flow-options.js';
 
 export const DEFAULT_IMAGEGEN_GUARD_CONFIG = Object.freeze({
   whitelistEnabled: false,
@@ -368,7 +369,10 @@ export function resolveTurnImageCallerContext({
   const active = new Set(task?.expiresAt > nowMs && Array.isArray(task.requesterUserIds)
     ? task.requesterUserIds.map((id) => String(id ?? '').trim()).filter(Boolean) : []);
   const refs = new Set(Array.isArray(referenceMessageIds) ? referenceMessageIds.map(String) : []);
-  const imageIntent = (m) => IMAGE_INTENT_HINT_RE.test(String(m?.plain || m?.text || ''));
+  const imageIntent = (m) => {
+    const text = String(m?.plain ?? m?.text ?? '');
+    return IMAGE_INTENT_HINT_RE.test(text) || isCodexDrawRequest(text);
+  };
   const requestedId = String(requestMessageId ?? '').trim();
   if (requestedId) {
     const hit = unread.findLast((m) => mid(m) === requestedId)

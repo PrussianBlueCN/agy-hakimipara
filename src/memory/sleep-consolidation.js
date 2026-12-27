@@ -41,6 +41,7 @@ import {
   sanitizeDisplayName,
   summarizeActiveTimeSlot,
 } from './text-and-member-heuristics.js';
+import { selfReportFromQuote, tagSourceTexts, unverifiedSummary, witnessedGroupInteraction, writeSleepFacts } from './claim-sources.js';
 import { wikiDiaryDate } from './wiki-dlq-and-relations.js';
 
 export const HABIT_CORRECTION_CUE = /(?:别再|不要再|不许再|别这么|不要这么|别提|不要提|别聊|不要聊)/u;
@@ -329,7 +330,7 @@ export function createSleepConsolidationMethods({
           SELECT text FROM raw_events WHERE group_id = ? AND user_id = ? AND is_self = 0
           ORDER BY created_at DESC LIMIT 60
         `).all(pair.group_id, pair.user_id).map((m) => m.text);
-        const tags = extractInterestTagsFromTexts(msgs, 5);
+        const tags = extractInterestTagsFromTexts(tagSourceTexts(msgs), 5);
         const cur = db.prepareCached(`SELECT nickname, tags_json, aliases_json FROM member_profiles WHERE group_id = ? AND user_id = ?`).get(pair.group_id, pair.user_id);
         if (cur) {
           const cleanOld = safeParseJsonArray(cur.tags_json, 8).filter((t) => isCleanTagToken(t));
@@ -563,37 +564,13 @@ export function createSleepConsolidationMethods({
             }
             const privM = /^(?:(?:qq|wechat):)?private:(\d+)/i.exec(sc);
             const isPriv = Boolean(privM);
-            const ownerUid = privM ? privM[1] : '';
-            const batchFacts = [];
-            for (const f of (Array.isArray(out?.facts) ? out.facts : [])) {
-              const gCheck = groundSleepFact(f?.content, events);
-              if (!gCheck.ok) {
-                groundingDropped += 1;
-                writeAudit('ground_reject', 'fact', sc, '', `${gCheck.reason}: ${String(f?.content || '').slice(0, 72)}`, nowMs);
-                continue;
-              }
-              const added = addFact({
-                scope: sc,
-                kind: 'llm_sleep',
-                source: 'sleep_llm',
-                category: f.category || '其他',
-                factKey: f.factKey || '',
-                ownerUid: f.ownerUid || ownerUid,
-                visibility: isPriv ? 'dm' : 'public',
-                content: f.content,
-                hooks: f.hooks,
-                quote: gCheck.quote,
-                importance: f.importance || 3,
-                nowMs,
-              });
-              if (added.ok && !added.merged) llmFactsAdded += 1;
-              if (added.ok && f.content) batchFacts.push(f);
-            }
-            if (!isPriv && out?.summary) {
-              saveGroupMemory({ scope: sc, summary: out.summary, nowMs });
-            }
+            const batch = writeSleepFacts({ scope: sc, events, out, nowMs, addFact, writeAudit });
+            const { batchFacts, summary } = batch;
+            groundingDropped += batch.groundingDropped;
+            llmFactsAdded += batch.factsAdded;
+            if (!isPriv && summary) saveGroupMemory({ scope: sc, summary, nowMs });
 
-            if (out?.summary || batchFacts.length > 0) {
+            if (summary || batchFacts.length > 0) {
               // 水位仍按原始批次推进，日记只看本批真人消息的时间。
               const lastHumanMs = rawEvents.reduce((last, e) => e.isSelf ? last : Math.max(last, e.createdAt), 0);
               const diaryDate = wikiDiaryDate(lastHumanMs || maxEventTs);
@@ -603,13 +580,13 @@ export function createSleepConsolidationMethods({
                 `<!-- llm-diary -->`,
                 `# ${diaryDate} · ${isPriv ? '私聊日记' : '群聊纪要'} (${sc})`,
                 '',
-                out?.summary ? `## 阶段对话纪要\n${String(out.summary).trim()}\n` : '',
+                summary ? `## 阶段对话纪要\n${String(summary).trim()}\n` : '',
                 batchFacts.length
                   ? `## 新提炼事实\n${batchFacts.map((bf) => `- [${bf.category || '记录'}${bf.factKey ? ` · ${bf.factKey}` : ''}] ${bf.content}`).join('\n')}\n`
                   : '',
               ].filter(Boolean);
               const mergedMd = (prevDiary && prevDiary.markdown && prevDiary.markdown.includes('<!-- llm-diary -->'))
-                ? `${prevDiary.markdown.trim()}\n\n### 增量批次 (#${maxEventId})\n${out?.summary ? `${String(out.summary).trim()}\n` : ''}${batchFacts.map((bf) => `- ${bf.content}`).join('\n')}`.slice(0, 4000)
+                ? `${prevDiary.markdown.trim()}\n\n### 增量批次 (#${maxEventId})\n${summary ? `${String(summary).trim()}\n` : ''}${batchFacts.map((bf) => `- ${bf.content}`).join('\n')}`.slice(0, 4000)
                 : sectionLines.join('\n');
               if (upsertWikiPageRow({
                 wikiKey: diaryKey,
@@ -667,11 +644,11 @@ export function createSleepConsolidationMethods({
     };
   }
 
-  function getMemberAffinity(groupId, userId) {
-    if (isClosed()) return 20;
+  function getMemberAffinity(groupId, userId, missing = 20) {
+    if (isClosed()) return missing;
     const row = prepareRecallStmt('SELECT affinity FROM member_profiles WHERE group_id=? AND user_id=?')
       .get(normalizeProfileGroupId(groupId), String(userId));
-    return row ? roundAffectionScore(row.affinity) : 20;
+    return Number.isFinite(row?.affinity) ? roundAffectionScore(row.affinity) : missing;
   }
 
   function getMemberDetail({ groupId = '', userId = '' } = {}) {
@@ -1260,7 +1237,7 @@ export function createSleepConsolidationMethods({
     const llmTags = Array.isArray(llmResult?.tags)
       ? llmResult.tags.map((t) => String(t || '').trim()).filter((t) => isCleanTagToken(t))
       : [];
-    const ruleTags = extractInterestTagsFromTexts(msgs, 5);
+    const ruleTags = extractInterestTagsFromTexts(tagSourceTexts(msgs), 5);
     const tagPool = llmTags.length >= 2
       ? [...llmTags, ...cleanOldTags, ...ruleTags.slice(0, 2)]
       : [...cleanOldTags, ...llmTags, ...ruleTags];
@@ -1330,6 +1307,8 @@ export function createSleepConsolidationMethods({
     let factsAdded = 0;
     let llmFactsAdded = 0;
     const addedFacts = [];
+    let withheld = false;
+    let pendingFromLlm = false;
     let groundingDropped = 0;
     const groundingCorpus = ctxBundle.dialogueEvents.length ? ctxBundle.dialogueEvents : events;
     const seenFactContent = new Set();
@@ -1346,32 +1325,46 @@ export function createSleepConsolidationMethods({
       seenFactContent.add(content);
       const isLlmFact = llmFactSet.has(f);
       let factQuote = '';
+      const evidence = isLlmFact ? groundingCorpus : events;
       if (isLlmFact) {
-        const gCheck = groundSleepFact(content, groundingCorpus);
+        const gCheck = groundSleepFact(content, evidence);
         if (!gCheck.ok) {
           groundingDropped += 1;
           writeAudit('ground_reject', 'fact', scope, uid, `${gCheck.reason}: ${content.slice(0, 72)}`, nowMs);
           continue;
         }
         factQuote = gCheck.quote;
+      } else {
+        // 规则提取可能只留下「喜欢咖啡」，原话中的「听说」仍须参与判断。
+        factQuote = groundSleepFact(content, evidence).quote;
       }
       const rawKind = String(f?.kind || 'fact').trim().toLowerCase();
       const factKind = rawKind === 'episodic' ? 'episodic' : 'fact';
+      const factKey = String(f?.factKey || '').trim().slice(0, 40);
+      const eventDate = String(f?.eventDate || f?.occurredAt || '').trim().slice(0, 24);
+      // 有日期、无个人属性键的多人互动可由群友见证，不能替任何人的个人属性作证。
+      // 原话或归纳带「听说」等措辞时，仍由 addFact 拦截。
+      const groupEvent = witnessedGroupInteraction({ content, factKey, eventDate, factKind, isPrivate });
       const added = addFact({
         scope,
         kind: factKind,
         category: String(f?.category || '喜好').trim().slice(0, 16) || '喜好',
-        factKey: String(f?.factKey || '').trim().slice(0, 40),
-        eventDate: String(f?.eventDate || f?.occurredAt || '').trim().slice(0, 24),
+        factKey,
+        eventDate,
         ownerUid: uid,
         visibility,
         content,
         hooks: f?.hooks,
         quote: factQuote,
+        isDirectSelfReport: groupEvent ? undefined : selfReportFromQuote(factQuote, evidence, uid),
         importance: Math.min(5, Math.max(1, Math.round(Number(f?.importance) || 3))),
         nowMs,
         source: isLlmFact ? 'member_llm' : 'member_rule',
       });
+      if (!added?.ok) {
+        withheld = true;
+        if (isLlmFact && added?.pending) pendingFromLlm = true;
+      }
       if (added?.ok && added?.id && !added?.merged) {
         factsAdded += 1;
         if (isLlmFact) llmFactsAdded += 1;
@@ -1384,6 +1377,25 @@ export function createSleepConsolidationMethods({
     const existingSummary = String(isPrivate ? (cur.dm_summary || '') : (cur.summary || '')).trim();
     const existingRelationSource = String(isPrivate ? (cur.dm_relation_source || '') : (cur.relation_source || '')).trim();
     const existingSummarySource = String(isPrivate ? (cur.dm_summary_source || '') : (cur.summary_source || '')).trim();
+
+    // 画像、标签和关系来自同一批自由改写，无法逐句证明已剔除传闻。
+    // 已通过的独立事实照常入库，待核实项只保留在候选表，原有画像原样保留。
+    if (withheld || unverifiedSummary(llmResult?.summary, groundingCorpus, llmFactList.length ? '' : uid)) {
+      const processed = pendingFromLlm || llmFactsAdded > 0;
+      if (processed) {
+        db.prepareCached('UPDATE member_profiles SET consolidated_at=? WHERE group_id=? AND user_id=? AND profile_gen=?')
+          .run(nowMs, gid, uid, curGen);
+      }
+      return {
+        ok: true, mode: processed ? 'llm' : 'rule', profileWithheld: true,
+        noEvents: !events.length && !ctxBundle.dialogueEvents.length,
+        consolidatedAt: processed ? nowMs : (Number(cur.consolidated_at) || 0),
+        tagsAdded: 0, dirtyTagsRemoved: 0, aliasesAdded: 0, jokesAdded: 0, relationsAdded: 0,
+        factsAdded, addedFacts, groundingDropped, relationUpdated: false, summaryUpdated: false,
+        tags: oldTags, aliases: safeParseJsonArray(cur.aliases_json, 8), jokes: oldJokes,
+        relation: existingRelation, summary: existingSummary,
+      };
+    }
 
     const isAutoRuleRelation = AUTO_RULE_RELATIONS.has(existingRelation) || existingRelationSource === 'rule';
     const llmRelationText = String(llmResult?.relation || '').trim().slice(0, 40);

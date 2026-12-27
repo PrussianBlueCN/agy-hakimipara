@@ -405,6 +405,7 @@ export function createRoleBondDiaryMethods({
     userId = '',
     ownerInterop = null,
     diaryReminderEveryTurns = 10,
+    diaryLimit = 2,
     query = '',
     onlyRelevant = false,
     thinShell = false,
@@ -415,7 +416,9 @@ export function createRoleBondDiaryMethods({
     const pk = resolveRoleBondPeerKey({ scope, userId, peerKey, ownerInterop });
     if (!pk) return [];
     const bond = getRoleBond({ roleName: rn, peerKey: pk });
-    let diaries = listRoleDiaries({ roleName: rn, peerKey: pk, limit: onlyRelevant ? 4 : 2 });
+    const maxDiaries = Math.max(1, Math.min(6, Math.trunc(Number(diaryLimit) || 2)));
+    const fetchLimit = onlyRelevant ? Math.max(4, maxDiaries * 2) : maxDiaries;
+    let diaries = listRoleDiaries({ roleName: rn, peerKey: pk, limit: fetchLimit });
     if (onlyRelevant && diaries.length > 0) {
       const q = String(query || '').trim().toLowerCase();
       const qBigrams = new Set((q.match(/[\u4e00-\u9fff]{2}/g) || []).concat(q.match(/[a-z0-9_]{2,}/g) || []));
@@ -426,8 +429,10 @@ export function createRoleBondDiaryMethods({
               if (txt.includes(tok)) return true;
             }
             return false;
-          }).slice(0, 2)
+          }).slice(0, maxDiaries)
         : [];
+    } else {
+      diaries = diaries.slice(0, maxDiaries);
     }
 
     const out = [];

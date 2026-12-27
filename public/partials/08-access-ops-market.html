@@ -542,9 +542,18 @@
                 <button type="button" class="small primary" id="smhOpenaiSaveBtn">保存</button>
                 <button type="button" class="small" id="smhTestBtn">测速</button>
               </div>
-              <div style="flex:1 0 100%">
-                <label class="smh-label"><input type="checkbox" id="smhDisableThinking" aria-describedby="smhThinkingHint" data-no-autosave="1"> 关闭思考模式</label>
-                <div id="smhThinkingHint" class="meta smh-subhint">推荐 GLM-4.7-Flash、Qwen3 等模型开启，可缩短等待、减少空回复。备用模型请单独勾选。</div>
+              <div class="smh-col" style="flex:1 0 100%;min-width:0">
+                <div class="smh-grid-2col" style="align-items:center">
+                  <label class="smh-label"><input type="checkbox" id="smhDisableThinking" aria-describedby="smhThinkingHint" data-no-autosave="1"> 主模型关闭思考</label>
+                  <div class="smh-col">
+                    <label class="smh-label" for="smhDisableThinkingScope">关闭思考的范围</label>
+                    <select id="smhDisableThinkingScope" aria-label="关闭思考的范围" aria-describedby="smhThinkingHint" data-no-autosave="1">
+                      <option value="silence_only">仅唤醒精判（推荐）</option>
+                      <option value="all">全部小模型任务</option>
+                    </select>
+                  </div>
+                </div>
+                <div id="smhThinkingHint" class="meta smh-subhint">主模型和备用模型需分别勾选。默认仅唤醒精判关闭思考，后台任务保留思考。测速会检查参数兼容性。</div>
               </div>
               <details style="flex:1 0 100%;min-width:0">
                 <summary>备用模型（可选，最多 5 个）</summary>
@@ -1220,4 +1229,4 @@
       </section>
       <div class="overview-footnote" data-page="overview"><span id="accessSummary">正在读取访问范围…</span><button class="text-button" data-view="sessions">管理访问范围 →</button></div>
       <section class="card ext-capsule-page span-all" id="extCapsulePage" data-page="__ext__" hidden></section>
-      <footer class="page-footer"><span style="display:flex;flex-direction:column;gap:4px"><span id="footerPageCreditLine" hidden></span><span>AGY哈基米控制台 <b id="footerVerBadge">v4.8.1</b> · 作者：Bilibili 陆嘉静 · <button type="button" class="text-button" id="footerFeedbackBtn" style="padding:0;font-size:inherit">交流反馈 QQ 群：1139415109</button></span></span><span id="lastUpdated" style="align-self:flex-end">等待首次同步</span></footer>
+      <footer class="page-footer"><span style="display:flex;flex-direction:column;gap:4px"><span id="footerPageCreditLine" hidden></span><span>AGY哈基米控制台 <b id="footerVerBadge">v4.9.10</b> · 作者：Bilibili 陆嘉静 · <button type="button" class="text-button" id="footerFeedbackBtn" style="padding:0;font-size:inherit">交流反馈 QQ 群：1139415109</button></span></span><span id="lastUpdated" style="align-self:flex-end">等待首次同步</span></footer>

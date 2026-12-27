@@ -497,6 +497,20 @@ export function createCompanionStateManager({
   loadState();
 
   function applyMoodDecay(nowMs = now(), circadianContext = null) {
+    return decayMoodState(state, nowMs, circadianContext);
+  }
+
+  // 纯拍只需要情绪和精力。在副本上推算，既不推进衰减时钟，也不走日程生成和落盘。
+  function peekMood(nowMs = now()) {
+    const { cfg, valence, arousal, social } = decayMoodState({
+      valence: state.valence, arousal: state.arousal, moodUpdatedAt: state.moodUpdatedAt,
+      scar: state.scar, scarUpdatedAt: state.scarUpdatedAt,
+      social: state.social, socialUpdatedAt: state.socialUpdatedAt,
+    }, nowMs, null);
+    return cfg.moodEnabled ? { enabled: true, valence, arousal, social } : { enabled: false };
+  }
+
+  function decayMoodState(state, nowMs, circadianContext) {
     const cfg = normalizeCompanionConfig(getConfig());
     const elapsedMs = Math.max(0, nowMs - (Number(state.moodUpdatedAt) || nowMs));
     const clock = getBeijingClock(nowMs);
@@ -801,6 +815,7 @@ export function createCompanionStateManager({
     recordChatInteraction,
     getTransientUserState,
     getTypingScale,
+    peekMood,
     getState,
     regenerateSchedule,
     resolveCircadianPhase: (ts = now(), ctx = null) => resolveCircadianPhase(ts, ctx || {}),

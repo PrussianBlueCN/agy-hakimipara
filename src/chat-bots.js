@@ -1,4 +1,4 @@
-import { channelMessage } from './channel-message.js';
+import { botConversation, channelMessage } from './channel-message.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { proxyAwareFetch } from './system-proxy.js';
 import { botDownload, botImage, telegramImage } from './bot-images.js';
@@ -65,6 +65,10 @@ export async function probe(platform, config) {
 }
 
 export function telegramMessage(m, bot, images = false, voice = false) {
+  // 在适配器扁平化引用、媒体之前标记来源。平台账号与主人绑定另在 receive 校验。
+  const directText = m?.chat?.type === 'private' && m.from?.id === m.chat.id && typeof m.text === 'string'
+    && !m.entities?.length && !m.photo && !m.voice && !m.via_bot && !m.is_automatic_forward
+    && !Object.keys(m).some(k => /^(?:forward_|reply_to_|external_reply|quote)/.test(k));
   const audio = voice && m?.voice;
   if (audio && audio.duration <= 120 && !(audio.file_size > 8388608)) m = { ...m, text:'[语音]' };
   const photo = images && m?.photo?.filter(p => !p.file_size || p.file_size <= 4194304).at(-1);
@@ -75,7 +79,7 @@ export function telegramMessage(m, bot, images = false, voice = false) {
     const value = m.text.slice(e.offset, e.offset + e.length).toLowerCase();
     return (e.type === 'mention' && value === at) || (e.type === 'bot_command' && value.endsWith(at));
   });
-  return { bot: bot.id, id: m.message_id, group: m.chat.type !== 'private', chat: m.chat.id,
+  return { bot: bot.id, id: m.message_id, group: m.chat.type !== 'private', chat: m.chat.id, directText,
     thread: m.is_topic_message ? m.message_thread_id : undefined, user: m.from.id,
     title: m.chat.title, name: m.from.first_name, photo:photo?.file_id, audio:audio?.file_id, text: photo ? '[图片] ' + m.text : m.text,
     addressed: mentioned || m.reply_to_message?.from?.id === bot.id };
@@ -125,7 +129,10 @@ export function discordMessage(m, bot, images = false, voice = false) {
   const tag = new RegExp('<@!?' + bot.id + '>', 'g');
   const opts = { size:64, extension:'png', forceStatic:true };
   const urls = new Map([m.author, bot].map(u => [u.id, u.displayAvatarURL?.(opts)]));
-  return { bot: bot.id, id: m.id, group: !!m.guildId, chat: m.channelId, guild: m.guildId,
+  const directText = !m.guildId && m.channel?.type === 1 && m.type === 0 && !m.reference && !m.mentions.repliedUser
+    && !m.messageSnapshots?.size && !m.embeds?.length && !m.stickers?.size && !m.attachments?.size
+    && !m.attachments?.length && !/<[@#]|^\s*>/.test(m.content);
+  return { bot: bot.id, id: m.id, group: !!m.guildId, chat: m.channelId, guild: m.guildId, directText,
     title: m.channel?.name, user: m.author.id, name: m.author.username, addressed: tag.test(m.content) || m.mentions.repliedUser?.id === bot.id,
     text: (audio ? '[语音] ' : '') + (image ? '[图片] ' : '') + (m.content || '').replace(tag, '').trim(),
     loadVoice: audio ? abort => botDownload(audio.url, {}, abort, 8388608) : undefined,
@@ -275,8 +282,7 @@ export function createChatBots({ reply, predict, archive, stickers, transcribe, 
         if (!config.groups.includes(String(m.chat))) return;
         if (config.guilds.length && !config.guilds.includes(m.guild)) return;
       } else if (!config.dm || !config.users.includes(String(m.user))) return;
-      const channelId = [key, m.bot, m.group ? 'group' : 'dm', m.chat].join(':');
-      const sessionKey = 'ext:bot~' + channelId + (m.thread ? ':' + m.thread : '');
+      const { channelId, sessionKey } = botConversation(key, m);
       const bound = !m.group && config.ownerUser && config.ownerUser === String(m.user);
       const owner = bound && config.ownerQQ === String(currentOwner()) ? config.ownerQQ : '';
       if (bound && !owner) { state.error = '主人配置已变化，请重新确认绑定'; return; }
@@ -374,6 +380,10 @@ export function createChatBots({ reply, predict, archive, stickers, transcribe, 
             }).catch(() => { row.prediction = '预判失败，未影响正常回复'; }).finally(dirty);
         }
         const result = await reply({ channelMessage: proactive ? null : channelMessage(sessionKey, row.text), channelId, threadId: m.thread, isGroup: m.group,
+          ...(owner ? {
+            directOwnerText: !proactive && m.directText === true && !m.loadVoice && !m.loadImage && m.text === text && row.text === text,
+            ownerBindingActive: () => !signal.aborted && String(currentOwner()) === owner,
+          } : {}),
           loadImage: !proactive && config.images && m.loadImage
             ? () => m.loadImage(AbortSignal.any([signal, AbortSignal.timeout(15000)])) : null,
           sessionKey: owner ? sessionKey + '~owner~' + owner : sessionKey, owner, row, proactive, senderId: String(m.user), senderName: m.name, text },

@@ -31,9 +31,11 @@ const intervals = {
   sessionQueueMs: ['enqueuedAt', 'dequeuedAt'],
   standbyWaitMs: ['standbyWaitAt', 'slotRequestedAt'],
   slotWaitMs: ['slotRequestedAt', 'slotAt'],
+  queueTotalMs: ['enqueuedAt', 'slotAt'],
   backendSelectMs: ['selectAt', 'selectedAt'],
   dispatchPrepMs: ['selectedAt', 'sentAt'],
   submitAckMs: ['sentAt', 'confirmedAt'],
+  inboundToTextMs: ['receivedAt', 'textAt'],
   requestToTextMs: ['sentAt', 'textAt'],
   confirmedToTextMs: ['confirmedAt', 'textAt'],
   textToReadyMs: ['textAt', 'readyAt'],
@@ -57,7 +59,7 @@ function categories(t) {
   const model = /^(?:gemini|claude|gpt|flash|pro|opus|sonnet|model)(?:[_.-][a-z0-9]+)*$/i.test(t.model)
     && t.model.length <= 64 && !/\d{6}/.test(t.model) ? t.model : 'other';
   return {
-    backend: ['client-ls', 'agy-cli', 'gemini-api'].includes(t.backend) ? t.backend : 'unknown',
+    backend: ['client-ls', 'agy-cli', 'openai-compat', 'gemini-api'].includes(t.backend) ? t.backend : 'unknown',
     model,
     conversation: t.fresh == null ? 'unknown' : t.fresh ? 'first' : 'continued',
     content: ['image', 'text', 'other'].includes(t.content) ? t.content : 'unknown',
@@ -67,7 +69,9 @@ function categories(t) {
   };
 }
 
-const intervalEntries = Object.entries(intervals);
+// Flatten once; iterating nested pairs on every clock refresh creates
+// short-lived iterators under sustained traffic.
+const intervalEntries = Object.entries(intervals).map(([name,[start,end]]) => ({name,start,end}));
 const directDurations = ['recallMs', 'imageMs', 'retryWaitMs', 'observedLeadMs', 'archiveMs'];
 
 // Only compare disjoint parts of the path to the first receipt. Neither
@@ -193,8 +197,9 @@ export function createPerformanceWindow(limit, percentileOfSorted) {
       row.qqFirstReply = qqFirstReplySample(t, status);
       row.durations.length = 0;
       row.counts.length = 0;
-      for (const [name, [start, end]] of intervalEntries) {
-        if (name === 'sessionQueueMs' && t.continuationAt) continue;
+      for (let i = 0; i < intervalEntries.length; i++) {
+        const { name, start, end } = intervalEntries[i];
+        if ((name === 'sessionQueueMs' || name === 'queueTotalMs') && t.continuationAt) continue;
         if (Number.isFinite(t[start]) && Number.isFinite(t[end]) && t[start] > 0 && t[end] >= t[start]) {
           row.durations.push([name, t[end] - t[start]]);
         }
@@ -272,7 +277,7 @@ export function createPerformanceWindow(limit, percentileOfSorted) {
     const ttfbBreakdown = {
       mergeWaitMs: overall.stages.wakeWaitMs || null,
       memoryRecallMs: overall.stages.recallMs || overall.stages.inputWaitMs || null,
-      queueWaitMs: overall.stages.slotWaitMs || overall.stages.sessionQueueMs || null,
+      queueWaitMs: overall.stages.queueTotalMs || null,
       modelFirstTokenMs: overall.stages.requestToTextMs || null,
       sendTransportMs: overall.stages.transportMs || null,
       totalTtfbMs: overall.stages.endToEndMs || null,

@@ -12,6 +12,18 @@ import {
 } from '../src/message-merge.js';
 import { classifyTurnComplexity } from '../src/bridge/simple-question-budget.js';
 import { createPerformanceWindow } from '../src/turn-performance.js';
+import { createWakeSchedulerRuntime } from '../src/bridge/wake-scheduler-runtime.js';
+
+test('burst history affects only the same conversation and sender', () => {
+  const scheduler = createWakeSchedulerRuntime({ cfg: { socialV2: { fastPath: { smartMergeCadence: true } } } });
+  const delay = (key, receivedAt, userId = '42') => scheduler.resolveEffectiveMergeWaitMsV2(key,
+    { waitMs: 2000 }, { reason: 'atMention', lastMessageText: '在吗', cadence: { unread: [{ userId, receivedAt }] } });
+  for (const t of [100, 500, 900]) delay('group:1', t);
+  assert.ok(delay('group:1', 1300) >= 180);
+  assert.equal(delay('group:2', 1500), 50);
+  assert.equal(delay('group:1', 1500, '43'), 50);
+  assert.equal(delay('group:1', 182000), 50);
+});
 
 test('Perf 08: 智能消息合并分级等待与用户发言节奏在线学习器', () => {
   assert.equal(classifySmartMergeWaitMs('在吗？', { baseWaitMs: 600 }), 50);
@@ -83,8 +95,27 @@ test('Perf 12 & TTFB 仪表盘: createPerformanceWindow 输出五段标准化 tt
   assert.ok(snap.ttfbBreakdown, 'snapshot 必须输出 ttfbBreakdown 五段分解');
   assert.equal(snap.ttfbBreakdown.mergeWaitMs.p50, 80);
   assert.equal(snap.ttfbBreakdown.memoryRecallMs.p50, 18);
-  assert.equal(snap.ttfbBreakdown.queueWaitMs.p50, 25);
+  assert.equal(snap.ttfbBreakdown.queueWaitMs.p50, 30);
+  assert.equal(snap.stages.slotWaitMs.p50, 25);
   assert.equal(snap.ttfbBreakdown.modelFirstTokenMs.p50, 500);
   assert.equal(snap.ttfbBreakdown.sendTransportMs.p50, 50);
   assert.equal(snap.ttfbBreakdown.totalTtfbMs.p50, 740);
+});
+test('typing cadence ignores replayed timestamps and resets after inactivity', () => {
+  const learner = createUserCadenceLearner();
+  for (const t of [100, 500, 900, 1300, 500, 1300]) learner.observe('a', t);
+  assert.equal(learner.getHint('a').style, 'burst');
+  assert.equal(learner.getHint('a').samples, 3);
+  learner.observe('a', 182000);
+  assert.equal(learner.getHint('a').style, 'unknown');
+});
+test('queue latency is measured per turn and provider labels are bounded', () => {
+  const win = createPerformanceWindow(16, (v, p) => v[Math.ceil(v.length * p / 100) - 1]);
+  for (const [backend, split] of [['openai-compat', 110], ['gemini-api', 190], ['sensitive-id', 180]]) {
+    win.record({ backend, enqueuedAt:100, dequeuedAt:split, slotRequestedAt:split, slotAt:200 }, 'acknowledged');
+  }
+  win.record({ enqueuedAt:100, slotAt:500, continuationAt:450 }, 'acknowledged');
+  const data = win.snapshot();
+  assert.deepEqual(data.ttfbBreakdown.queueWaitMs, { n:3, p50:100, p95:100 });
+  assert.deepEqual(Object.keys(data.groups.backend).sort(), ['gemini-api','openai-compat','unknown']);
 });

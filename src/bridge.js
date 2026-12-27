@@ -115,6 +115,7 @@ import { createOwnerProactiveScheduler } from './bridge/owner-proactive-schedule
 import { createSocialV2Persistence } from './bridge/social-v2-persistence.js';
 import { createSocialV1Engine } from './bridge/social-v1-engine.js';
 import { createGroupMemberAndReplyResolver } from './bridge/group-member-reply-resolver.js';
+import { createBotLoopGuard } from './group-intelligence.js';
 import { createSnapshotAndNoticesRuntime } from './bridge/social-v2-snapshot-and-notices.js';
 import { createAuditAndToolLogManager } from './bridge/audit-and-tool-log.js';
 import { createWakePromptAndScheduler } from './bridge/wake-prompt-and-scheduler.js';
@@ -131,8 +132,8 @@ import { createRemoteTaskRunner } from './remote-task-runner.js';
 import { createJoinRequestManager } from './join-requests.js';
 import { createBridgeRuntimeOwnerState, startBridgeSidecarOwnerWatchdog } from './bridge-lifecycle.js';
 import {
-  createWhaleWeChatBridgeInstance,
-  launchBridgeConsoleServer, createGracefulShutdownController,
+  createBridgeStability, createWhaleWeChatBridgeInstance,
+  launchBridgeConsoleServer, bridgeShutdownHooks, createGracefulShutdownController,
 } from './bridge/lifecycle-and-whale-wiring.js';
 import { SESSION_WAKE_PRESETS, createModelCatalogAndWakeGuards } from './bridge/lifecycle-and-whale-wiring.js';
 import { createOwnerContext, loadOwnerProvider } from './owner-context.js';
@@ -220,6 +221,8 @@ const {
 });
 
 // ── 主流程装配层 ────────────────────────────────────────────────────────────
+let closeMemoryRuntime;
+
 async function main() {
   const proxyBoot = applySystemProxyToEnv(process.env, { includeNodeUseEnvProxy: true });
   const cfg = loadConfig();
@@ -445,6 +448,7 @@ async function main() {
 
   let extGroupReaders = { name: async () => '', list: async () => [], identityLinks: async () => [], publicContacts: async () => [] };
   const extensionManager = createExtensionManager({
+    reservedIds: ['hakimi-heart'], // 内置服务独占该会话档案，保留旧 MOD 文件与启用偏好。
     extensionsDir: path.join(ROOT, 'extensions'), stateDir: STATE_DIR,
     sandboxHomeDir: path.join(STATE_DIR, 'plugin-sandbox-home'), getCfg: () => cfg, log,
     getGroupMemberName: (sKey, uid) => extGroupReaders.name(sKey, uid), getGroupMembers: (sKey) => extGroupReaders.list(sKey),
@@ -649,7 +653,9 @@ async function main() {
     getMoodState: () => (typeof companionState !== 'undefined' ? companionState?.getState?.() : null), getRoleText: (sc) => roleHintForMode(sc), getRoleName: (sc) => resolveSessionRole(sc),
     log,
   });
-  globalThis.__sqliteMemoryClose = () => sqliteMemory.close();
+  const botLoopGuard = createBotLoopGuard();
+  const stability = createBridgeStability({ sqliteMemory, log });
+  closeMemoryRuntime = stability.close;
   api.setSqliteMemory?.(sqliteMemory);
 
   const runtimeDb = createRuntimeDb({ stateDir: STATE_DIR, log });
@@ -678,6 +684,7 @@ async function main() {
     drainSlowRuntimeQueue, autoHealWatchdog, douyinCdp, douyinWatch,
     qzoneClient, runAutonomousQzonePost, resolveDynamicQzoneImages, syncQzoneAutoScheduler, stopQzoneAutoScheduler,
   } = createCompanionAndSlowRuntime({
+    ownerContext,
     extensionManager,
     ROOT, CODE_ROOT, STATE_DIR,
     getCfg: () => cfg,
@@ -695,7 +702,7 @@ async function main() {
     learnerSessions, learnerCollectors,
     waitLearnerTurn: (...a) => waitLearnerTurn(...a),
     ensureChatModel: (...a) => ensureChatModel(...a),
-    currentRoleHintV2: (...a) => currentRoleHintV2(...a),
+    currentRoleHintV2: (...a) => currentRoleHintV2(...a), resolveSessionRole: (...a) => resolveSessionRole(...a),
     sharedMemory, refImageStore, runtimeDb, slowWorkerPool, sqliteMemory, readRoleState,
     readRoleContent, readJsonSafe, atomicWriteJson, convKey, canonicalV2Key,
     isSessionAllowedInCurrentMode: (k) => isSessionAllowedInCurrentMode(k),
@@ -820,7 +827,7 @@ async function main() {
     resetSendChain, redactKnownTokensOnly, trySendGroupForward, sendToQQ, lastSendSucceeded,
     shouldAuditKey, captureSendGuard, shouldBlockSilentReply, reportTurnFailure,
     resolveSessionPromptHintsV2, formatParticipationV2, suggestQuietMsV2, appendMemoryV2,
-    getSelfNickCandidates, prewarmWakeInputs, deliverPrompt, scheduleSocialReply, drainPromptQueue,
+    getSelfNickCandidates, prewarmWakeTransport, prewarmWakeInputs, deliverPrompt, scheduleSocialReply, drainPromptQueue,
     drainAllPromptQueues, roleForWake, currentRoleHintV2,
   } = createSendChainAndPromptQueue({
     qzoneMembersForPrompt,
@@ -1199,6 +1206,7 @@ async function main() {
     findV2MessageBySeq, buildTimeSenseLine, warmIncomingMediaForWake, preCacheWakeSnapshotImages, buildWakeSnapshotV2,
     replyTimingV2, selfIdentityTextV2,
   } = createSnapshotAndNoticesRuntime({
+    isSessionAllowedInCurrentMode, botLoopGuard,
     STATE_DIR, SEND_TIMEOUT_MS,
     getCfg: () => cfg,
     getCurrentMode: () => currentMode,
@@ -1261,7 +1269,8 @@ async function main() {
     selfRefShownSessions, activeTurnReadOnlyLeases, hostLookupUsedKeys, activeWaits, ACTIVE_WAIT_LEASE_MS, pendingFactCheckByKey, pendingIdiomByKey, sessionRegistry,
     pendingNcmEventByKey, pendingWakeKeys, wakeConfigUpdatedKeys, markReadCalledKeys,
     wakeConfigMissCount, messageMediaStore, promptQueues, v2TurnStartAt, collectors,
-    turnLeaseNoted, botPermissions,
+    turnLeaseNoted, botPermissions, captureSendGuard, botLoopGuard, sendToQQ, recordSentMessagesV2,
+    getBotForKey: (k) => getBotForKey(k),
     getState: () => state,
     getCurrentMode: () => currentMode,
     getSelfUserId: () => selfUserId,
@@ -1287,7 +1296,7 @@ async function main() {
     isIdleAgyGroup: key => isAgyBackend && dshReady && !queued.has(key) && !pending.has(key)
       && !sendChains.has(sendChainKey(key)) && !pendingSendToolCalls.get(state.sessions[key])?.size
       && api.isIdleFixedBackendSession(state.sessions[key]),
-    prewarmWakeInputs,
+    prewarmWakeTransport, prewarmWakeInputs,
     ownerContext,
     prewarmSessionForWake: (targetKey) => {
       if (!isAgyBackend || !dshReady || cfg.socialV2?.fastPath?.debouncePrewarm === false) return;
@@ -1398,6 +1407,7 @@ async function main() {
 
   function startConsoleServer() {
     return launchBridgeConsoleServer({
+      stability,
       cfg, STATE_DIR, loadOrCreateConsoleToken, loadOrCreateDesktopOwnerToken, rememberProtectedCredential,
       findSocialV2StateReadOnly, reverse, getState: () => state, hasActiveSemanticAuxTurns, v2TurnStartAt,
       learnerCollectors, biliRuntime, isOwnerChatSessionKey, isOwnerBiliSessionKey, memContactsCache,
@@ -1475,6 +1485,7 @@ async function main() {
   const {
     handleIncoming, handlePokeNotice, recallIncoming,
   } = createIncomingCommandAndChatHandler({
+    botLoopGuard,
     sessionRegistry,
     ROOT, STATE_DIR, MAX_MEDIA_COUNT, MAX_MEDIA_STORE_PER_KEY, DSH_CONTROL_TIMEOUT_MS, SILENT_MARKER,
     DIRECTION_HINT, SPACE_SPLIT_HINT,
@@ -1642,6 +1653,7 @@ async function main() {
 
   attachWechatBotDispatch(wechatBot);
 
+  stability.start({ reminderStore, remoteTaskRunner });
   startConsoleServer();
   void whaleWechatAdapter.syncDedicatedServer().catch(() => {});
   if (isAgyBackend && cfg.remoteTask?.enabled === true && cfg.remoteTask?.bootPrewarm !== false) {
@@ -1672,17 +1684,8 @@ async function main() {
 const bridgeOwnerState = createBridgeRuntimeOwnerState(process.env, { codeRoot: CODE_ROOT });
 globalThis.__qqCatBridgeOwnerState = bridgeOwnerState;
 const { gracefulStopAllSubsystems, exitBridgeGracefully } = createGracefulShutdownController({
-  getStopHooks: () => [
-    globalThis.__qqCatStopSidecarOwnerWatchdog, globalThis.__qqCatStopReminders, globalThis.__qqCatStopExtensionScheduler, globalThis.__qqCatStopAgySchedule,
-    globalThis.__qqCatStopDouyin, globalThis.__qqCatStopNcm, globalThis.__qqCatStopOnebotLauncher,
-    globalThis.__qqCatStopWechatLauncher, globalThis.__qqCatStopWechatBot, globalThis.__qqCatStopWhaleWechat,
-    globalThis.__qqCatStopDesktopPet, globalThis.__qqCatStopExtensions,
-  ],
-  closeWarmProcesses: () => globalThis.__agyApiInstance?.closeAllWarmProcesses?.(),
-  flushSocialV2State: () => globalThis.__qqCatFlushSocialV2State?.(),
-  closeConsoleServers: () => globalThis.__qqCatCloseConsoleServers?.(),
-  closeSqliteMemory: () => globalThis.__sqliteMemoryClose?.(),
-  closeRuntimeDb: () => globalThis.__runtimeDbClose?.(),
+  ...bridgeShutdownHooks(globalThis),
+  closeSqliteMemory: () => closeMemoryRuntime?.(),
   saveState, releaseLock, log,
 });
 globalThis.__qqCatGracefulStopSubsystems = gracefulStopAllSubsystems;

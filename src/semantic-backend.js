@@ -9,6 +9,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { DEFAULT_AGY_MODEL } from './agy-client.js';
+import { safeModelLabel } from './sensitive.js';
 
 const MAX_OPENAI_FALLBACKS = 5;
 
@@ -21,6 +22,7 @@ export const DEFAULT_SEMANTIC_AUX_CONFIG = Object.freeze({
   openaiApiKey: '',
   openaiChatModel: '',
   disableThinking: false,
+  disableThinkingScope: 'silence_only',
   openaiFallbacks: Object.freeze([]),
   embeddingEnabled: false,
   embeddingBackend: 'local-hash', // 'local-hash' | 'openai-compatible'
@@ -92,6 +94,10 @@ function normalizeOpenaiFallbacks(raw, previous) {
   return result;
 }
 
+function thinkingScope(value) {
+  return value === 'all' ? 'all' : 'silence_only';
+}
+
 export function normalizeSemanticAuxConfig(raw = {}, existing = DEFAULT_SEMANTIC_AUX_CONFIG) {
   const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
   const prev = existing && typeof existing === 'object' ? existing : DEFAULT_SEMANTIC_AUX_CONFIG;
@@ -142,6 +148,7 @@ export function normalizeSemanticAuxConfig(raw = {}, existing = DEFAULT_SEMANTIC
     openaiApiKey: k1,
     openaiChatModel,
     disableThinking: (src.disableThinking ?? (samePrimary && prev.disableThinking)) === true,
+    disableThinkingScope: thinkingScope(src.disableThinkingScope === undefined ? prev.disableThinkingScope : src.disableThinkingScope),
     openaiFallbacks: normalizeOpenaiFallbacks(src.openaiFallbacks, prev.openaiFallbacks),
     embeddingEnabled: src.embeddingEnabled !== undefined ? Boolean(src.embeddingEnabled) : Boolean(prev.embeddingEnabled),
     embeddingBackend,
@@ -180,6 +187,7 @@ export function maskSemanticAuxConfig(cfg = DEFAULT_SEMANTIC_AUX_CONFIG) {
     hasOpenaiApiKey: Boolean(c.openaiApiKey),
     openaiChatModel: c.openaiChatModel,
     disableThinking: c.disableThinking,
+    disableThinkingScope: c.disableThinkingScope,
     openaiFallbacks: c.openaiFallbacks.map(({ id, baseUrl, apiKey, model, enabled, disableThinking }) => ({
       id, baseUrl, model, enabled, disableThinking, hasApiKey: Boolean(apiKey),
     })),
@@ -379,7 +387,7 @@ export function createSemanticAuxClient({
 
   function primaryUnchanged(saved) {
     const live = readCfg();
-    return ['enabled', 'backend', 'openaiBaseUrl', 'openaiChatModel', 'openaiApiKey', 'disableThinking']
+    return ['enabled', 'backend', 'openaiBaseUrl', 'openaiChatModel', 'openaiApiKey', 'disableThinking', 'disableThinkingScope']
       .every(key => live[key] === saved[key]);
   }
 
@@ -398,11 +406,13 @@ export function createSemanticAuxClient({
     return send(payload);
   }
 
-  async function callOpenAiChat({ systemPrompt, userPrompt, cfg, saved, timeoutMs }) {
+  async function callOpenAiChat({ systemPrompt, userPrompt, cfg, saved, timeoutMs, taskKind, modelLabel }) {
     const { openaiBaseUrl: baseUrl, openaiApiKey: apiKey, openaiChatModel: model } = cfg;
+    const inScope = scope => taskKind === 'silence_judge' || scope === 'all';
+    const applyDisableThinking = inScope(cfg.disableThinkingScope);
     const channels = [
       { baseUrl, apiKey, model: model || 'gpt-4o-mini', position: 1,
-        disableThinking: cfg.disableThinking, stillActive: () => primaryUnchanged(saved) },
+        disableThinking: cfg.disableThinking && applyDisableThinking, stillActive: () => primaryUnchanged(saved) },
       ...cfg.openaiFallbacks.map((entry, index) => ({
         ...entry, position: index + 2,
       })).filter(entry => entry.enabled),
@@ -419,8 +429,9 @@ export function createSemanticAuxClient({
       const live = sourceCfg();
       if (live.backend !== cfg.backend || (cfg.enabled && !live.enabled) || !Array.isArray(live.openaiFallbacks)) return;
       const active = normalizeOpenaiFallbacks(live.openaiFallbacks, refs);
-      return active.find(entry => entry.id === channel.id && entry.enabled && entry.baseUrl === channel.baseUrl
+      const row = active.find(entry => entry.id === channel.id && entry.enabled && entry.baseUrl === channel.baseUrl
         && entry.model === channel.model && entry.apiKey === channel.apiKey);
+      return row && { ...row, scope: thinkingScope(live.disableThinkingScope) };
     }
     let lastError;
     for (const [index, channel] of channels.entries()) {
@@ -428,14 +439,20 @@ export function createSemanticAuxClient({
       if (index > 0) {
         const live = currentFallback(channel);
         if (!live) continue;
-        channel.disableThinking = live.disableThinking;
-        channel.stillActive = () => currentFallback(channel)?.disableThinking === live.disableThinking;
+        // 保留本次调用的覆盖设置。等待主通道期间若收紧了范围，备用也须遵守。
+        channel.disableThinking = live.disableThinking && applyDisableThinking
+          && (live.scope === saved.disableThinkingScope || inScope(live.scope));
+        channel.stillActive = () => {
+          const current = currentFallback(channel);
+          return current && current.disableThinking === live.disableThinking && current.scope === live.scope;
+        };
       }
       const remaining = deadline - performance.now();
       if (remaining <= 0) throw Object.assign(new Error('OpenAI Chat 总请求超时'), { timedOut: true });
       const budget = Math.ceil(remaining / (channels.length - index));
-      const { model, position } = channel;
-      const label = `[semantic-aux] #${position} ${model.replace(/[\r\n]/g, ' ')}`;
+      const { position } = channel;
+      const model = modelLabel(channel.model);
+      const label = `[semantic-aux] #${position} ${model || '未显示模型名'}`;
       if (lastError) log(`${label} 开始重试（${lastError.message}）`);
       try {
         const result = await requestOpenAiChat(channel, messages, budget);
@@ -496,12 +513,17 @@ export function createSemanticAuxClient({
     };
   }
 
-  async function requestChat({ systemPrompt = '', userPrompt = '', timeoutMs, configOverride = null } = {}) {
+  async function requestChat({ systemPrompt = '', userPrompt = '', timeoutMs, configOverride = null, taskKind = '' } = {}) {
     const saved = readCfg();
     const cfg = configOverride ? normalizeSemanticAuxConfig(configOverride, saved) : saved;
     const effTimeout = Math.min(60_000, Math.max(1500, Number(timeoutMs) || cfg.timeoutMs));
+    // 只对诊断用的模型名做脱敏，发给供应商的 model 保持原值。
+    const keys = [];
+    protectSemanticAuxKeys(saved, key => keys.push(key));
+    if (configOverride) protectSemanticAuxKeys(cfg, key => keys.push(key));
+    const modelLabel = model => safeModelLabel(model, keys);
     if (cfg.backend === 'openai-compatible') {
-      return callOpenAiChat({ systemPrompt, userPrompt, cfg, saved, timeoutMs: effTimeout });
+      return callOpenAiChat({ systemPrompt, userPrompt, cfg, saved, timeoutMs: effTimeout, taskKind, modelLabel });
     }
     if (typeof antigravityChatFn !== 'function') {
       throw new Error('Antigravity 无状态轻量模型通道当前不可用');
@@ -514,7 +536,7 @@ export function createSemanticAuxClient({
     // 兼容只返回文本的旧适配器，也接受 Bridge 返回的实际命中模型。
     return {
       content: typeof result === 'string' ? result : String(result?.response ?? ''),
-      model: result?.model || cfg.antigravityModel,
+      model: modelLabel(result?.model || cfg.antigravityModel),
     };
   }
 
@@ -612,9 +634,10 @@ export function createSemanticAuxClient({
       '严格返回 JSON 对象：{"speak": boolean, "confidence": 0~1小数, "reason": "简短原因"}。',
     ].join('\n');
     const userPrompt = `会话: ${key}\n最近上下文:\n${recentSlice || '（无）'}\n\n待判最新消息:\n${String(text || '').slice(0, 300)}`;
-    const parsed = await chatJson({ systemPrompt, userPrompt });
+    const { data: parsed, model } = await chatJsonWithMeta({ systemPrompt, userPrompt, taskKind: 'silence_judge' });
     const confidence = Number(parsed.confidence);
     return {
+      model,
       speak: Boolean(parsed.speak),
       confidence: Number.isFinite(confidence) ? Math.min(1, Math.max(0, confidence)) : 0.7,
       reason: String(parsed.reason || 'LLM语义二审').slice(0, 80),
@@ -637,6 +660,7 @@ export function createSemanticAuxClient({
     const systemPrompt = [
       '你是群聊/私聊长期记忆夜间增量归纳器（无状态、仅输出严格 JSON）。',
       '从近期消息切片中提炼最多 4 条稳定客观事实、状态变更或重要约定，不要编造，忽略带 [Bot提问参考-严禁作为群友既定事实提炼] 的内容，严禁包含密码/Token/密钥。',
+      '反破壁与反元调试红线：严禁写入非本角色设定的默认宠物/机器人/AI/主人等破壁称呼，严禁提炼「换模型/测延迟/调试插件/看日志/改配置/系统报错」等技术调试元对话。',
       'factKey 规范：仅当属于「单值属性或当前主力状态」（未来改状态应自动新替旧）时，填「分类.属性」（如 居住.城市、情感.状态、职业.岗位、外设.键盘、主力.编辑器、作息.习惯）；严禁把具体取值写进 factKey（错误：外设.青轴，正确：外设.键盘）；多值兴趣或一次性事件一律填 ""。',
       'ownerUid 规范：若事实明确归属于某位带 (UID:数字) 的成员则填该数字 UID，属于全群共识/群活动则填 ""。',
       'hooks 规范：可选填 0~4 个后续聊天可能会怎么问到这件事的关联触发词数组（如减肥填 ["体重","瘦了"]，养猫填 ["毛孩子","猫粮"]；无明显延伸词填 []）。',
@@ -748,6 +772,7 @@ export function createSemanticAuxClient({
       `5. facts: 最多 8 条关于★目标成员本人的客观事实、偏好、身份特征或近期具体事件/flag（避免与【已有事实】完全重复；若状态已更新如换城市/换键盘请输出最新事实并对齐相同 factKey 以自动新替旧；禁止把${cleanRole}单方面编造且用户未认领的玩笑当成用户事实；禁止把A说的关于C的事误安在目标成员头上）。每条格式：{"content":"8~55字客观第三人称陈述（外号或事件若有由来请写清）","kind":"fact(长期特征/偏好/身份/外号) 或 episodic(近期事件/短期动态/flag)","category":"喜好|生活|事件|性格|技术|身份|称呼|关系|其他","factKey":"单值属性或当前主力状态填规范 分类.属性（如 情感.状态、居住.城市、职业.岗位、外设.键盘、主力.编辑器、作息.习惯），严禁把具体取值写进键名（禁写 外设.青轴）；多值偏好或一次性事件一律填 \\"\\"","eventDate":"YYYY-MM-DD 或 \\"\\"","importance":1到5整数}。`,
       `6. jokes: 最多 5 条目标成员亲自参与、被群友或${cleanRole}反复调侃的共同梗、名场面或立下的 flag（10~55字，写清梗点；如无则 []）。`,
       `7. relations: 最多 4 条对话中明确体现的目标成员与其他真实群友的互动关系（targetUid 只能从【同群互动成员名录】中选取真实数字QQ，禁止包含${cleanRole}或目标成员自己；如无把握则返回 []）。格式：[{"targetUid":"数字QQ","targetName":"对方昵称","relation":"关系定位如常互动群友/互损损友/游戏搭子","note":"简短互动依据"}]。`,
+      '8. 反破壁与反元调试红线：严禁在 relation/summary/facts/jokes 中写入非本角色设定的默认宠物/机器人/AI/主人等破壁词，严禁记录「换模型/测延迟/调试插件/改配置/系统报错」等技术元对话。',
       '严格返回 JSON：{"relation":"","aliases":[],"tags":[],"summary":"","facts":[],"jokes":[],"relations":[]}',
     ].join('\n');
 
@@ -841,6 +866,8 @@ export function createSemanticAuxClient({
       const { content, model, position } = await requestChat({
         systemPrompt: '仅输出 {"pong": true}',
         userPrompt: 'ping',
+        // 模拟唤醒精判，确保默认范围下也能测到各通道对关思考参数的兼容性。
+        taskKind: 'silence_judge',
         timeoutMs: cfg.timeoutMs,
         configOverride: rawOverride,
       });
@@ -1002,7 +1029,7 @@ export function createSemanticAuxClient({
       ],
     };
     const res = await postChat(endpoint, init, payload, {
-      disableThinking: cfg.disableThinking, stillActive: () => primaryUnchanged(cfg),
+      disableThinking: cfg.disableThinking && cfg.disableThinkingScope === 'all', stillActive: () => primaryUnchanged(cfg),
     });
     if (!res.ok) return '';
     const json = JSON.parse(await res.text());

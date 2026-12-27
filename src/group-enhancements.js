@@ -11,6 +11,7 @@ import { SENSITIVE_RE } from './sensitive.js';
 import { proxyAwareFetch } from './system-proxy.js';
 import { stickerForScope } from './sticker-lib.js';
 import { parsePlatformKey } from './platform-key.js';
+import { analyzeAddresseeTarget } from './group-intelligence.js';
 import { supportsDynamicTtsInstructions } from './tts-engine.js';
 
 const PLACEHOLDER_NO_REPEAT_RE = /\[(?:CQ:|图片|视频|语音|合并转发|转发消息|动画表情|表情|文件|引用|卡片|分享|红包|位置|音乐|Markdown|未知)/i;
@@ -349,6 +350,7 @@ export const DEFAULT_SMART_CHIME_CONFIG = Object.freeze({
   asrModel: 'FunAudioLLM/SenseVoiceSmall',
   asrTimeoutMs: 12000,
   chimeProbability: 0.20,
+  dynamicCadence: true,
   topicRelevanceThreshold: 0.25,
   privateAutoVoiceProb: 0,
   groupAutoVoiceProb: 0,
@@ -402,6 +404,7 @@ export function normalizeSmartChimeConfig(raw = {}, base = DEFAULT_SMART_CHIME_C
     asrModel: (modelRaw || b.asrModel || DEFAULT_SMART_CHIME_CONFIG.asrModel).slice(0, 160),
     asrTimeoutMs: clampIntSC(r.asrTimeoutMs ?? b.asrTimeoutMs, 2000, 60000, DEFAULT_SMART_CHIME_CONFIG.asrTimeoutMs),
     chimeProbability: clampProbSC(r.chimeProbability ?? b.chimeProbability, DEFAULT_SMART_CHIME_CONFIG.chimeProbability),
+    dynamicCadence: typeof r.dynamicCadence === 'boolean' ? r.dynamicCadence : b.dynamicCadence !== false,
     topicRelevanceThreshold: clampProbSC(r.topicRelevanceThreshold ?? b.topicRelevanceThreshold, DEFAULT_SMART_CHIME_CONFIG.topicRelevanceThreshold),
     privateAutoVoiceProb: clampProbSC(r.privateAutoVoiceProb ?? b.privateAutoVoiceProb, DEFAULT_SMART_CHIME_CONFIG.privateAutoVoiceProb),
     groupAutoVoiceProb: clampProbSC(r.groupAutoVoiceProb ?? b.groupAutoVoiceProb, DEFAULT_SMART_CHIME_CONFIG.groupAutoVoiceProb),
@@ -802,11 +805,97 @@ function extractTopicTokensSC(text) {
   return tokens;
 }
 
+const GENERIC_TOPIC_WORDS = /这个|那个|这些|那些|这样|那样|就是|然后|所以|还有|可以|不错|确实|真的|也是|好像|应该|可能|感觉|觉得|一下|怎么|什么|我们|你们|他们|大家|今天|明天|今晚|哈哈|嘿嘿|嗯嗯|好吧|好的|行吧|知道|收到/g;
+
+// 先去掉整段套话再分词，避免“这个不错”和“这个可以”凭“这个”或拼接字串互相加分。
+function concreteTopicTokens(text, allTokens) {
+  const specific = text.replace(GENERIC_TOPIC_WORDS, ' ');
+  return specific === text ? allTokens : extractTopicTokensSC(specific);
+}
+
+// 当前消息在判断唤醒前已入队。以原对象为准，副本再按群内序号或消息 ID
+// 定位。找不到时保留传入的历史，不按正文猜测，也不默认删除最后一条。
+function priorTopicRows(recentMessages, { key, incoming, currentMessageId, selfUserId, isSuspectedBot }) {
+  if (!Array.isArray(recentMessages) || !recentMessages.length) return [];
+  const groupId = parsePlatformKey(key)?.id;
+  const belongs = m => m && (!key || !(m.sessionKey || m.key) || (m.sessionKey || m.key) === key)
+    && (!groupId || String(m.groupId ?? m.group_id ?? groupId) === groupId);
+  const id = String(incoming?.messageId ?? currentMessageId ?? '').trim();
+  const seq = Number(incoming?.seq);
+  let end = incoming ? recentMessages.indexOf(incoming) : -1;
+  if (end < 0 && seq > 0) end = recentMessages.findIndex(m => belongs(m) && Number(m.seq) === seq);
+  if (end < 0 && id) end = recentMessages.findIndex(m => belongs(m) && String(m.messageId ?? '') === id);
+  const anchor = recentMessages[end];
+  const limit = seq > 0 ? seq : Number(anchor?.seq);
+  const receivedAt = incoming?.receivedAt || anchor?.receivedAt;
+  const time = incoming?.time || anchor?.time;
+  const rows = [];
+  for (let i = (end < 0 ? recentMessages.length : end) - 1; i >= 0 && rows.length < 10; i--) {
+    const m = recentMessages[i];
+    if (!belongs(m) || (id && String(m.messageId ?? '') === id) || (limit > 0 && Number(m.seq) >= limit)
+      || (receivedAt > 0 && m.receivedAt > receivedAt) || (time > 0 && m.time > time)) continue;
+    if (m.isSelf || m.recalled || m.isBot || m.isSystem || /^(?:我|系统|机器人)$/.test(m.sender)
+      || (selfUserId && String(m.userId) === String(selfUserId))
+      || /^(?:self|system|bot|assistant)$/.test(m.role) || /^(?:system|notice|poke|trpg|tabletop)$/.test(m.kind)
+      || isSuspectedBot?.({ userId: m.userId, senderName: m.sender })) continue;
+    const content = String(m.plain || m.text || '').trim();
+    if (!content) continue;
+    const allTokens = extractTopicTokensSC(content);
+    if (!allTokens.size) continue;
+    // 先取十条有效发言，再去套话。不能因套话不提供主题词就回溯更早的话题。
+    rows.push({ speaker: m.userId || m.sender, userId: m.userId, tokens: concreteTopicTokens(content, allTokens) });
+  }
+  return rows;
+}
+
+// 先校验明确受话人、转述和否定。双人交替对话仍由后续静默判官判断。
+const INDIRECT_TOPIC_RE = new RegExp([
+  '[＠@“”「」『』"]|转述|转发|听说|提到',
+  '(?:他|她|别人|朋友|有人|群友|刚才|刚刚)(?:说|问)|(?:说|(?<!提)问)(?:了|过|道|[:：]|的$)',
+  '(?:说|(?<![请想])问)(?:今天|今晚|明天|大家|你们|有没有|有人|谁|怎么)',
+  '不(?:知道|清楚|确定|打算|想|愿意|参加|参与|是问|是说|需要|关心|关我|在意)|没(?:有)?(?:说|问|想好|决定|打算|人在意)',
+  '(?<!有)没(?:有)?人(?:来|去|知道|懂|愿意|想|会|开黑)|(?<!开)不开黑|(?<!打)不打游戏',
+  '(?:别|不要|不用|不必)(?:再)?(?:问|说|帮|推荐)|无所谓|(?:看看|我看|试试)有没有',
+].join('|'));
+const PUBLIC_PREFIX = /^(?:大家|各位|大伙儿?|你们|兄弟们|群友们|群里|今天|今晚|明天|明晚|周末|现在|晚上|一会儿?|等会儿?|下班后?)[，,]?/;
+
+function isPublicQuestion(text) {
+  const clean = text.replace(/\s/g, '').replace(/[?？!！。~～呀啊吧]+$/, '');
+  // “周末大家…”和“大家周末…”顺序均可。
+  const prompt = clean.replace(PUBLIC_PREFIX, '').replace(PUBLIC_PREFIX, '');
+  // 正反问后可以接游戏名或其他活动，避免靠活动白名单判断。
+  if (/^(?:一起)?(?:打不打|玩不玩|约不约|去不去|看不看|开不开|来不来|吃不吃|要不要)[\p{L}\d]{1,12}$/u.test(prompt)
+    && !/(?:还没|不一定|再说|随便|我不|都行|都可以|算了|取决于)/.test(prompt)) return true;
+  if (/^(?:有人|有谁|有没有人|一起)[\p{L}\d]{1,16}(?:吗|么|嘛)$/u.test(prompt)
+    || /^(?:有谁|谁|有人|有没有人|有空)(?:愿意|想|要)?(?:一起.{1,16}|来[一两几]?[把局盘场]吗?)$/.test(prompt)
+    || /^(?:开黑|联机|组队|打游戏|玩游戏|来一局|来一把)(?:吗|么|不|嘛)$/.test(prompt)) return true;
+  // 求助、征询与陈述分开。“我觉得很好玩”“大家觉得不行”都没有发问。
+  if (/^(?:(?:我想)?请问|求助|求推荐|求帮忙|帮我看看|帮忙看看)/.test(prompt)) return true;
+  if (/^(?:谁|有谁|有人|有没有人)(?:能帮|可以帮|知道|懂|会|帮忙|推荐(?!过|了))(?!呢$|的$).+/.test(prompt)
+    || /^(?:有|有没有)(?:懂|会|知道|能帮).+的(?:吗|么|没|嘛)$/.test(prompt)) return true;
+  return /^(?:大家|各位|你们|大伙儿?|群友们)(?:觉得|怎么看|有啥推荐|有什么推荐)/.test(clean)
+    && /(?:怎么看|怎么样|如何|哪[个款种]|好不好|行不行|推荐|吗|呢|么)$/.test(clean);
+}
+
+function isOpenTopic(text, ctx) {
+  if (ctx.hasReply || ctx.incoming?.quotedMessageId || ctx.incoming?.hasForward || INDIRECT_TOPIC_RE.test(text)) return false;
+  const { senderId, selfUserId, mentionedUserIds, replyToUserId } = ctx;
+  return analyzeAddresseeTarget({ senderId, selfUserId, mentionedUserIds, replyToUserId }).target === 'open_group';
+}
+
+function addsConcreteDetail(words, rows, senderId) {
+  if (!senderId || words.size < 2) return false;
+  const terms = [...words];
+  return rows.some(({ userId, tokens }) => userId && String(userId) !== String(senderId)
+    && terms.some(w => !/^\d+$/.test(w) && tokens.has(w)) && terms.some(w => !tokens.has(w)));
+}
+
 export function computeTopicRelevanceScore({
   plainContent = '',
   recentMessages = [],
   keywords = [],
   slangTerms = [],
+  topicContext = {},
 } = {}) {
   const text = String(plainContent ?? '').trim();
   if (!text) return 0;
@@ -817,29 +906,28 @@ export function computeTopicRelevanceScore({
   const msgTokens = extractTopicTokensSC(text);
   if (msgTokens.size === 0) return 0.08;
 
-  let score = 0;
-  score += Math.min(0.24, stripped.length * 0.016);
-  if (/[?？]|(?:怎么|为什么|啥|哪个|有没有|求推|觉得|是不是|能不能)/.test(text)) {
+  const open = isOpenTopic(text, topicContext);
+  let score = Math.min(0.24, stripped.length * 0.016);
+  if (open && /[?？]|(?:怎么|为什么|啥|哪个|有没有|求推|是不是|能不能)/.test(text)) {
     score += 0.16;
-  } else if (/[!！~～]|(?:哈哈|开心|好玩|厉害|离谱|真的)/.test(text)) {
+  } else if (open && /[!！~～]|(?:哈哈|开心|好玩|厉害|离谱|真的)/.test(text)) {
     score += 0.08;
   }
 
-  const recentSlice = Array.isArray(recentMessages)
-    ? recentMessages.filter((m) => m && !m.isSelf && m.role !== 'self' && m.sender !== '我' && m.sender !== '系统').slice(-10)
-    : [];
+  const topicWords = concreteTopicTokens(text, msgTokens);
+  const recentSlice = topicWords.size ? priorTopicRows(recentMessages, topicContext) : [];
   if (recentSlice.length > 0) {
     const contextTokenFreq = new Map();
     const activeSpeakers = new Set();
-    for (const m of recentSlice) {
-      if (m.userId || m.sender) activeSpeakers.add(String(m.userId || m.sender));
-      const tks = extractTopicTokensSC(m.plain || m.text || '');
-      for (const tk of tks) {
+    for (const { speaker, tokens } of recentSlice) {
+      if (!tokens.size) continue;
+      if (speaker) activeSpeakers.add(String(speaker));
+      for (const tk of tokens) {
         contextTokenFreq.set(tk, (contextTokenFreq.get(tk) || 0) + 1);
       }
     }
     let sharedWeight = 0;
-    for (const tk of msgTokens) {
+    for (const tk of topicWords) {
       const freq = contextTokenFreq.get(tk) || 0;
       if (freq > 0) sharedWeight += Math.min(2, freq);
     }
@@ -867,6 +955,16 @@ export function computeTopicRelevanceScore({
     }
   }
 
+  // 仅补到默认相关度门槛。更高的手动门槛、概率抽选与静默判官依旧生效。
+  const floor = DEFAULT_SMART_CHIME_CONFIG.topicRelevanceThreshold;
+  if (open && score < floor) {
+    if (isPublicQuestion(text)) {
+      score = floor;
+    } else if (stripped.length <= 12 && !/[不没别]/.test(text)
+      && addsConcreteDetail(topicWords, recentSlice, topicContext.senderId ?? topicContext.incoming?.userId)) {
+      score = Math.min(floor, score + 0.03);
+    }
+  }
   return Math.round(Math.min(1, Math.max(0, score)) * 1000) / 1000;
 }
 
@@ -984,6 +1082,7 @@ export function evaluateGroupSmartChime({
   recentMessages = [],
   keywords = [],
   slangTerms = [],
+  topicContext = {},
   forceDisableRandom = false,
   probOverride = null,
   now = Date.now(),
@@ -1050,6 +1149,7 @@ export function evaluateGroupSmartChime({
     recentMessages,
     keywords,
     slangTerms,
+    topicContext,
   });
   if (effectiveThreshold > 0 && relevance < effectiveThreshold) {
     return {

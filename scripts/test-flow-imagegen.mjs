@@ -114,10 +114,11 @@ test('Studio flow provider uses Google Flow for image edits', local, async t => 
   assert.equal(requests[0].body.references[0].data, image);
 });
 
-test('Only pre-submit Flow failures can switch engines; the chain shares one deadline', async t => {
+test('Only an unavailable Flow can switch directly to Codex within the original deadline', async t => {
   let clock = 0;
   t.mock.method(Date, 'now', () => clock);
-  const input = { prompt: '纸船', referenceImages: [{ buffer: png }] };
+  const input = { prompt: '纸船', referenceImages: [{ buffer: png }], shape: '3:4 portrait',
+    model: 'nb3', resolution: '2K', fallback: true, agyConfig: {}, socketPath: '/nonexistent', outputDir: 'tmp' };
   const attempts = [];
   const engine = (name, duration, code) => async options => {
     assert.equal(options.referenceImages, input.referenceImages);
@@ -125,6 +126,15 @@ test('Only pre-submit Flow failures can switch engines; the chain shares one dea
     attempts.push([name, options.timeoutMs]);
     clock += duration;
     if (code) throw Object.assign(new Error(code), { code });
+    if (name === 'codex') {
+      for (const field of ['model', 'resolution', 'fallback', 'agyConfig', 'socketPath']) {
+        assert.equal(Object.hasOwn(options, field), false, field);
+      }
+      assert.equal(options.shape, input.shape);
+      assert.equal(options.outputDir, input.outputDir);
+      // If a wrapper echoed the original Flow preset it still cannot be advertised as a Codex result.
+      return { ok: true, elapsedMs: duration, model: 'nb3', resolution: '2K', width: 1024, height: 1365 };
+    }
     return { ok: true, elapsedMs: duration };
   };
   const flowDown = engine('flow', 115_000, 'flow_unavailable');
@@ -136,17 +146,22 @@ test('Only pre-submit Flow failures can switch engines; the chain shares one dea
   assert.equal(primary.elapsedMs, 5100);
 
   const secondary = await generateFlowFirst(input, engine('flow', 50, 'flow_unavailable'), engine('agy', 4000), codex);
-  assert.deepEqual(attempts.splice(0), [['flow',120_000],['agy',55_000]]);
-  assert.match(secondary.engineLabel, /^AGY CLI/);
-  assert.equal(secondary.elapsedMs, 4050);
+  assert.deepEqual(attempts.splice(0), [['flow',120_000],['codex',134_950]]);
+  assert.match(secondary.engineLabel, /^Codex CLI/);
+  assert.equal(secondary.elapsedMs, 3150);
+  assert.equal(secondary.imageProvider, 'codex');
+  assert.equal(secondary.fallbackUsed, true);
+  assert.equal(Object.hasOwn(secondary, 'model'), false);
+  assert.equal(Object.hasOwn(secondary, 'resolution'), false);
+  assert.deepEqual([secondary.width, secondary.height], [1024, 1365]);
 
   const last = await generateFlowFirst(input, flowDown, agyDown, codex);
-  assert.deepEqual(attempts.splice(0), [['flow',120_000],['agy',20_000],['codex',15_000]]);
+  assert.deepEqual(attempts.splice(0), [['flow',120_000],['codex',20_000]]);
   assert.match(last.engineLabel, /^Codex CLI/);
-  assert.equal(last.elapsedMs, 123_100);
+  assert.equal(last.elapsedMs, 118_100);
 
-  await assert.rejects(generateFlowFirst(input, flowDown, engine('agy', 19_950, 'agy_unavailable'), codex), { code: 'agy_unavailable' });
-  assert.deepEqual(attempts.splice(0), [['flow',120_000],['agy',20_000]]);
+  await assert.rejects(generateFlowFirst(input, engine('flow', 134_001, 'flow_unavailable'), agyDown, codex), { code: 'flow_unavailable' });
+  assert.deepEqual(attempts.splice(0), [['flow',120_000]]);
 });
 
 test('No other provider receives a blocked or possibly already submitted request', async () => {
@@ -160,7 +175,17 @@ test('No other provider receives a blocked or possibly already submitted request
     await assert.rejects(generateFlowFirst({}, reject('flow', code), reject('agy', 'agy_unavailable'), fallback), { code });
     assert.deepEqual(attempts.splice(0), ['flow']);
   }
-  await assert.rejects(generateFlowFirst({}, reject('flow', 'flow_unavailable'), reject('agy', 'moderation_blocked'), fallback),
-    { code: 'moderation_blocked' });
-  assert.deepEqual(attempts, ['flow', 'agy']);
+  const down = reject('flow', 'flow_unavailable'), unexpected = reject('agy', 'unexpected');
+  for (const flag of [false, 'false', null]) {
+    await assert.rejects(generateFlowFirst({ fallback: flag }, down, unexpected, fallback), { code: 'flow_unavailable' });
+    assert.deepEqual(attempts.splice(0), ['flow']);
+  }
+  for (const code of ['moderation_blocked', 'outcome_unknown', 'generation_refused', 'quota', undefined]) {
+    const error = code ? Object.assign(new Error(code), { code, retryable: false }) : new Error('unclassified');
+    await assert.rejects(generateFlowFirst({}, down, unexpected, async () => {
+      attempts.push('codex');
+      throw error;
+    }), err => err === error);
+    assert.deepEqual(attempts.splice(0), ['flow', 'codex']);
+  }
 });

@@ -6,6 +6,7 @@
  */
 
 import { normalizeReminderKey } from '../reminders.js';
+import { isHeartShareSession } from '../bridge/owner-heart-share.js';
 
 export function createReminderRoutes(ctx) {
   const { reminderStore } = ctx;
@@ -38,6 +39,10 @@ export function createReminderRoutes(ctx) {
     }
     if (req.headers['x-agent-token'] && typeof ctx.v2ToolEnabled === 'function' && !ctx.v2ToolEnabled('reminders')) {
       sendJson({ ok: false, error: '工具未启用：持久化闹钟 (tools.reminders)' }, 403);
+      return false;
+    }
+    if (req.method === 'POST' && isHeartShareSession(ctx, cleanKey, req.headers['x-agent-token'])) {
+      sendJson({ ok: false, error: '主动分享心愿时不能创建或删除定时提醒。' }, 403);
       return false;
     }
     return true;

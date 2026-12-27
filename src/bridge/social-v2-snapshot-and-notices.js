@@ -1,3 +1,4 @@
+import { takeShareReceipt } from './owner-heart-share.js';
 import { notifySessionUnreadAdvancement } from '../routes/http-abort-and-error-helpers.js';
 import { hasSoupReveal } from '../tabletop-games.js';
 import fs from 'node:fs';
@@ -7,8 +8,53 @@ import { extractAndStripHakimiScoreBlocks, detectModelRefusalOutput } from '../v
 import { formatOwnerLabel } from './config-and-token-guard.js';
 import { evaluateFactCheckCacheEligibility } from '../fact-check.js';
 import { normalizeLongMessageFoldConfig } from '../qq-model-view.js';
+import { isPrivateSessionKey, isGroupSessionKey as isGroupKey, parsePlatformKey as parseSession } from '../platform-key.js';
+
+// 投递前重新检查，避免排队期间撤销授权、暂停记忆或切换到外部角色后再读取旧档案。
+function sessionAllowsGrowth(key, {
+  cfg, socialV2, getCurrentMode, isSessionAllowedInCurrentMode, ownerContext,
+}) {
+  return cfg.socialV2?.enabled !== false && cfg.socialV2?.memoryV2?.enabled !== false
+    && socialV2 && !socialV2.paused && getCurrentMode?.() === 'reserved2'
+    && !ownerContext?.isTargetKey?.(key) && isSessionAllowedInCurrentMode?.(key) === true;
+}
+
+export function activeOwnerGrowth(key, owner, deps) {
+  const growth = deps.sqliteMemory?.growth;
+  return owner && isPrivateSessionKey(key) && growth?.unified === true && sessionAllowsGrowth(key, deps)
+    && growth.isSessionEnabled?.(key) === true ? growth : null;
+}
+
+export function buildWakeInteractionHint(key, owner, reason, st, msg, deps) {
+  const { sqliteMemory, companionState } = deps;
+  const growth = sqliteMemory.growth;
+  const group = isGroupKey(key);
+  const existing = () => sqliteMemory.privateInteractionHint?.(key, msg)
+    || ((owner || group) && growth?.hint?.(key, msg.plain, Date.now(), msg.time)) || '';
+  if (growth?.unified !== true) return existing();
+  let hint = '';
+  try {
+    if (group || !owner) return sessionAllowsGrowth(key, deps) ? existing() : '';
+    if (!activeOwnerGrowth(key, owner, deps)) return '';
+    hint = existing();
+    // 直接发言已在 recordEvent 中采集。来源标记只在实时消息上，历史行和引用不能消费梦境。
+    if (msg.directGrowthText !== true || !/^private(?:[:@]|$)/.test(reason) || msg.kind || msg.recalled || msg.quotedMessageId
+      || msg.quoteTargetIsSelf || msg.hasForward || msg.hasMedia || msg.fullText
+      || String(msg.userId) !== parseSession(key)?.id || !msg.plain?.trim()
+      || st.ownerProactive?.isSleeping || companionState?.getSnapshot?.()?.circadian?.phase === 'sleeping') return hint;
+    const extra = growth.onBeforeWake?.({
+      sessionKey: key, isOwnerSession: true, reason, unreadCount: st.unread.length,
+      recentUserText: msg.plain.trim().slice(0, 300), nowMs: Date.now(),
+    });
+    return [hint, extra?.active ? String(extra.extraPrompt || '').trim().slice(0, 1200) : ''].filter(Boolean).join('\n');
+  } catch {
+    deps.log?.('[memory] 相处提示不可用，继续普通回复');
+    return hint;
+  }
+}
 
 export function createSnapshotAndNoticesRuntime({
+  botLoopGuard = null,
   STATE_DIR,
   SEND_TIMEOUT_MS,
   getCfg,
@@ -42,6 +88,7 @@ export function createSnapshotAndNoticesRuntime({
   saveSocialV2State,
   isOwnerQqSessionKey,
   isOwnerChatSessionKey = isOwnerQqSessionKey,
+  isSessionAllowedInCurrentMode,
   onOwnerPrivateIncomingV2,
   onOwnerPrivateSentV2,
   onOwnerCrossChannelBubble = null,
@@ -305,6 +352,9 @@ export function createSnapshotAndNoticesRuntime({
     }
 
     if (wrote > 0) {
+      if (replyList.length > 0 && isGroupSessionKey(key)) {
+        try { botLoopGuard?.noteSelfReply?.(key, now); } catch {}
+      }
       if (st.unread.length === 0) {
         st.lastReadThroughSeq = Math.max(st.lastReadThroughSeq || 0, st.lastUnreadSeq || 0);
       }
@@ -326,6 +376,7 @@ export function createSnapshotAndNoticesRuntime({
     const activeScopeId = ownerContext?.isTargetKey?.(key) ? ownerContext.getActiveScopeId(key) : '';
     const selfAfterSeq = Math.max(Number(st.lastReadSeq) || 0, Number(st.seq) || 0);
     const deliveredTexts = [];
+    const heartParts = list.map((m, i) => takeShareReceipt(st, key, m, msgIds[i], now));
     for (let i = 0; i < list.length; i++) {
       const rawStr = String(list[i] ?? '').trim();
       if (rawStr) deliveredTexts.push(rawStr);
@@ -335,6 +386,8 @@ export function createSnapshotAndNoticesRuntime({
         ...(msgIdStr ? { messageId: msgIdStr } : {}),
         ...(activeScopeId ? { scopeId: activeScopeId } : {}),
         afterSeq: selfAfterSeq,
+        ...(opts.groupIcebreaker ? { groupIcebreaker: true } : {}),
+        ...(heartParts[i] ? { heartShare: true } : {}),
         sender: '我',
         text: msgText,
         plain: msgText,
@@ -371,19 +424,35 @@ export function createSnapshotAndNoticesRuntime({
     st.preSleepWaitAccumMs = 0;
     if (isGroupSessionKey(key) && list.length > 0) {
       recordSmartChimeReply(st, { count: list.length, now });
+      try { botLoopGuard?.noteSelfReply?.(key, now); } catch {}
     }
     const isOwnerSession = (typeof isOwnerChatSessionKey === 'function' ? isOwnerChatSessionKey : isOwnerQqSessionKey)(key);
     if (isOwnerSession && list.length > 0) {
       onOwnerPrivateSentV2(key, st, list);
+      try {
+        const heart = sqliteMemory?.growth?.unified === true
+          ? activeOwnerGrowth(key, isOwnerSession, {
+              cfg, socialV2: getSocialV2(), getCurrentMode, isSessionAllowedInCurrentMode, ownerContext, sqliteMemory,
+            })
+          : globalThis.__hakimiBuiltinHeart;
+        if (deliveredTexts.length) heart?.onAfterReply?.({ sessionKey: key, messages: deliveredTexts, nowMs: now });
+      } catch { log?.('[memory] 主人相处回执记录失败'); }
     } else if (!isOwnerSession && list.length > 0) {
       try { companionState?.recordChatInteraction?.({ scope: key, consumeEnergy: true, isGroup: isGroupSessionKey(key), nowMs: now }); } catch {}
+    }
+    // A standalone conversation opener is not an answer to a pending task,
+    // fact check or score, and must not invoke personal cross-channel hooks.
+    if (opts.groupIcebreaker) {
+      saveSocialV2State({ key });
+      return;
     }
     if (list.length > 0 && typeof recordSlangUsedOnSendV2 === 'function') {
       try { recordSlangUsedOnSendV2(key, st, list); } catch {}
     }
     const joinedSent = list.map((x) => String(x ?? '')).join('\n');
     if (list.length > 0 && typeof onOwnerCrossChannelBubble === 'function') {
-      try { onOwnerCrossChannelBubble(key, 'out', joinedSent); } catch {}
+      const visible = list.filter((_, i) => !heartParts[i]).join('\n');
+      if (visible) try { onOwnerCrossChannelBubble(key, 'out', visible); } catch {}
     }
     const pendingFc = pendingFactCheckByKey.get(key);
     if (pendingFc && (now - pendingFc.at) < 10 * 60_000 && joinedSent.includes('【基米求真】')) {
@@ -413,8 +482,9 @@ export function createSnapshotAndNoticesRuntime({
     saveSocialV2State({ key });
     const skipLocalLongTermMemory = Boolean(ownerContext?.isTargetKey?.(key));
     if (!skipLocalLongTermMemory && cfg.socialV2?.memoryV2?.enabled !== false) {
-      for (const m of list) {
+      for (const [i, m] of list.entries()) {
         sqliteMemory.recordEvent({
+          ...(heartParts[i] ? { heartShare: true } : {}),
           scope: key,
           groupId: isGroupSessionKey(key) ? (parsePlatformKey(key)?.id || '') : '',
           userId: getSelfUserId() || '',
@@ -785,6 +855,7 @@ export function createSnapshotAndNoticesRuntime({
     ['image/webp', 'webp'], ['image/gif', 'gif'],
   ]);
   const imageLoads = new Map();
+  const warmedImages = new Map();
   const imageWrites = new Map();
   let nextCleanupAt = 0;
 
@@ -806,9 +877,14 @@ export function createSnapshotAndNoticesRuntime({
     }
   }
 
-  function loadSnapshotImages(key, messageId, items) {
-    const id = JSON.stringify([key, messageId, items]);
+  function loadSnapshotImages(key, messageId, items, warm = false) {
+    const id = crypto.createHash('sha256').update(JSON.stringify([key, messageId, items])).digest('hex');
     if (imageLoads.has(id)) return imageLoads.get(id);
+    const cached = warmedImages.get(id);
+    if (cached && cached.until > Date.now()) {
+      return { ready: cached.paths.map(filePath => ({ messageId, filePath })), done: Promise.resolve() };
+    }
+    warmedImages.delete(id);
     const dir = path.join(STATE_DIR, 'media-cache');
     const entry = { ready: [] };
     const seen = new Set();
@@ -838,6 +914,11 @@ export function createSnapshotAndNoticesRuntime({
     entry.done = Promise.resolve().then(async () => {
       const fetched = await fetchMediaData(items, { sessionKey: key, onImage });
       for (const item of fetched || []) await onImage(item);
+      // Only retain paths from complete intake prefetches across the merge window.
+      if (warm && entry.ready.length === items.length) {
+        if (warmedImages.size >= 128) warmedImages.delete(warmedImages.keys().next().value);
+        warmedImages.set(id, { until: Date.now() + 3000, paths: entry.ready.map(row => row.filePath) });
+      }
     }).catch(() => {}).finally(() => {
       imageLoads.delete(id);
       if (entry.ready.length) void trimImageCache(dir).catch(() => {});
@@ -853,7 +934,7 @@ export function createSnapshotAndNoticesRuntime({
       .filter((it) => it && !['video', 'record', 'audio'].includes(it.kind))
       .slice(0, Math.max(1, Number(maxImages) || 2));
     if (!items.length) return null;
-    return loadSnapshotImages(key, messageRef, items);
+    return loadSnapshotImages(key, messageRef, items, true);
   }
 
   async function preCacheWakeSnapshotImages(key, wakeSnapshot, { maxImages = 2, timeoutMs = 2200, timing = null } = {}) {
@@ -1090,7 +1171,7 @@ export function createSnapshotAndNoticesRuntime({
         : null;
       if (deltaSeen) {
         const anchorKeep = Math.max(0, Math.min(maxRecent, Number(opts?.deltaAnchorRecent ?? 2) || 0));
-        const seenAnchors = recentCandidates.filter((m) => Number.isSafeInteger(m?.seq) && deltaSeen.has(m.seq)).slice(-anchorKeep);
+        const seenAnchors = anchorKeep ? recentCandidates.filter((m) => Number.isSafeInteger(m?.seq) && deltaSeen.has(m.seq)).slice(-anchorKeep) : [];
         const anchorSet = new Set(seenAnchors);
         recentCandidates = recentCandidates.filter((m) => !Number.isSafeInteger(m?.seq) || !deltaSeen.has(m.seq) || anchorSet.has(m));
       }

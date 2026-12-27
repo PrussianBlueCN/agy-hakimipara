@@ -2357,7 +2357,7 @@ test('Liquid Glass v3.5.0-beta.30 (P5-1 ~ P5-4): 光学实验室三档官方材�
 
 test('Liquid Glass v3.5.0-beta.31: Apple iOS 26 宽胶囊滑块开关 (48×26 / 24×20)、(3,4,2) 点击层防覆盖、轻点手抖防吞击、捕获态弹簧存活与黑话开关原地 DOM 保活', () => {
   const lgCss = fs.readFileSync(path.join(REPO_ROOT, 'public/styles/liquid-glass.css'), 'utf8');
-  const socialV2Js = fs.readFileSync(path.join(REPO_ROOT, 'public/views/social-v2.js'), 'utf8');
+  const socialV2Js = fs.readFileSync(path.join(REPO_ROOT, 'public/views/social-v2.js'), 'utf8') + '\n' + fs.readFileSync(path.join(REPO_ROOT, 'public/views/liquid-segmented.js'), 'utf8');
   const sessionsJs = fs.readFileSync(path.join(REPO_ROOT, 'public/views/sessions.js'), 'utf8');
 
   // 1) CSS 几何与 (3,4,2) 优先级点击层校验：48×26 轨道 + 24×20 扁胶囊滑块 + 18px 行程 + Apple Green (#34c759 / #30d158)
@@ -3966,7 +3966,7 @@ test('Liquid Glass v3.5.0-beta.53: 全站边角次级危险态降噪、生图/�
   const memoryJs = (fs.readFileSync(path.join(REPO_ROOT, 'public/views/memory.js'), 'utf8') + '\n' + fs.readFileSync(path.join(REPO_ROOT, 'public/views/memory-starmap.js'), 'utf8'));
   const updaterJs = fs.readFileSync(path.join(REPO_ROOT, 'public/views/updater-shared.js'), 'utf8');
   const sessionsJs = fs.readFileSync(path.join(REPO_ROOT, 'public/views/sessions.js'), 'utf8');
-  const socialV2Js = fs.readFileSync(path.join(REPO_ROOT, 'public/views/social-v2.js'), 'utf8');
+  const socialV2Js = fs.readFileSync(path.join(REPO_ROOT, 'public/views/social-v2.js'), 'utf8') + '\n' + fs.readFileSync(path.join(REPO_ROOT, 'public/views/liquid-segmented.js'), 'utf8');
   const mcpHost = fs.readFileSync(path.join(REPO_ROOT, 'src/mcp-host-server.js'), 'utf8');
   const mcpSafe = fs.readFileSync(path.join(REPO_ROOT, 'src/mcp-onebot-safe.js'), 'utf8');
   const webSearch = fs.readFileSync(path.join(REPO_ROOT, 'src/web-search.js'), 'utf8');
@@ -4045,7 +4045,7 @@ test('Liquid Glass v3.5.0-beta.55: 液态玻璃滑块切换零掉帧 6 维性能
   const consoleHtml = assembleConsoleTemplate(path.join(REPO_ROOT, 'public/console.html'));
   const liquidCss = fs.readFileSync(path.join(REPO_ROOT, 'public/styles/liquid-glass.css'), 'utf8');
   const liquidJs = fs.readFileSync(path.join(REPO_ROOT, 'public/views/liquid-glass.js'), 'utf8');
-  const socialV2Js = fs.readFileSync(path.join(REPO_ROOT, 'public/views/social-v2.js'), 'utf8');
+  const socialV2Js = fs.readFileSync(path.join(REPO_ROOT, 'public/views/social-v2.js'), 'utf8') + '\n' + fs.readFileSync(path.join(REPO_ROOT, 'public/views/liquid-segmented.js'), 'utf8');
   const modelsJs = fs.readFileSync(path.join(REPO_ROOT, 'public/views/models.js'), 'utf8');
   const routerJs = (fs.readFileSync(path.join(REPO_ROOT, 'public/views/router.js'), 'utf8') + '\n' + fs.readFileSync(path.join(REPO_ROOT, 'public/views/overview-dashboard.js'), 'utf8'));
   const personaJs = fs.readFileSync(path.join(REPO_ROOT, 'public/views/persona.js'), 'utf8');
@@ -4448,7 +4448,7 @@ test('Liquid Glass v3.5.0-beta.60: 全站页面级二级菜单升级 Apple 底�
   const consoleHtml = assembleConsoleTemplate(path.join(REPO_ROOT, 'public/console.html'));
   const liquidCss = fs.readFileSync(path.join(REPO_ROOT, 'public/styles/liquid-glass.css'), 'utf8');
   const routerJs = (fs.readFileSync(path.join(REPO_ROOT, 'public/views/router.js'), 'utf8') + '\n' + fs.readFileSync(path.join(REPO_ROOT, 'public/views/overview-dashboard.js'), 'utf8'));
-  const socialV2Js = fs.readFileSync(path.join(REPO_ROOT, 'public/views/social-v2.js'), 'utf8');
+  const socialV2Js = fs.readFileSync(path.join(REPO_ROOT, 'public/views/social-v2.js'), 'utf8') + '\n' + fs.readFileSync(path.join(REPO_ROOT, 'public/views/liquid-segmented.js'), 'utf8');
 
   // 1) 主工作区必须挂载独立于 .card 包含块之外的 #lgBottomDockHost 容器，静态 HTML 仍保持原有卡片顺序兼容简洁模式
   assert.match(
@@ -5770,6 +5770,11 @@ test('Test 58: 模态弹窗打开与桌宠高频动画叠加时，顶部清透�
     lgCss.includes('html:not([data-theme-variant^="google-"]):has(.modal-overlay.open, .cat-modal-backdrop:not([hidden]), .wp-modal-backdrop:not([hidden])) :is(.topbar > .lg-topbar-lens, .sidebar > .lg-sidebar-lens, .topbar, .sidebar, .lg-bottom-dock.v2-main-tabs, .card, section.card, .overview-summary > .metric) { backdrop-filter: none !important;'),
     '全屏模态框打开期间必须冻结底层被遮罩玻璃的 backdrop-filter 回读，根除 Windows DWM 桌宠动画跨 256px 瓦片阴影断层',
   );
+  const marketCss = fs.readFileSync(path.join(REPO_ROOT, 'public/styles/components-market-and-views.css'), 'utf8');
+  assert.match(marketCss, /#marketDetailDrawer\.market-detail-drawer\.is-wide\s*\{[^}]*backdrop-filter:\s*none\s*!important;/, '商店宽版详情抽屉必须禁用跨 512px 瓦片 backdrop-filter 以消除桌宠十字接缝');
+  assert.match(lgCss, /\.sess-drawer\s*\{[^}]*backdrop-filter:\s*none\s*!important;/, '右侧会话/详情抽屉必须禁用跨 512px 瓦片 backdrop-filter 以消除桌宠十字接缝');
+  checkBalancedCssBraces(marketCss, 'components-market-and-views.css');
+  checkBalancedCssBraces(lgCss, 'liquid-glass.css');
 });
 
 test('Test 59: 苹果控制中心大一统外观面板（一屏零滚动网格、移除全透 Crystal 与独立水滴弹窗、3 根竖向粗胶囊滑块实时驱动全屏雾度/高光/鲜艳）', () => {

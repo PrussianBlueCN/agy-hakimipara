@@ -1,4 +1,7 @@
-export function evaluateSilence({ cfg, silenceJudge, semanticAux, key, reason, plainContent, recentMessages, isDirect }) {
+export function evaluateSilence({
+  cfg, silenceJudge, semanticAux, key, reason, plainContent, recentMessages, isDirect,
+  senderId = '', mentionedUserIds = [], replyToUserId = '', selfUserId = '', selfNames = [],
+}) {
   const sjDriver = cfg.socialV2?.silenceJudge?.judgeDriver || 'hybrid';
   const useLlmSilence = Boolean(
     sjDriver !== 'rule-only'
@@ -12,6 +15,11 @@ export function evaluateSilence({ cfg, silenceJudge, semanticAux, key, reason, p
     text: plainContent,
     recentMessages,
     isDirect,
+    senderId,
+    mentionedUserIds,
+    replyToUserId,
+    selfUserId,
+    selfNames,
     llmJudge: useLlmSilence ? (args) => semanticAux.judgeSilenceWithLlm(args) : null,
   });
 }
@@ -32,4 +40,36 @@ export function allowsDirectAt({
     && Array.isArray(event.message) && event.message.length === 2 && event.message[0]?.type === 'at'
     && event.message[1]?.type === 'text' && typeof event.message[1].data?.text === 'string'
     && !quoteTargetIsSelf && !mediaList.length && !allForwardIds.length);
+}
+
+// Keep admission separate from media I/O, activity reporting and timer mutation.
+export async function planIncomingWake(input, deps) {
+  const { key, kind, reason, event, cfg, ticket, sender, plainContent, recentMessages,
+    explicitAtSelfForRepeat, quoteTargetIsSelf, replyTargetUserId, selfName, selfUserId } = input;
+  const { isPrivateSessionKey, isDirectedWakeReason, botLoopGuard, silenceJudge, semanticAux } = deps;
+  if (ticket.recalled || ticket.staleQuote) return { action: 'cancel' };
+  const isDirect = isPrivateSessionKey(key) || explicitAtSelfForRepeat
+    || Boolean(quoteTargetIsSelf) || isDirectedWakeReason(reason);
+  if (!isDirect && kind === 'group') {
+    const result = botLoopGuard.evaluateIncoming(key, { userId: event?.user_id, senderName: sender });
+    if (result.blocked) return { action: 'cooldown', reason: result.reason, count: result.pingPongCount };
+  }
+  const mentionedUserIds = [];
+  if (Array.isArray(event?.message)) {
+    for (const seg of event.message) {
+      if (seg?.type === 'at' && seg.data?.qq != null) mentionedUserIds.push(String(seg.data.qq));
+    }
+  }
+  // 当前消息已入队，静默判断会单独考察它。只带上本条之前的历史。
+  const currentIndex = input.incoming && Array.isArray(recentMessages) ? recentMessages.lastIndexOf(input.incoming) : -1;
+  const judge = await evaluateSilence({
+    cfg, silenceJudge, semanticAux, key, reason, plainContent, isDirect,
+    recentMessages: currentIndex >= 0 ? recentMessages.slice(0, currentIndex) : recentMessages,
+    senderId: String(event?.user_id ?? ''), mentionedUserIds,
+    replyToUserId: String(replyTargetUserId ?? ''),
+    selfUserId: String(event?.self_id ?? selfUserId ?? ''), selfNames: selfName ? [selfName] : [],
+  });
+  if (ticket.recalled || ticket.staleQuote) return { action: 'cancel' };
+  if (judge.blocked) return { action: 'silent', judge };
+  return { action: 'wake', direct: allowsDirectAt(input) };
 }

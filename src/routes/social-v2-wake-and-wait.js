@@ -1,4 +1,5 @@
 import { recordReplySuccess } from '../reply-completion.js';
+import { isHeartShareSession } from '../bridge/owner-heart-share.js';
 import { sessionSendConfig, normalizeOwnerSendLimits } from '../send-limits.js';
 import { imageLimitDefaults, validImageLimit } from '../image-send-limits.js';
 import {
@@ -6,6 +7,7 @@ import {
   VALID_SOCIAL_V2_PRESETS,
   clonePlainJson,
   createSocialV2RouteHelpers,
+  groupCadenceFields,
   isPlainObj,
   isValidSocialV2ActivePreset,
   parseOptionalFiniteNumber,
@@ -89,6 +91,7 @@ import {
 import { normalizeIdentityLinks } from '../identity-links.js';
 import { normalizeLinkedGroupsConfigList } from '../memory/linked-groups.js';
 import { executeOneBotPoke, resolveGroupPokeTargetUid } from '../onebot-client.js';
+import { getQqPokeTurn } from '../bridge/qq-poke-turn.js';
 
 
 /**
@@ -445,11 +448,6 @@ export function createSocialV2WakeAndWaitRoutes(ctx) {
       }
       if (isPlainObj(body.smartChime)) {
         merged.smartChime = normalizeSmartChimeConfig(body.smartChime, current.smartChime);
-        if (body.smartChime.chimeProbability !== undefined && !(isPlainObj(body.wake) && body.wake.recommendedProbability !== undefined)) {
-          merged.wake = { ...(isPlainObj(merged.wake) ? merged.wake : {}), recommendedProbability: merged.smartChime.chimeProbability };
-        }
-      } else if (isPlainObj(body.wake) && body.wake.recommendedProbability !== undefined) {
-        merged.smartChime = normalizeSmartChimeConfig({ chimeProbability: body.wake.recommendedProbability }, current.smartChime);
       }
       if (merged.enabled !== undefined) merged.enabled = merged.enabled === true;
       if (merged.provideRecommendations !== undefined) merged.provideRecommendations = merged.provideRecommendations === true;
@@ -503,6 +501,17 @@ export function createSocialV2WakeAndWaitRoutes(ctx) {
           if (merged.fastPath[bk] !== undefined) merged.fastPath[bk] = merged.fastPath[bk] !== false;
         }
         merged.fastPath.simpleQuestionCompact = merged.fastPath.simpleQuestionCompact === true;
+        const quickModelRe = /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$/;
+        for (const qk of ['openaiQuickModel', 'geminiQuickModel']) {
+          if (merged.fastPath[qk] !== undefined) {
+            const val = String(merged.fastPath[qk] ?? '').trim();
+            merged.fastPath[qk] = (val && quickModelRe.test(val)) ? val : '';
+          }
+        }
+      }
+      // 保存其他选项时也会重新合入磁盘原值，旧配置中的字符串不能开启文字纠正。
+      if (isPlainObj(merged.fastPath)) {
+        merged.fastPath.cancelOnTextCorrection = merged.fastPath.cancelOnTextCorrection === true;
       }
       if (body.forceSyncSessions === 'all') {
         merged.wake = { ...(isPlainObj(current.wake) ? current.wake : {}), ...(isPlainObj(merged.wake) ? merged.wake : {}) };
@@ -519,7 +528,9 @@ export function createSocialV2WakeAndWaitRoutes(ctx) {
       }
       ctx.atomicWriteJson(configFile, file);
       ctx.cfg.socialV2 = { ...(ctx.cfg.socialV2 ?? {}), ...merged };
-      const timingOnly = isPlainObj(body.fastPath) && Object.keys(body.fastPath).every(k => k === 'directAtTurbo' || k === 'simpleQuestionCompact');
+      const timingOnly = isPlainObj(body.fastPath) && Object.keys(body.fastPath).every(
+        k => k === 'directAtTurbo' || k === 'simpleQuestionCompact' || k === 'cancelOnTextCorrection',
+      );
       if (body.tools !== undefined || (body.fastPath !== undefined && !timingOnly) || body.wake?.preSleepWaitEnabled !== undefined || body.trpg !== undefined) {
         import('../client-ls-runner.js')
           .then((m) => m.refreshClientLsOnebotMcp?.({ log: ctx.log }))
@@ -786,6 +797,10 @@ export function createSocialV2WakeAndWaitRoutes(ctx) {
       return true;
     }
     if (req.method === 'POST' && url.pathname === '/api/socialV2/owner-proactive/action') {
+      if (req.headers['x-agent-token'] !== undefined || req.headers['x-agent-call'] !== undefined) {
+        sendJson({ ok: false, error: '该操作仅控制台可用。' }, 403);
+        return true;
+      }
       const body = await readBody();
       const action = String(body?.action || '').trim();
       let result = { ok: false, error: `未知操作: ${action}` };
@@ -868,6 +883,11 @@ export function createSocialV2WakeAndWaitRoutes(ctx) {
         return true;
       }
       const action = String(body?.action || '').trim();
+      if (['create_alarm', 'cancel_alarm', 'enter_sleep', 'cancel_sleep'].includes(action)
+        && isHeartShareSession(ctx, key, req.headers['x-agent-token'])) {
+        sendJson({ ok: false, error: '主动分享心愿时不能修改事件闹钟或休眠提醒。' }, 403);
+        return true;
+      }
       let result = { ok: false, error: `未知 action: ${action}` };
       if (action === 'status') {
         result = { ok: true };
@@ -1099,9 +1119,10 @@ export function createSocialV2WakeAndWaitRoutes(ctx) {
         ok: true,
         key,
         wakeConfig: st.wakeConfig,
+        ...groupCadenceFields(ctx, req, key, st, Date.now()),
         wakeSafety: ctx.computeWakeSafetyV2(st.wakeConfig),
-        unreadCount: st.unread.length,
-        recentCount: st.recentMessages.length,
+        unreadCount: st.unread?.length ?? 0,
+        recentCount: st.recentMessages?.length ?? 0,
         lastWakeReason: st.lastWakeReason,
         lastAiReplyAt: st.lastAiReplyAt
       });
@@ -1450,13 +1471,14 @@ export function createSocialV2WakeAndWaitRoutes(ctx) {
           ...(wxMeta?.rawId ? { rawId: wxMeta.rawId } : {}),
           isAllowed: checkSessionPermitted(key),
           wakeConfig: st.wakeConfig,
+          ...groupCadenceFields(ctx, req, key, st, nowTs),
           sessionWakePreset: wakeOverride?.preset || '',
           modelOverride: resolveModelOv(key),
-          unreadCount: st.unread.length,
-          recentCount: st.recentMessages.length,
+          unreadCount: st.unread?.length ?? 0,
+          recentCount: st.recentMessages?.length ?? 0,
           lastWakeReason: st.lastWakeReason,
           lastAiReplyAt: st.lastAiReplyAt,
-          noActionCount: st.wakeConfig.noActionCount || 0,
+          noActionCount: st.wakeConfig?.noActionCount || 0,
           wakesLastMinute,
           wakesLastHour,
           mutedUntil: st.mutedUntil > nowTs ? st.mutedUntil : 0,
@@ -1532,6 +1554,7 @@ export function createSocialV2WakeAndWaitRoutes(ctx) {
           ...(wxMeta?.rawId ? { rawId: wxMeta.rawId } : {}),
           isAllowed: checkSessionPermitted(gKey),
           wakeConfig,
+          ...groupCadenceFields(ctx, req, gKey, null, nowTs, wakeConfig),
           sessionWakePreset: wakeOverride?.preset || '',
           modelOverride: resolveModelOv(gKey),
           unreadCount: 0,
@@ -1715,6 +1738,13 @@ export function createSocialV2WakeAndWaitRoutes(ctx) {
       }
       if (ctx.shouldBlockSilentReply(key)) { sendJson({ ok: false, error: '静默模式已开启，当前不允许拍一拍' }, 403); return true; }
       const st = ctx.getSocialV2State(key);
+      const skipGroupPoke = () => {
+        if (kind !== 'group' || (platform && platform !== 'qq') || !getQqPokeTurn(st)) return false;
+        sendJson({ ok: true, key, sent: false, retryable: false, skippedByPokeTurn: true,
+          nextAction: '本轮不回拍，不要重试。需要回应时直接回复文字。' });
+        return true;
+      };
+      if (skipGroupPoke()) return true;
       let resolvedTargetUid = '';
       let resolvedDisplayName = '';
       if (kind === 'group') {
@@ -1756,6 +1786,7 @@ export function createSocialV2WakeAndWaitRoutes(ctx) {
       if (kind === 'group' && !isWhaleWechat4x) {
         const memberError = await ctx.assertGroupMember(id, resolvedTargetUid, platform);
         if (memberError) { sendJson({ ok: false, error: memberError }, 403); return true; }
+        if (skipGroupPoke()) return true; // 群成员查询期间可能已进入群拍回合。
       }
       if (kind === 'group') {
         const pPoke = ctx.botPermissions.evaluate({ action: 'sendPoke', actorRole: 'autonomous', groupId: String(id), sessionKey: key, commit: true });

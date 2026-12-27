@@ -12,11 +12,14 @@ import { normalizeTrpgConfig } from '../trpg-dice.js';
 import { normalizeFactCheckConfig } from '../fact-check.js';
 import {
   DEFAULT_SMART_CHIME_CONFIG,
+  evaluateGroupSmartChime,
+  isInNightQuietHours,
   normalizeGroupWelcomeConfig,
   normalizeLongForwardConfig,
   normalizeRepeatChainConfig,
   normalizeSmartChimeConfig,
 } from '../group-enhancements.js';
+import { computeDynamicGroupCadence } from '../group-intelligence.js';
 import { maskTtsConfig, normalizeTtsConfig } from '../tts-engine.js';
 import {
   normalizeDisabledPacks,
@@ -227,6 +230,72 @@ export function parseRouteMessagesList(rawMessages) {
 
 export function isPlainObj(v) {
   return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+}
+
+// 群监控与详情共用的只读快照。沿用运行时的抽选入口，不传入会话对象或消息内容。
+export function groupCadenceFields(ctx, req, key, st, now, wakeConfig = st?.wakeConfig) {
+  const parsed = parsePlatformKey(key);
+  if (req.headers?.['x-agent-token'] !== undefined || req.headers?.['x-agent-call'] !== undefined
+    || parsed?.kind !== 'group' || !wakeConfig?.triggers) return {};
+  if (!parsed.explicit) {
+    const active = ctx.socialV2?.conversations;
+    const resolved = ctx.resolveSessionPlatform?.(key);
+    if (resolved?.status === 'ambiguous' || (active?.has('qq:' + key) && active?.has('wechat:' + key))) return {};
+    // /state 的旧裸键可能已在 getSocialV2State 映射到显式群，不能用旧键的预设或权限。
+    const exact = ['qq:', 'wechat:'].find(prefix => st && active?.get(prefix + key) === st);
+    if (exact) key = exact + key;
+  }
+  const target = parsePlatformKey(key);
+  if (typeof ctx.allowed === 'function' && !ctx.allowed('group', target.id, ctx.cfg, target.platform || 'qq')) return {};
+  if (typeof ctx.v2SessionAllowed === 'function' && !ctx.v2SessionAllowed(key)) return {};
+  if (typeof ctx.allowed !== 'function' && typeof ctx.v2SessionAllowed !== 'function') return {};
+
+  const v2 = ctx.cfg.socialV2 || {};
+  const tr = wakeConfig.triggers;
+  const preset = ctx.resolveSessionWakeOverrideV2?.(key)?.preset;
+  const sc = isPlainObj(v2.smartChime) ? normalizeSmartChimeConfig(v2.smartChime) : null;
+  const legacy = Number(tr.probability);
+  const dynamic = v2.smartChime?.dynamicCadence !== false;
+  const recent = Array.isArray(st?.recentMessages)
+    ? st.recentMessages.filter(m => Number(m?.time) > 0).map(m => ({ time: m.time, isSelf: m.isSelf })) : [];
+  const cadence = recent.length ? computeDynamicGroupCadence(recent, now) : null;
+  const scale = dynamic ? (cadence?.probabilityScale ?? null) : 1;
+  let blocked = '';
+  if (v2.enabled === false || (ctx.currentMode && ctx.currentMode !== 'reserved2')) blocked = 'disabled';
+  else if (ctx.socialV2?.paused) blocked = 'paused';
+  else if (st?.mutedUntil > now) blocked = 'muted';
+  else if (st?.postMuteWaitExplicitAt) blocked = 'post_mute';
+  else if (preset === 'at_only') blocked = 'at_only';
+  else if (tr.anyMessage) blocked = 'anyMessage';
+  else if (sc && (preset === 'eco' || v2.activePreset === 'eco') && legacy <= 0) blocked = 'eco';
+  else if (sc ? sc.chimeProbability <= 0 : !(legacy > 0)) blocked = 'zero';
+
+  let probability = null;
+  let followUp = false;
+  let cooldownSec = sc?.chimeCooldownSec ?? null;
+  if (!blocked && scale !== null) {
+    if (!sc) probability = Math.min(1, legacy * scale);
+    else {
+      // 只求合格消息的阈值。空状态不触碰计数，固定 1 永不命中，不消耗随机数。
+      const roll = evaluateGroupSmartChime({
+        st: null, now, recentMessages: recent, rng: () => 1,
+        config: { ...sc, topicRelevanceThreshold: 0, nightQuietStartHour: 0, nightQuietEndHour: 0 },
+        probOverride: (v2.smartChime.chimeProbability ?? DEFAULT_SMART_CHIME_CONFIG.chimeProbability) * scale,
+      });
+      if (roll.blockedReason === 'zero_probability') blocked = 'zero';
+      probability = roll.probability ?? null;
+      followUp = Boolean(roll.followUpActive);
+      if (followUp) cooldownSec = Math.min(cooldownSec, sc.followUpCooldownSec);
+    }
+  }
+  const cooling = !blocked && cooldownSec > 0 && st?.smartChimeLastAt > 0
+    ? Math.max(0, Math.ceil(cooldownSec - (now - st.smartChimeLastAt) / 1000)) : 0;
+  return { groupCadence: {
+    at: now, level: cadence?.level ?? null, messageCount: cadence ? Math.round(cadence.msgsPerMin * 5) : null,
+    dynamic, scale, blocked, smartBase: sc?.chimeProbability ?? null, probability, followUp,
+    legacy: Number.isFinite(legacy) ? legacy : null, legacyUsed: !sc && !blocked,
+    cooldownSec, cooling, nightQuiet: Boolean(sc && isInNightQuietHours(now, sc)),
+  } };
 }
 
 export function clonePlainJson(v) {

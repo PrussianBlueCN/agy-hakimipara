@@ -9,6 +9,7 @@
  * - 事件/早安催醒闹钟创建、持久化恢复、离线顺延与追催上限管理
  * - 启动连上 QQ/微信 首检与群聊主动机会检查定时器
  */
+import { cancelHeartShare, finishHeartShare, isHeartShareTurn } from './owner-heart-share.js';
 import path from 'node:path';
 import {
   VALID_OWNER_PROACTIVE_TIERS,
@@ -265,12 +266,12 @@ export function createOwnerProactiveScheduler({
     const combined = [];
     if (Array.isArray(qqSt?.recentMessages)) {
       for (const m of qqSt.recentMessages.slice(-20)) {
-        if (m) combined.push(m);
+        if (m && !m.heartShare) combined.push(m);
       }
     }
     if (Array.isArray(wxSt?.recentMessages)) {
       for (const m of wxSt.recentMessages.slice(-20)) {
-        if (m) combined.push(m);
+        if (m && !m.heartShare) combined.push(m);
       }
     }
     // #281: 感知白名单群聊中近期与主人的互动，避免群里刚聊完私聊却误判失联/睡醒没
@@ -733,11 +734,12 @@ export function createOwnerProactiveScheduler({
   }
 
   function onOwnerRawSleepTagV2(key) {
-    if (!checkOwnerChat(key)) return;
+    if (!checkOwnerChat(key) || isHeartShareTurn(socialV2.conversations.get(key), key)) return;
     enterOwnerSleepModeV2(key, '模型触发隐藏休眠标记 [SLEEP]');
   }
 
   function onOwnerPrivateIncomingV2(key, st, msgText) {
+    cancelHeartShare(st);
     const { hostSt } = getCanonicalOwnerTimerHost();
     const targetSt = hostSt || st;
     const op = ensureOwnerProactiveState(st);
@@ -818,7 +820,7 @@ export function createOwnerProactiveScheduler({
     const hasSleepTag = /\[sleep\]/i.test(joined);
     const aiSaidGoodnight = containsGoodnightKeyword(joined, sched.goodnightKeywords);
     const ownerRecentlyGoodnight = op.ownerGoodnightAt > 0 && (now - op.ownerGoodnightAt) <= 20 * 60 * 1000;
-    if (!op.isSleeping && (hasSleepTag || (aiSaidGoodnight && ownerRecentlyGoodnight))) {
+    if (!op.isSleeping && !isHeartShareTurn(st, key) && (hasSleepTag || (aiSaidGoodnight && ownerRecentlyGoodnight))) {
       op.ownerGoodnightAt = 0;
       enterOwnerSleepModeV2(key, hasSleepTag ? '模型触发休眠标记' : '检测到互道晚安');
       return;
@@ -887,6 +889,7 @@ export function createOwnerProactiveScheduler({
 
   function onOwnerProactiveTurnEndedV2(key, turnReplied) {
     if (!checkOwnerChat(key)) return;
+    finishHeartShare(socialV2.conversations.get(key), turnReplied);
     const { hostSt } = getCanonicalOwnerTimerHost();
     const st = hostSt || socialV2.conversations.get(key);
     if (!st) return;

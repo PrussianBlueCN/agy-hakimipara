@@ -70,7 +70,7 @@ test('空间使用默认 Flow 2.1 1K，自设参考图与场景保留，文案�
   assert.deepEqual(calls, ['self']);
 });
 
-test('仅明确不可用时逐级兜底，审核、未知结果和无有效文件均不换图', async t => {
+test('仅 Flow 明确不可用时改用 Codex 一次，审核、未知结果和无有效文件均不换图', async t => {
   const { ctx, store, calls, logs, outputPath } = fixture(t);
   store.imagegenGuard = createImagegenGuard({ getConfig: () => ({ globalDailyLimit: 1 }) });
   const attempt = (provider, error) => async () => {
@@ -78,18 +78,17 @@ test('仅明确不可用时逐级兜底，审核、未知结果和无有效文�
     if (error) throw Object.assign(new Error('private error detail'), { code: error });
     return { outputPath };
   };
-  for (const [flow, agy, codex, expected] of [
-    ['moderation_blocked', null, null, ['flow']],
-    ['outcome_unknown', null, null, ['flow']],
-    ['timeout', null, null, ['flow']],
-    ['flow_unavailable', 'moderation_blocked', null, ['flow', 'agy']],
-    ['flow_unavailable', 'outcome_unknown', null, ['flow', 'agy']],
-    ['flow_unavailable', 'agy_unavailable', 'outcome_unknown', ['flow', 'agy', 'codex']],
-    ['flow_unavailable', 'agy_unavailable', null, ['flow', 'agy', 'codex']],
+  for (const [flow, codex, expected] of [
+    ['moderation_blocked', null, ['flow']],
+    ['outcome_unknown', null, ['flow']],
+    ['timeout', null, ['flow']],
+    ['flow_unavailable', 'moderation_blocked', ['flow', 'codex']],
+    ['flow_unavailable', 'outcome_unknown', ['flow', 'codex']],
+    ['flow_unavailable', null, ['flow', 'codex']],
   ]) {
     calls.length = 0;
     const resolve = createQzoneImageResolver(ctx, (_, input) => generateFlowFirst(input,
-      attempt('flow', flow), attempt('agy', agy), attempt('codex', codex)));
+      attempt('flow', flow), attempt('agy', 'unexpected'), attempt('codex', codex)));
     const success = expected.includes('codex') && !codex;
     assert.deepEqual(await resolve(), success ? [outputPath] : []);
     assert.deepEqual(calls, expected);

@@ -1,3 +1,4 @@
+import { captureHeartSend } from './owner-heart-share.js';
 import { computeAdaptiveShortBubbleFactor } from './outbound-reply-pipeline.js';
 import { captureTextReceipt } from '../runtime-metrics.js';
 import { text } from '../onebot-client.js';
@@ -411,7 +412,7 @@ export function createBurstAndV2Sender({
     return rememberSendChain(key, sendChain).then(() => sent);
   }
 
-  async function onebotSend(kind, id, message, replyToMessageId, atUserId = null, sessionKey = '', onTextAck, index) {
+  async function onebotSend(kind, id, message, replyToMessageId, atUserId = null, sessionKey = '', onTextAck, index, share = null) {
     const cfg = getCfg();
     const segments = [];
     if (replyToMessageId !== undefined && replyToMessageId !== null && String(replyToMessageId).trim() !== '') {
@@ -458,7 +459,9 @@ export function createBurstAndV2Sender({
     const action = kind === 'private' ? 'send_private_msg' : 'send_group_msg';
     const params = kind === 'private' ? { user_id: Number(id), message: segments } : { group_id: Number(id), message: segments };
     const targetBot = sessionKey ? getBotForKey(sessionKey) : getBotForKey(`${kind}:${id}`);
+    share?.check();
     const result = await targetBot.call(action, params, { timeoutMs: 20000 });
+    share?.delivered(message, visible, result?.message_id);
     if (onTextAck && kind === 'private' && sessionKey === 'qq:private:' + id) {
       // Only confirm the actual visible body, after all formatting and filtering.
       try { onTextAck(index, visible, result?.message_id == null ? null : String(result.message_id)); } catch {}
@@ -478,6 +481,7 @@ export function createBurstAndV2Sender({
     }
     let sendChain = sendChainFor(key);
     const assertSendAllowed = captureSendGuard(key, { ai: true });
+    const share = captureHeartSend(socialV2?.conversations?.get(key), key, messages, getCfg);
     const partsV2 = parsePlatformKey(key);
     if (!partsV2) return Promise.reject(new Error(`无效会话 key: ${key}`));
     const { kind, id } = partsV2;
@@ -535,7 +539,7 @@ export function createBurstAndV2Sender({
         if (packed) return null;
         assertSendAllowed();
       }
-      const sendRes = await onebotSend(kind, id, msg, useReply, useAt, key, opts?.onTextAck, i);
+      const sendRes = await onebotSend(kind, id, msg, useReply, useAt, key, opts?.onTextAck, i, share);
       const msgIdStr = sendRes?.message_id != null ? String(sendRes.message_id) : null;
       if (msgIdStr) rememberSelfSentMessageId(key, msgIdStr);
       return msgIdStr;

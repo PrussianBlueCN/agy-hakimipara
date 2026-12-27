@@ -349,6 +349,7 @@ export function startConsoleServerRuntime(deps) {
     saveState,
     saveSocialV2State,
     syncStickerLibrary,
+    stickerVectorIndex,
     scanLocalStickerEntries,
     saveStickerStoreSafe,
     readStickerImageBuffer,
@@ -684,6 +685,7 @@ export function startConsoleServerRuntime(deps) {
     botPermissions,
     silenceJudge,
     sqliteMemory,
+    stability: deps.stability,
     remoteTaskRunner: deps.remoteTaskRunner,
     joinRequestManager: deps.joinRequestManager,
     semanticAux,
@@ -810,6 +812,7 @@ export function startConsoleServerRuntime(deps) {
     get stickerStoreWritable() { return getStickerStoreWritable(); },
     set stickerStoreWritable(v) { setStickerStoreWritable(v); },
     syncStickerLibrary,
+    stickerVectorIndex,
     scanLocalStickerEntries,
     saveStickerStoreSafe,
     readStickerImageBuffer,
@@ -1160,7 +1163,7 @@ export function startConsoleServerRuntime(deps) {
     const isLoopback = isSidecarReq || remoteAddr === '127.0.0.1' || remoteAddr === '::1' || remoteAddr === '::ffff:127.0.0.1';
     const SECURITY_HEADERS = isSidecarReq
       ? {
-          'Cache-Control': 'no-store',
+          'cache-control': 'no-store',
           'X-Content-Type-Options': 'nosniff',
           'Referrer-Policy': 'no-referrer',
           'Content-Security-Policy': "default-src 'self' data: blob:; img-src 'self' data: blob: https: http:; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'self' plugin: vscode-webview: file: http://127.0.0.1:* http://localhost:*;",
@@ -1168,7 +1171,7 @@ export function startConsoleServerRuntime(deps) {
       : {
           'X-Frame-Options': 'DENY',
           'Content-Security-Policy': "default-src 'self' data: blob:; img-src 'self' data: blob: https: http:; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'",
-          'Cache-Control': 'no-store',
+          'cache-control': 'no-store',
           'X-Content-Type-Options': 'nosniff',
           'Referrer-Policy': 'no-referrer',
         };
@@ -1397,7 +1400,7 @@ export function startConsoleServerRuntime(deps) {
         const asset = readStaticAssetWithGzipCache(path.join(CODE_ROOT, 'public', 'styles', fileName));
         const useGz = Boolean(asset.gz && /\bgzip\b/i.test(String(req.headers['accept-encoding'] || '')));
         const cacheControl = url.searchParams.has('v') ? 'public, max-age=31536000, immutable' : 'no-cache';
-        res.writeHead(200, { 'content-type': 'text/css; charset=utf-8', 'cache-control': cacheControl, 'vary': 'Accept-Encoding', ...(useGz ? { 'content-encoding': 'gzip' } : {}), ...SECURITY_HEADERS });
+        res.writeHead(200, { ...SECURITY_HEADERS, 'content-type': 'text/css; charset=utf-8', 'cache-control': cacheControl, 'vary': 'Accept-Encoding', ...(useGz ? { 'content-encoding': 'gzip' } : {}) });
         res.end(useGz ? asset.gz : asset.raw);
       } catch {
         res.writeHead(404, SECURITY_HEADERS);
@@ -1416,7 +1419,7 @@ export function startConsoleServerRuntime(deps) {
         const asset = readStaticAssetWithGzipCache(path.join(CODE_ROOT, 'public', 'views', fileName));
         const useGz = Boolean(asset.gz && /\bgzip\b/i.test(String(req.headers['accept-encoding'] || '')));
         const cacheControl = url.searchParams.has('v') ? 'public, max-age=31536000, immutable' : 'no-cache';
-        res.writeHead(200, { 'content-type': 'application/javascript; charset=utf-8', 'cache-control': cacheControl, 'vary': 'Accept-Encoding', ...(useGz ? { 'content-encoding': 'gzip' } : {}), ...SECURITY_HEADERS });
+        res.writeHead(200, { ...SECURITY_HEADERS, 'content-type': 'application/javascript; charset=utf-8', 'cache-control': cacheControl, 'vary': 'Accept-Encoding', ...(useGz ? { 'content-encoding': 'gzip' } : {}) });
         res.end(useGz ? asset.gz : asset.raw);
       } catch {
         res.writeHead(404, SECURITY_HEADERS);
@@ -1644,7 +1647,8 @@ export function startConsoleServerRuntime(deps) {
             boundKey: ident.key,
             requestedKey: qKey || ident.key,
             toolName: url.pathname,
-            scopedReadOnlyMcp: cfg.socialV2?.fastPath?.scopedReadOnlyMcp === true,
+            scopedReadOnlyMcp: cfg.socialV2?.fastPath?.scopedReadOnlyMcp ?? 'auto',
+            denyWritesWithoutLease: cfg.socialV2?.fastPath?.denyWritesWithoutLease !== false,
             turnPolicy: validLease,
             canonicalizeKey: canonicalV2Key,
           });
@@ -1707,9 +1711,9 @@ export function startConsoleServerRuntime(deps) {
       }
       if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html')) {
         const pageHeaders = {
+          ...SECURITY_HEADERS,
           'content-type': 'text/html; charset=utf-8',
           'cache-control': 'no-cache, no-store, must-revalidate',
-          ...SECURITY_HEADERS,
         };
         try {
           let html = readConsoleHtmlCached(CODE_ROOT);

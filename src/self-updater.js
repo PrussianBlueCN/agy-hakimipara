@@ -334,8 +334,19 @@ export function readGitHeadMeta(repoDir) {
 
 export const CUSTOM_UPDATE_NOTICE = 'custom 分支已保护。请运行 npm run update:preview 检查上游冲突，审核后手动合并。';
 
+function readInstallMeta(file) {
+  return JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+}
+
 export function requiresManualMerge(dir = CODE_ROOT) {
-  if (!dir || !fs.existsSync(path.join(dir, '.git'))) return false;
+  if (!dir) return false;
+  if (!fs.existsSync(path.join(dir, '.git'))) {
+    // Installed copies have no Git checkout. Read the marker directly rather
+    // than trusting a version cached before a local custom installation.
+    try {
+      return readInstallMeta(path.join(dir, INSTALL_META_FILE))?.branch?.trim() === 'custom';
+    } catch { return false; }
+  }
   const ref = spawnSync('git', ['symbolic-ref', '--quiet', 'HEAD'], {
     cwd: dir, timeout: 5000, encoding: 'utf8', windowsHide: true,
   });
@@ -385,7 +396,7 @@ export function getLocalVersionInfo(codeRoot = CODE_ROOT, { force = false } = {}
   let result = null;
   if (fs.existsSync(metaPath)) {
     try {
-      const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+      const meta = readInstallMeta(metaPath);
       const ver = String(meta.version || version);
       const metaBranch = String(meta.branch || DEFAULT_BRANCH).trim() || DEFAULT_BRANCH;
       const metaChannel = inferUpdateChannel({ channel: meta.channel, branch: metaBranch, version: ver });
@@ -1794,9 +1805,12 @@ export async function performOnlineUpdate({
   }
   const dstDir = targetPluginDir ? path.resolve(targetPluginDir) : getInstalledPluginDir();
 
-  if (requiresManualMerge(codeRoot) || requiresManualMerge(dstDir)) {
-    throw new Error(CUSTOM_UPDATE_NOTICE);
+  function assertUpdateAllowed() {
+    if (requiresManualMerge(codeRoot) || requiresManualMerge(dstDir)) {
+      throw new Error(CUSTOM_UPDATE_NOTICE);
+    }
   }
+  assertUpdateAllowed();
 
   // 安全保护：若当前直接在带有 .git 的本地开发仓库运行且目标也是该开发仓库，检查是否有未提交改动
   if (path.resolve(codeRoot) === dstDir && fs.existsSync(path.join(dstDir, '.git'))) {
@@ -1929,6 +1943,8 @@ export async function performOnlineUpdate({
     const dstMods = path.join(dstDir, 'node_modules');
     const backupMods = path.join(dstDir, `.node_modules.rollback-${process.pid}-${Date.now()}`);
     let movedOldModsToBackup = false;
+    // A local install or branch switch may have happened while downloading.
+    assertUpdateAllowed();
     selfUpdateLockPath = acquireSelfUpdateLock(dstDir, {
       version: remoteInfo?.version || '',
       commitSha: remoteInfo?.commitSha || '',

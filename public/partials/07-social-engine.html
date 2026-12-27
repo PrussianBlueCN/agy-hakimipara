@@ -91,17 +91,17 @@
             <small class="v2-preset-desc">仅回点名 · 关随机与冒泡</small>
             <div class="v2-preset-foot"><span class="v2-preset-cap">≤ 10 次/时</span><span class="v2-preset-action">生效中</span></div>
           </button>
-          <button type="button" class="v2-preset-card" data-v2-eco-preset="balanced" data-full-desc="3% 概率自然接话，保留点名、引用与核心记忆/表情能力；关闭主动冒泡与后台黑话以稳住额度账单（每小时最多 15 次）。" title="3% 概率自然接话，保留点名、引用与核心记忆/表情能力；关闭主动冒泡与后台黑话以稳住额度账单。">
+          <button type="button" class="v2-preset-card" data-v2-eco-preset="balanced" data-full-desc="智能插话基础概率 10%，传统概率 3%，保留点名、引用与核心记忆/表情能力；关闭主动冒泡与后台黑话以稳住额度账单（每小时最多 15 次）。" title="智能插话基础概率 10%，传统概率 3%，保留点名、引用与核心记忆/表情能力；关闭主动冒泡与后台黑话以稳住额度账单。">
             <div class="v2-preset-top"><strong>日常均衡</strong><span class="v2-preset-badge">推荐</span></div>
-            <small class="v2-preset-desc">3% 接话 · 保留记忆与表情</small>
+            <small class="v2-preset-desc">智能基础 10% · 保留记忆与表情</small>
             <div class="v2-preset-foot"><span class="v2-preset-cap">≤ 15 次/时</span><span class="v2-preset-action">切换</span></div>
           </button>
-          <button type="button" class="v2-preset-card" data-v2-eco-preset="lively" data-full-desc="5% 概率自然接话，开启提问唤醒、轻度主动冒泡（20%）、管理员私聊主动搭话与黑话学习，保持活人陪伴感；关闭 5 分钟蹲守（每小时最多 20 次）。" title="5% 概率自然接话，开启提问唤醒、轻度主动冒泡（20%）、管理员私聊主动搭话与黑话学习，保持活人陪伴感；关闭 5 分钟蹲守。">
+          <button type="button" class="v2-preset-card" data-v2-eco-preset="lively" data-full-desc="智能插话基础概率 20%，传统概率 5%，开启提问唤醒、轻度主动冒泡（20%）、管理员私聊主动搭话与黑话学习，保持活人陪伴感；关闭 5 分钟蹲守（每小时最多 20 次）。" title="智能插话基础概率 20%，传统概率 5%，开启提问唤醒、轻度主动冒泡（20%）、管理员私聊主动搭话与黑话学习，保持活人陪伴感；关闭 5 分钟蹲守。">
             <div class="v2-preset-top"><strong>活跃群聊</strong><span class="v2-preset-badge">互动</span></div>
-            <small class="v2-preset-desc">5% 接话 · 轻冒泡与私聊</small>
+            <small class="v2-preset-desc">智能基础 20% · 轻冒泡与私聊</small>
             <div class="v2-preset-foot"><span class="v2-preset-cap">≤ 20 次/时</span><span class="v2-preset-action">切换</span></div>
           </button>
-          <button type="button" class="v2-preset-card" data-v2-eco-preset="full" data-full-desc="开启全部内置工具、主动冒泡（35%）、5 分钟蹲守、黑话学习与表情/记忆完整能力，获得最完整体验（每小时最多 30 次）。" title="开启全部内置工具、主动冒泡（35%）、5 分钟蹲守、黑话学习与表情/记忆完整能力，获得最完整体验。">
+          <button type="button" class="v2-preset-card" data-v2-eco-preset="full" data-full-desc="智能插话基础概率 30%，传统概率 8%，开启全部内置工具、主动冒泡（35%）、5 分钟蹲守、黑话学习与表情/记忆完整能力，获得最完整体验（每小时最多 30 次）。" title="智能插话基础概率 30%，传统概率 8%，开启全部内置工具、主动冒泡（35%）、5 分钟蹲守、黑话学习与表情/记忆完整能力，获得最完整体验。">
             <div class="v2-preset-top"><strong>完整模式</strong><span class="v2-preset-badge">满配</span></div>
             <small class="v2-preset-desc">全工具 · 35% 冒泡与蹲守</small>
             <div class="v2-preset-foot"><span class="v2-preset-cap">≤ 30 次/时</span><span class="v2-preset-action">切换</span></div>
@@ -134,9 +134,9 @@
         </div>
       </div>
         <div class="wake-slider-bar cg-compact-sliders">
-          <div class="wake-slider-item" title="未 @ 或叫名字时，按概率随机参与群聊">
+          <div class="wake-slider-item" title="供传统兼容模式使用。省流预设下设为 0 也会关闭智能随机插话。">
             <div class="wake-slider-head">
-              <label class="u-m-0-bold" for="v2ProbSlider">群聊随机接话概率</label>
+              <label class="u-m-0-bold" for="v2ProbSlider">传统概率（兼容）</label>
               <strong class="u-accent" id="v2ProbSliderVal">5%</strong>
             </div>
             <input type="range" id="v2ProbSlider" class="lg-slider" min="0" max="30" step="1" value="5">
@@ -166,9 +166,9 @@
 
         <div id="v2SmartChimeSection" class="sc-section-wrap">
           <div class="sc-sliders-card" id="v2SmartChimeSlidersCard">
-            <div class="sc-slider-cell" title="未被 @ 或叫名字时，开启新话题插话的概率。">
+            <div class="sc-slider-cell" title="普通群消息通过筛选后的基础抽选率。各群调频后数值见下方监控。">
               <div class="sc-slider-top">
-                <label for="v2ScChimeProb">群聊主动插话概率</label>
+                <label for="v2ScChimeProb">智能插话基础概率</label>
                 <strong class="sc-slider-val" id="v2ScChimeProbVal">20%</strong>
               </div>
               <input type="range" id="v2ScChimeProb" class="lg-slider" min="0" max="100" step="1" value="20">
@@ -285,6 +285,7 @@
               <button type="button" class="small" id="v2WakeMonitorRefresh">刷新监控</button>
             </div>
           </div>
+          <div class="meta">监控显示刷新时已保存的设置。智能插话按本群近 5 分钟的消息量调频，传统概率另列。合格消息抽选率不等于最终回复率，还受话题筛选、冷却、限频与模型判断影响。</div>
           <div class="wake-monitor-toolbar" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:8px 0 10px">
             <input type="search" id="v2WakeSearchInput" placeholder="搜索群名或群号…" aria-label="搜索唤醒状态会话" style="flex:1;min-width:160px;padding:5px 10px;font-size:12px">
             <select id="v2WakeScopeSelect" aria-label="准入范围过滤" style="width:auto;min-width:136px;padding:5px 8px;font-size:12px">
@@ -295,7 +296,7 @@
             <select id="v2WakeSortSelect" aria-label="排序方式" style="width:auto;min-width:132px;padding:5px 8px;font-size:12px">
               <option value="wakes_desc" selected>本小时唤醒 ↓</option>
               <option value="reply_desc">最近回复 ↓</option>
-              <option value="prob_desc">随机概率 ↓</option>
+              <option value="prob_desc">合格消息抽选率 ↓</option>
               <option value="name_asc">名称 A-Z</option>
             </select>
             <select id="v2WakePageSize" aria-label="每页显示条数" style="width:auto;min-width:92px;padding:5px 8px;font-size:12px">
@@ -495,7 +496,7 @@
               <input class="u-w-80" type="number" id="v2RecSleepMax" min="1">
             </div>
             <div class="row">
-              <label class="u-flex-1">推荐普通消息概率</label><input class="u-w-80" type="number" id="v2RecProb" step="0.05" min="0" max="1">
+              <label class="u-flex-1">推荐传统概率</label><input class="u-w-80" type="number" id="v2RecProb" step="0.05" min="0" max="1">
             </div>
             <div class="row">
               <label class="u-flex-1">推荐关键词（逗号分隔）</label><input class="u-flex-1" type="text" id="v2RecKeywords" placeholder="哈基米, 小猫, 猫猫, 咪, Gemini">
@@ -507,7 +508,7 @@
               <label class="v2-inline-toggle-item"><span>推荐拍一拍唤醒</span><input type="checkbox" id="v2RecPoke"></label>
             </div>
             <label>唤醒推荐提示（给 AI 看的文字）</label>
-            <textarea id="v2WakeHint" rows="2" placeholder="例如：如果你在潜水，推荐 5~120 分钟、普通消息概率 0.05…"></textarea>
+            <textarea id="v2WakeHint" rows="2" placeholder="例如：如果你在潜水，推荐 5~120 分钟、传统概率 0.05…"></textarea>
           </div>
         </details>
 
@@ -637,6 +638,7 @@
             <strong class="v2-hub-title" id="v2GroupProactiveTitle">分群主动冒泡</strong>
           </div>
           <div class="meta" id="v2GroupProactiveStatus" role="status"></div>
+          <div class="meta">人格破冰只用本群匿名兴趣和离线灵感。主人需在群里发送 <code>/心 本群开启</code>。北京时间 10:00–22:00，冷场 30–35 分钟后才考虑发言，每天最多 1 条，没人回应就不追发。暂停本群成长时保持沉默。</div>
           <div class="v2-group-list" id="v2GroupProactiveList"></div>
         </section>
         <section class="v2-hub" id="v2OwnerProactivePage" aria-labelledby="v2OwnerProactiveTitle" hidden>

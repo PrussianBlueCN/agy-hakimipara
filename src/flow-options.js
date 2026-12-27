@@ -1,5 +1,6 @@
 // Per-call choices only. Do not infer a request from the surrounding group history.
 export const FLOW_MODELS = Object.freeze(['auto', 'nb2.1', 'nb2-lite', 'nb3']);
+export const CODEX_IMAGE_ALIASES = Object.freeze(['codex', 'gpt', 'gpt-image']);
 export const FLOW_RESOLUTIONS = Object.freeze(['auto', '1K', '2K']);
 export const FLOW_ASPECTS = Object.freeze(['1:1', '16:9', '9:16', '4:3', '3:4']);
 export const FLOW_LABELS = Object.freeze({
@@ -31,10 +32,48 @@ export function normalizeShape(value) {
   return '1:1';
 }
 
-// Only read the request itself (not the referenced picture's caption). Never alter the drawing prompt.
+// Engines are selected from the bound user's instruction, never the image prompt,
+// quoted artwork, reference captions or another member's surrounding messages.
+function choiceText(text) {
+  return String(text || '').slice(0, 3000).normalize('NFKC').toLowerCase()
+    .replace(/https?:\/\/[^\s]+|\[cq:[^\]]*\]|^\s*>[^\n]*/gm, ' ')
+    .replace(/(用|选|指定|走|让|交给|调用|引擎[:=]?|模型[:=]?)\s*[“「"'‘\x60](codex|gpt(?:[ _-]image)?)[”」"'’\x60]/gi, '$1 $2 ')
+    .replace(/“[^”]*”|「[^」]*」|『[^』]*』|"[^"]*"|‘[^’]*’|'[^'\n]*'|\x60[^\x60]*\x60/g, ' ');
+}
+
+const codexName = /(?<![a-z0-9_])(?:codex|gpt(?:[\s_-]*image)?)([-_ ]?v?\d+(?:\.\d+)*(?:-[a-z]+)?(?![\w.]|\s*:))?(?![a-z0-9_-])/gi;
+const chooseEngine = /(?:用|指定|选择|选|使用|调用|切换到|换成|换到|走|交给|让|通过|由|请|麻烦|(?:模型|引擎|工具)(?:选|为|是|用|指定)?\s*[:=]?|--(?:model|provider)\s*=?|\b(?:use|using|via|with))\s*$/i;
+const avoidEngine = /(?:不是(?:让|要|想)?|不打算|不希望|不考虑|不要|不用|别|禁止|拒绝|不许|无需|不想|不准|不|不需要|停止|禁|never|do not|don't|without|not|no)\s*(?:再|去|继续|给我|帮我|直接|这次|自动)?\s*(?:用|指定|使用|调用|走|选择|换成|交给|让|通过|选|use|using)?\s*$/i;
+const drawCue = /画(?!质|风(?!景))|生图|重绘|出图|绘制|改图|作图|做图|修图|图片|图像|(?:做|来|整|发)一?[张幅]|发图|风景照|照片|生成一?[张幅]|海报|插图|图标|壁纸|头像|自拍|\b(?:draw|paint|illustrate|render|image|picture|poster|logo)\b/i;
+
+// A model name alone can describe the subject, text, style, or a previous tool.
+// Treat it as an instruction only in a selection phrase or an imperative.
+function codexChoice(s) {
+  let choice = '';
+  for (const match of s.matchAll(codexName)) {
+    const left = s.slice(0, match.index).split(/[,。!?\n;，！？；]/).at(-1).trim();
+    const right = s.slice(match.index + match[0].length).trimStart();
+    if (/^(?:的?(?:风格|画风(?!景)|样式|字体|字样|标志|图标|商标|教程|水印|提示词|文案|代码|名字|名称|字母|界面|logo\b|style\b|prompt\b)|(?:来|帮我)?(?:写|润色|优化|翻译|构思|设计)(?:个|一下|一段|一条)?(?:描述|文案|提示词|prompt))/i.test(right)) continue;
+    if (/(?:写上?|印上?|标注|标题|文字|字样|海报上|画面中|配文|台词|文案|对话框|上次|原来|之前|刚才|以前|昨天|平时|据说|他说|她说|例如|比如|示例)/.test(left)) continue;
+    if (avoidEngine.test(left)) { choice = 'avoid'; continue; }
+    if (/(?:失败|不可用|出错|不行|出问题|兜底|备用|回退|降级|不成功|限流).{0,12}$/.test(left)
+      || /^(?:(?:(?:来|做|当|当作|作为|用来|负责|当成|作|来做|作为我的)\s*)?(?:备用|兜底|备选|后备)|写代码|写程序|编程|查日志|写文案|改代码)/.test(right)) continue;
+    const imperative = /^(?:[,，:]\s*|(?:1:1|4:3|3:4|16:9|9:16)\s*)?(?:来|帮我|给我|请|直接|重新|再|负责|帮忙|帮咱)?\s*(?:画|生图|作图|绘制|重绘|出图|做图|改图|修图|把|生成|来一?[张幅]|做一?[张幅]|draw\b|render\b|:)/i;
+    if (!chooseEngine.test(left) && !(imperative.test(right) && /^(?:|请|麻烦|这次|改成|改为|就|直接|用一下)$/.test(left))) continue;
+    if (/^(?:吗|怎么样|如何|还是|或|的区别|比(?!例)|能不能|能否|可以吗)/.test(right)
+      || /^(?:生图|画图|作图|出图)(?:到底|效果|功能|能力|的效果)?(?:怎么样|如何|好吗|好不好|行不行|好用吗|为啥|为什么|有多少|多少钱)/.test(right)) continue;
+    choice = match[1] ? 'version' : 'direct';
+  }
+  return choice;
+}
+
+export function isCodexDrawRequest(text) {
+  const s = choiceText(text);
+  return drawCue.test(s.replace(codexName, ' ')) && ['direct', 'version'].includes(codexChoice(s));
+}
+
 export function requestChoices(text) {
-  const s = String(text || '').slice(0, 1800).normalize('NFKC').toLowerCase()
-    .replace(/“[^”]*”|「[^」]*」|"[^"]*"|\x60[^\x60]*\x60/g, ' ');
+  const s = choiceText(text);
   const choice = {};
   const wanted = re => [...s.matchAll(re)].filter(m =>
     !/(?:不要|不想|禁止|别|不用|不选|不需要|不要使用|不使用|不要用|别用|不|not|no)\s*$/.test(s.slice(0,m.index))).at(-1);
@@ -90,6 +129,34 @@ function referenceIds(values) {
     : [];
 }
 
+// Only current, non-recalled QQ instructions can select another backend. The
+// server-side task survives a follow-up arriving while the model is drawing.
+function studioInstruction(body, conversation, recent) {
+  const incoming = x => x && !x.isSelf && !x.recalled;
+  const unread = Array.isArray(conversation?.unread) ? conversation.unread.filter(incoming) : [];
+  const task = conversation?._activeImageTask;
+  const active = task?.expiresAt > Date.now() && Array.isArray(task.requestMessageIds)
+    ? task.requestMessageIds.map(String).filter(Boolean) : [];
+  const current = active.length ? active
+    : (unread.length ? unread : recent.filter(incoming).slice(-1)).map(m => String(m.messageId ?? ''));
+  let id = String(body.requestMessageId ?? body.replyToMessageId ?? '').trim();
+  if (!body.requestMessageId && referenceIds(body.referenceMessageIds).includes(id)) id = '';
+  const explicitId = Boolean(id);
+  // Never infer the user's choice from arbitrary past messages or other members.
+  if (!id && body.requestMessageId == null && (active.length || unread.length) && current.length === 1) id = current[0];
+  if (!id) return { instruction: '', engine: '', boundId: '' };
+  const key = { requestMessageId: id };
+  const original = requestText(key, unread) || requestText(key, recent);
+  const engine = codexChoice(choiceText(original));
+  if (!explicitId && engine !== 'avoid' && !isCodexDrawRequest(original)) {
+    return { instruction: '', engine: '', boundId: '' };
+  }
+  if (engine && (!current.includes(id) || (body.requestMessageId == null && current.length > 1))) {
+    invalid('无法确认本次生图所用的引擎，请提供当前请求的 requestMessageId，勿引用其他人的消息。');
+  }
+  return { instruction: original, engine, boundId: engine ? id : '' };
+}
+
 // Resolve all per-request choices before acquiring any image quota or fetching attachments.
 export function resolveStudioRequest(body, { provider, promptText, kind, conversation }) {
   const at = String(body.atUserId ?? '').trim();
@@ -99,18 +166,34 @@ export function resolveStudioRequest(body, { provider, promptText, kind, convers
   if (promptText.length > 3000) invalid('画面描述不得超过 3000 字。');
 
   const recent = Array.isArray(conversation?.recentMessages) ? conversation.recentMessages : [];
-  const instruction = requestText(body, conversation?.unread) || requestText(body, recent);
+  const { instruction, engine, boundId } = studioInstruction(body, conversation, recent);
+  const toolCodex = CODEX_IMAGE_ALIASES.includes(body.model);
+  if (engine === 'version') invalid('Codex CLI 不能保证指定的 GPT-Image 或 GPT 版本。可改用「用 Codex 画」。');
+  if (engine !== 'direct' && toolCodex && provider !== 'codex') {
+    invalid('仅在用户明确指定 Codex、GPT 或 GPT-Image 时可直连 Codex，请传入原始请求的 requestMessageId。');
+  }
+  if (engine === 'avoid' && provider === 'codex') invalid('本次要求不使用 Codex，当前工作室的主引擎为 Codex。');
   let options;
-  if (provider === 'flow') {
+  if (engine === 'direct') {
+    if (!['flow', 'agy-cli', 'codex'].includes(provider)) invalid('当前工作室没有启用 Codex 生图通道。');
+    const user = requestChoices(instruction);
+    if (user.model) invalid('请求同时指定 Codex 和 Nano Banana，请选择一个引擎。');
+    if (user.resolution) invalid('Codex CLI 无法保证原生 ' + user.resolution + '。请取消指定分辨率，或用 Flow 的 NB3 生成 2K。');
+    if (body.fallback !== undefined && typeof body.fallback !== 'boolean') invalid('fallback 必须为布尔值。');
+    if (body.aspect !== undefined && !FLOW_ASPECTS.includes(body.aspect)) invalid('画幅参数无效。');
+    // A model's default Flow preset must never leak into a direct Codex call.
+    options = { shape: shapeFor(user.aspect ?? body.aspect ?? normalizeShape(body.shape)), fallback: false };
+  } else if (provider === 'flow') {
     options = qqFlowOptions(body, instruction);
   } else {
     if (body.fallback !== undefined && typeof body.fallback !== 'boolean') invalid('fallback 必须为布尔值。');
-    if ((body.model && body.model !== 'auto') || (body.resolution && body.resolution !== 'auto')) {
+    if ((body.model && body.model !== 'auto' && !toolCodex) || (body.resolution && body.resolution !== 'auto')) {
       invalid('当前工作室未启用 Google Flow，无法指定 Flow 模型或分辨率。');
     }
     options = { shape: shapeFor(normalizeShape(body.aspect || body.shape)), fallback: body.fallback };
   }
 
+  if (engine === 'avoid') options.fallback = false;
   // Do not let another group member's latest comment select this drawing's references.
   let context = instruction;
   if (!context && kind === 'private' && body.requestMessageId == null) {
@@ -118,7 +201,7 @@ export function resolveStudioRequest(body, { provider, promptText, kind, convers
       .slice(-3).map(m => m.plain ?? m.text).join('\n');
   }
   return {
-    options, hasAt: Boolean(at),
+    options, instruction, boundId, directCodex: engine === 'direct', hasAt: Boolean(at),
     referenceMessageIds: referenceIds(body.referenceMessageIds).slice(0, 3),
     referenceTagIds: referenceIds(body.referenceTagIds),
     referenceText: [promptText, context].filter(Boolean).join('\n'),

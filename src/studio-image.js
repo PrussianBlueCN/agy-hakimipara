@@ -22,7 +22,18 @@ export function decodeReferenceImages(items, remaining) {
   return refs;
 }
 
-export async function generateFlowFirst(input, flow = generateImageWithFlow, agy = generateImageWithAgy, codex = generateImageWithCodex) {
+async function runCodex(input, codex, timeoutMs, start, fallbackUsed) {
+  // Pass only Codex options. Flow presets and provider credentials do not apply here.
+  const { prompt, referenceImages, shape, transparent, outputDir, codexBin } = input;
+  const { model: _model, resolution: _resolution, ...image } = await codex({
+    prompt, referenceImages, shape, transparent, outputDir, codexBin, timeoutMs,
+  });
+  return { ...image, elapsedMs: Date.now() - start, imageProvider: 'codex', fallbackUsed,
+    engineLabel: fallbackUsed ? 'Codex CLI（Google Flow 不可用，兜底）' : 'Codex CLI' };
+}
+
+// The unused third position preserves existing callers that inject a fourth-argument Codex engine.
+export async function generateFlowFirst(input, flow = generateImageWithFlow, _agy, codex = generateImageWithCodex) {
   const start = Date.now();
   try {
     const image = await flow({ ...input, timeoutMs: 120_000 });
@@ -31,9 +42,10 @@ export async function generateFlowFirst(input, flow = generateImageWithFlow, agy
       imageProvider:'flow', fallbackUsed:false };
   } catch (error) {
     // A timeout or a missing download may still have created a Flow asset.
-    if (error.code !== 'flow_unavailable' || input.fallback === false) throw error;
-    const image = await generateAgyFirst(input, agy, codex, start);
-    return { ...image, elapsedMs: Date.now() - start, fallbackUsed:true, engineLabel: image.engineLabel + '（Google Flow 不可用）' };
+    if (error?.code !== 'flow_unavailable' || (input.fallback !== undefined && input.fallback !== true)) throw error;
+    const remaining = STUDIO_BUDGET_MS - Math.max(0, Date.now() - start);
+    if (remaining < 1000) throw error;
+    return runCodex(input, codex, remaining, start, true);
   }
 }
 
@@ -71,7 +83,7 @@ export async function generateStudioImage(config, { referenceImages = [], ...opt
     case 'agy-cli':
       return generateAgyFirst(input);
     case 'codex':
-      return { ...await generateImageWithCodex({ ...input, timeoutMs: STUDIO_BUDGET_MS }), engineLabel: 'Codex CLI' };
+      return runCodex(input, generateImageWithCodex, STUDIO_BUDGET_MS, Date.now(), false);
     case 'openai-compat':
       if (!config.apiBaseUrl || !config.apiKey) throw new Error('请先保存 OpenAI 兼容接口地址和密钥。');
       return { ...await generateImageViaOpenAiCompat({

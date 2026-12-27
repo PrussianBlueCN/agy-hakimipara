@@ -511,6 +511,7 @@ document.getElementById('v2CustomPresetsList')?.addEventListener('click', (ev) =
 });
 
 let __v2WakeLastStatesResp = null;
+let __v2WakeLoadSeq = 0;
 let __v2WakeCurrentPage = 1;
 const __v2WakeExpandedKeys = new Set();
 
@@ -532,19 +533,27 @@ function ensureV2WakeToolbarBound() {
   });
 }
 
-async function renderV2WakeMonitor({ useCache = false } = {}) {
+async function renderV2WakeMonitor({ useCache = false, passive = false } = {}) {
   const listEl = document.getElementById('v2WakeMonitorList');
   const sumEl = document.getElementById('v2WakeMonitorSummary');
   const pagerEl = document.getElementById('v2WakePager');
   const foldAllBtn = document.getElementById('v2WakeFoldAllBtn');
   if (!listEl) return;
   ensureV2WakeToolbarBound();
+  const cached = useCache && __v2WakeLastStatesResp?.ok;
+  const loadSeq = cached ? __v2WakeLoadSeq : ++__v2WakeLoadSeq;
   try {
     if (!window.__msCatalogLoaded && typeof refreshDshModel === 'function') {
       try { await refreshDshModel(false, { keepMsg: true }); } catch {}
     }
-    const r = (useCache && __v2WakeLastStatesResp?.ok) ? __v2WakeLastStatesResp : await api('/api/socialV2/states');
+    const r = cached ? __v2WakeLastStatesResp : await api('/api/socialV2/states');
+    // 保存全局设置后只刷新空闲的监控列表，不覆盖正编辑或正在保存的单群微调。
+    if (passive && r?.ok && (listEl.contains?.(document.activeElement)
+      || listEl.querySelector?.('[data-group-save-status][data-pending]'))) return;
+    if (loadSeq !== __v2WakeLoadSeq) return;
     if (!r || !r.ok) {
+      __v2WakeLastStatesResp = null;
+      if (sumEl) sumEl.textContent = '无法读取唤醒状态';
       listEl.innerHTML = `<div class="meta err">读取失败：${esc(r?.error || '未知错误')}</div>`;
       if (pagerEl) pagerEl.hidden = true;
       return;
@@ -615,7 +624,8 @@ async function renderV2WakeMonitor({ useCache = false } = {}) {
       if (ag !== bg) return ag - bg;
       if (sortVal === 'reply_desc') return (Number(b.lastAiReplyAt) || 0) - (Number(a.lastAiReplyAt) || 0);
       if (sortVal === 'prob_desc') {
-        const diffP = (Number(b.wakeConfig?.triggers?.probability) || 0) - (Number(a.wakeConfig?.triggers?.probability) || 0);
+        const rate = c => c.isAllowed !== false && Number.isFinite(c.groupCadence?.probability) ? c.groupCadence.probability : -1;
+        const diffP = rate(b) - rate(a);
         if (diffP !== 0) return diffP;
       }
       if (sortVal === 'name_asc') return (getName(a.key, a) || a.key).localeCompare(getName(b.key, b) || b.key, 'zh-CN');
@@ -678,10 +688,10 @@ async function renderV2WakeMonitor({ useCache = false } = {}) {
       if (tr.nameMention) triggers.push('名字');
       if (tr.poke) triggers.push('拍一拍');
       if (Array.isArray(tr.keywords) && tr.keywords.length) triggers.push(`词×${tr.keywords.length}`);
-      if (Number(tr.probability) > 0) triggers.push(`随机 ${Math.round(Number(tr.probability) * 100)}%`);
+      const cadence = isGroup ? describeGroupCadence(c) : null;
       if (tr.anyMessage) triggers.push('全部消息');
       const probPct = Math.min(30, Math.max(0, Math.round((Number(tr.probability) || 0) * 100)));
-      const probZeroHint = isGroup ? `接话概率: ${Math.round((Number(tr.probability) || 0) * 100)}%` : '私聊每条必醒';
+      const probZeroHint = cadence?.summary || '私聊每条必醒';
 
       const modelOptParts = [
         `<option value="__inherit__"${!effModel.isCustom ? ' selected' : ''}>跟随全局（${esc(globalModelParts.summary)}）</option>`,
@@ -736,9 +746,9 @@ async function renderV2WakeMonitor({ useCache = false } = {}) {
           + `<select data-group-wake-preset="${esc(c.key)}" data-prev-preset="${esc(wakePreset || 'inherit')}" style="flex:1;min-width:165px;padding:4px 8px;font-size:12px" aria-label="本群活跃度">`
           + `<option value="inherit"${!wakePreset ? ' selected' : ''}>跟随全局档位</option>`
           + `<option value="at_only"${wakePreset === 'at_only' ? ' selected' : ''}>🔕 仅 @ 唤醒（不随机插话、不主动冒泡）</option>`
-          + `<option value="eco"${wakePreset === 'eco' ? ' selected' : ''}>🌱 省流潜水（约 3% · 10 次/时）</option>`
-          + `<option value="balanced"${wakePreset === 'balanced' ? ' selected' : ''}>⚖️ 均衡默认（约 5% · 15 次/时）</option>`
-          + `<option value="lively"${wakePreset === 'lively' ? ' selected' : ''}>🔥 活跃互动（约 12% · 25 次/时）</option>`
+          + `<option value="eco"${wakePreset === 'eco' ? ' selected' : ''}>🌱 极简省流（传统 2%）</option>`
+          + `<option value="balanced"${wakePreset === 'balanced' ? ' selected' : ''}>⚖️ 日常均衡（传统 5%）</option>`
+          + `<option value="lively"${wakePreset === 'lively' ? ' selected' : ''}>🔥 活跃群聊（传统 30%）</option>`
           + `</select></div>`
           + (wakePreset === 'at_only'
             ? `<div class="meta" style="margin-top:4px">已锁定为「仅 @ 唤醒」：仅在被直接 @ 或引用回复时触发，已关闭随机插话与主动冒泡。</div>`
@@ -747,19 +757,21 @@ async function renderV2WakeMonitor({ useCache = false } = {}) {
         : '';
       const customTuneHtml = isGroup && wakePreset !== 'at_only'
         ? `<div class="wake-group-tune">`
-          + `<div class="wake-group-tune-row"><span style="flex:1">本群随机概率：<b data-group-prob-label="${esc(c.key)}" style="color:var(--accent)">${probPct}%</b></span><span class="meta">0%=仅@与叫名字 · 自动保存</span></div>`
+          + `<div class="wake-group-tune-row"><span style="flex:1">本群传统概率 <b data-group-prob-label="${esc(c.key)}" style="color:var(--accent)">${probPct}%</b></span><span class="meta">修改后自动保存</span></div>`
           + `<input type="range" class="lg-slider" data-group-prob-slider="${esc(c.key)}" min="0" max="30" step="1" value="${probPct}" style="--pct:${(probPct / 30 * 100).toFixed(1)}%">`
-          + `<div class="wake-group-tune-row"><label style="margin:0;flex:0 0 auto">本群小时上限</label><input type="number" data-group-hour-input="${esc(c.key)}" min="0" max="200" value="${customGroupHour || ''}" placeholder="跟随全局(${maxHour || '不限'})" style="width:118px;padding:4px 8px;font-size:12px"><span class="meta" data-group-save-status="${esc(c.key)}">已热生效</span><button type="button" class="small" data-group-save-wake="${esc(c.key)}" hidden>保存</button></div>`
+          + `<div class="wake-group-tune-row"><label style="margin:0;flex:0 0 auto">本群小时上限</label><input type="number" data-group-hour-input="${esc(c.key)}" min="0" max="200" value="${customGroupHour || ''}" placeholder="跟随全局(${maxHour || '不限'})" style="width:118px;padding:4px 8px;font-size:12px"><span class="meta" data-group-save-status="${esc(c.key)}">已保存</span><button type="button" class="small" data-group-save-wake="${esc(c.key)}" hidden>保存</button></div>`
           + `</div>`
         : '';
       const dn = getName(c.key, c);
       const accessPill = c.isAllowed === false ? '<span class="pill" style="opacity:.72">未准入</span>' : '';
       return `<div class="wake-monitor-item" data-wake-card-key="${esc(c.key)}">`
         + `<div class="wake-monitor-top" data-wake-toggle-fold="${esc(c.key)}" role="button" tabindex="0" aria-expanded="${isOpen ? 'true' : 'false'}" style="cursor:pointer;user-select:none" title="点击展开或收起单群配置">`
-        + `<div style="display:flex;align-items:center;gap:6px;min-width:0;flex:1"><span data-wake-fold-arrow style="font-size:12px;opacity:.75;width:12px;display:inline-block">${isOpen ? '▾' : '▸'}</span><strong style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(dn || c.key)}${dn ? `<span class="wm-key">${esc(c.key)}</span>` : ''}</strong><span class="meta" style="font-size:11px;white-space:nowrap">${esc(probZeroHint)}</span></div>`
+        + `<strong style="max-width:100%;overflow-wrap:anywhere"><span data-wake-fold-arrow aria-hidden="true">${isOpen ? '▾' : '▸'}</span><span>${esc(dn || c.key)}</span>${dn ? `<span class="wm-key">${esc(c.key)}</span>` : ''}</strong>`
+        + `<div class="meta" style="white-space:normal;overflow-wrap:anywhere">${esc(probZeroHint)}</div>`
         + `<div style="display:flex;gap:4px;flex-wrap:wrap;align-items:center">${accessPill}${modePill}${presetPill}${quotaPill}${modelPill}</div></div>`
         + `<div class="wake-monitor-detail" data-wake-detail-body${isOpen ? '' : ' hidden'} style="margin-top:6px">`
-        + `<div class="meta">触发：${esc(triggers.join(' / ') || '无')} · 上次唤醒：${esc(c.lastWakeReason || '无')}</div>`
+        + `<div class="meta">触发：${esc(triggers.join(' / ') || '无')} · 上次唤醒：${esc(wakeReasonLabel(c.lastWakeReason))}</div>`
+        + (cadence?.detail ? `<div class="meta" style="margin-top:6px;white-space:normal">${esc(cadence.detail)}</div>` : '')
         + wakeModelBarHtml
         + wakePresetBarHtml
         + customTuneHtml
@@ -919,7 +931,7 @@ async function renderV2WakeMonitor({ useCache = false } = {}) {
         });
         if (res && res.ok) {
           if (stSpan) stSpan.textContent = '✅ 已保存';
-          showConsoleToast(`✅ 已自动保存 ${key} 独立频率（${Math.round(prob * 100)}%${customHr > 0 ? `，上限 ${customHr} 次/时` : '，上限跟随全局'}）`);
+          showConsoleToast(`✅ 已自动保存 ${key} 的传统概率（${Math.round(prob * 100)}%${customHr > 0 ? `，上限 ${customHr} 次/时` : '，上限跟随全局'}）`);
           void renderV2WakeMonitor();
         } else {
           if (stSpan) stSpan.textContent = '❌ 失败';
@@ -944,10 +956,16 @@ async function renderV2WakeMonitor({ useCache = false } = {}) {
         setLgSliderPct(sl);
         const lbl = [...listEl.querySelectorAll('[data-group-prob-label]')].find((el) => el.dataset.groupProbLabel === sl.dataset.groupProbSlider);
         if (lbl) lbl.textContent = `${sl.value}%`;
+        const status = sl.closest('[data-wake-card-key]')?.querySelector('[data-group-save-status]');
+        if (status) { status.textContent = '未保存'; status.dataset.pending = '1'; }
       });
       sl.addEventListener('change', () => scheduleGroupWakeSave(sl.dataset.groupProbSlider, 260));
     });
     listEl.querySelectorAll('[data-group-hour-input]').forEach((inp) => {
+      inp.addEventListener('input', () => {
+        const status = inp.closest('[data-wake-card-key]')?.querySelector('[data-group-save-status]');
+        if (status) { status.textContent = '未保存'; status.dataset.pending = '1'; }
+      });
       inp.addEventListener('change', () => scheduleGroupWakeSave(inp.dataset.groupHourInput, 260));
     });
     listEl.querySelectorAll('[data-group-save-wake]').forEach((btn) => {
@@ -968,7 +986,7 @@ async function renderV2WakeMonitor({ useCache = false } = {}) {
           config: { mode: 'diving', triggers: { anyMessage: false, probability: prob, atMention: true, nameMention: true, poke: true, question: false } },
         });
         if (res && res.ok) {
-          showConsoleToast(`🌙 已将 ${key} 强制切回省流潜水（概率 ${Math.round(prob * 100)}%）`);
+          showConsoleToast(`🌙 已将 ${key} 切回潜水（传统概率 ${Math.round(prob * 100)}%）`);
           void renderV2WakeMonitor();
         } else {
           showConsoleToast('❌ 操作失败：' + (res?.error || '未知错误'));
@@ -989,6 +1007,10 @@ async function renderV2WakeMonitor({ useCache = false } = {}) {
       });
     });
   } catch (err) {
+    if (loadSeq !== __v2WakeLoadSeq) return;
+    __v2WakeLastStatesResp = null;
+    if (sumEl) sumEl.textContent = '无法读取唤醒状态';
+    if (pagerEl) pagerEl.hidden = true;
     listEl.innerHTML = `<div class="meta err">监控读取失败：${esc(err?.message ?? err)}</div>`;
   }
 }

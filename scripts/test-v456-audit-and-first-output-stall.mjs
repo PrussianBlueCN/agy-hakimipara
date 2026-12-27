@@ -10,8 +10,30 @@ import {
   DEFAULT_FIRST_OUTPUT_STALL_TIMEOUT_MS,
   RELAXED_FIRST_OUTPUT_STALL_TIMEOUT_MS,
   computeHasAnyTurnOutput,
+  isCascadeStillRunningOnEndpoint,
   resolveFirstOutputStallTimeoutMs,
 } from '../src/client-ls/first-output-stall.js';
+
+test('retry probes share one deadline and stop on cancellation', async () => {
+  const original = Date.now;
+  let clock = 10000;
+  Date.now = () => clock;
+  try {
+    for (const mode of ['fallback', 'expired', 'aborted']) {
+      const calls = [], turnState = {};
+      await isCascadeStillRunningOnEndpoint({ address: 'test' }, 'abc', {
+        turnState,
+        async callClientLsRpc(ep, method, args, timeout) {
+          calls.push(timeout);
+          clock += mode === 'expired' ? 2500 : 900;
+          turnState.aborted = mode === 'aborted';
+          return {};
+        },
+      });
+      assert.deepEqual(calls, mode === 'fallback' ? [2500, 1600] : [2500]);
+    }
+  } finally { Date.now = original; }
+});
 import { extractVideoFromSocialUrl, isSsrfBlockedError } from '../src/social-video-extractor.js';
 import { createMediaPipeline } from '../src/bridge/media-pipeline.js';
 import { createStickerCollectAndNotesRuntime } from '../src/bridge/sticker-collect-and-notes.js';
@@ -392,11 +414,16 @@ test('4. Audit BUG-P1-1 / P1-2 / P1-3：跳板重定向 SSRF 即使开启 allowY
 });
 
 test('5. Audit BUG-P2-1 & BUG-P2-2 & OPT-1：web-search-safe 容忍多余 key/token、media-pipeline 热更新生效、buildMcpConsoleHtml 留足 >95KB 净空', async () => {
-  const mcpSearchSrc = fs.readFileSync(path.join(REPO_ROOT, 'src', 'mcp-web-search-safe.js'), 'utf8');
-  assert.match(mcpSearchSrc, /key:\s*z\.string\(\)\.optional\(\)/);
-  assert.match(mcpSearchSrc, /token:\s*z\.string\(\)\.optional\(\)/);
-  const spreadMatches = mcpSearchSrc.match(/\.\.\.OPTIONAL_SESSION_META/g) || [];
-  assert.equal(spreadMatches.length, 3, '3 个联网工具的 strict schema 均应挂载 OPTIONAL_SESSION_META 容忍可选 key/token');
+  const { OPTIONAL_SESSION_META, server: webSearchSrv } = await import('../src/mcp-web-search-safe.js');
+  assert.equal(OPTIONAL_SESSION_META.key.safeParse('qq:group:1').success, true);
+  assert.equal(OPTIONAL_SESSION_META.token.safeParse('tok').success, true);
+  const tools = webSearchSrv._registeredTools || {};
+  for (const name of ['web_search', 'web_fetch', 'web_image_search']) {
+    const schema = tools[name]?.inputSchema;
+    assert.ok(schema, `应注册工具 ${name}`);
+    const base = name === 'web_fetch' ? { url: 'https://example.com' } : { query: '测试' };
+    assert.equal(schema.safeParse({ ...base, key: 'qq:group:1', token: 'tok' }).success, true, `${name} 必须容忍可选 key/token`);
+  }
 
   const liveCfg = { socialV2: { media: { maxBytes: 4 * 1024 * 1024, maxCount: 2, maxPixels: 16_000_000 } } };
   const pipeline = createMediaPipeline({

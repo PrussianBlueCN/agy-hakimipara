@@ -499,6 +499,14 @@ export function createReminderStore({ filePath, log = () => {} } = {}) {
   }
 
   return {
+    // 与 list 不同，启动审计不重试 pendingFlush，也不传出提醒正文和目标会话。
+    getStartupAuditSnapshot() {
+      load();
+      if (!writable) return null;
+      return items.map(({ scheduleType, time, date, enabled, createdAt, lastTriggeredDate, lastTriggeredAt }) => ({
+        scheduleType, time, date, enabled, createdAt, lastTriggeredDate: normalizeReminderDate(lastTriggeredDate), lastTriggeredAt,
+      }));
+    },
     list,
     add,
     get,

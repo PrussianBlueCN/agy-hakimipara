@@ -26,6 +26,8 @@ import { mdToPlain, splitForQQ, truncateText } from '../md-to-plain.js';
 import { sanitizeUntrustedText } from '../qq-model-view.js';
 import { parsePlatformKey, isGroupSessionKey } from '../platform-key.js';
 import { SENSITIVE_RE } from '../sensitive.js';
+import { getOrCreateBuiltinHakimiHeart } from '../memory/hakimi-heart-core.js';
+import { activeOwnerGrowth } from './social-v2-snapshot-and-notices.js';
 
 export function createCompanionAndSlowRuntime({
   extensionManager,
@@ -52,11 +54,13 @@ export function createCompanionAndSlowRuntime({
   waitLearnerTurn,
   ensureChatModel,
   currentRoleHintV2,
+  resolveSessionRole = null,
   sharedMemory,
   refImageStore,
   runtimeDb,
   slowWorkerPool,
   sqliteMemory,
+  ownerContext = null,
   readRoleState,
   readRoleContent,
   readJsonSafe,
@@ -116,26 +120,57 @@ export function createCompanionAndSlowRuntime({
       const needRole = isFreshConv || rot.rotated || count === 1 || (count - 1) % injectEvery === 0;
       const roleHint = needRole ? currentRoleHintV2() : '';
       const owner = !!payload.owner && !payload.isGroup && payload.owner === String(cfg.ownerQQ);
-      if (payload.owner && !owner) return { ok:false };
+      if (payload.owner && (!owner || payload.ownerBindingActive?.() === false)) return { ok:false };
       let heartHint = '';
-      if (owner && cfg.socialV2?.memoryV2?.enabled !== false && sqliteMemory?.growth) {
+      if (owner && sqliteMemory?.growth?.unified === true) {
+        // 此通道不经过 QQ recordEvent。仅处理已绑定的本人纯文本，绝不向外部通道或 MOD 投递日记和梦境。
+        const text = payload.row?.text;
+        if (payload.directOwnerText === true && payload.ownerBindingActive?.() === true
+          && !payload.proactive && !payload.loadImage && text === payload.text && text?.trim()
+          && !/^\s*[/>]|\[(?:已隐藏|图片|语音)\]/.test(text) && !SENSITIVE_RE.test(text) && !hasKnownTokenFragment(text)) {
+          const scope = convKey('private', payload.owner, 'qq');
+          try {
+            const growth = activeOwnerGrowth(scope, owner, {
+              cfg, socialV2: getSocialV2(), getCurrentMode, isSessionAllowedInCurrentMode, ownerContext, sqliteMemory,
+            });
+            if (growth) {
+              const now = Date.now();
+              growth.observe(scope, payload.owner, text, now);
+              heartHint = growth.hint?.(scope, text, now, now) || '';
+            }
+          } catch { log?.('[memory] 绑定私聊成长不可用，继续普通回复'); }
+        }
+      } else if (owner && cfg.socialV2?.memoryV2?.enabled !== false && sqliteMemory?.growth) {
         const scope = convKey('private', payload.owner, 'qq');
         const now = Date.now();
         const growth = sqliteMemory.growth;
         const text = payload.proactive ? '' : payload.row.text;
         if (text) growth.observe(scope, payload.owner, text, now);
         const profile = growth.snapshot(scope, now, text ? now : 0);
-        if (profile?.enabled && profile.linked) {
-          const snap = companionState.getSnapshot();
-          const mood = snap?.config?.moodEnabled === false ? null : snap?.mood;
-          const sleeping = snap?.circadian?.phase === 'sleeping';
+        const snap = companionState.getSnapshot();
+        const mood = snap?.config?.moodEnabled === false ? null : snap?.mood;
+        const sleeping = snap?.circadian?.phase === 'sleeping';
+        const builtIn = getOrCreateBuiltinHakimiHeart({ stateDir: STATE_DIR, log });
+        const snapPayload = (profile?.enabled && profile.linked)
+          ? { ...profile, sleeping, samples: mood ? profile.samples : [], mood: mood ? { name: mood.label, v: mood.valence, energy: mood.arousal } : null }
+          : null;
+        const bhRes = builtIn.onBeforeWake({
+          sessionKey: scope,
+          isOwnerSession: true,
+          reason: payload.proactive ? 'proactive' : 'private',
+          unreadCount: text ? 1 : 0,
+          recentUserText: text,
+          heartSnapshot: snapPayload,
+        });
+        if (bhRes?.active) {
+          heartHint = String(bhRes.extraPrompt || '').slice(0, 1200);
+        } else if (profile?.enabled && profile.linked) {
           if (payload.proactive && (sleeping || profile.quiet)) return { ok:true, silent:true };
           const hook = await extensionManager.runHook('onBeforeWake', {
             sessionKey:scope, isOwnerSession:true, reason:payload.proactive ? 'proactive' : 'private',
             unreadCount:text ? 1 : 0, recentUserText:text,
             channelMessage: payload.channelMessage ?? null,
-          }, { heartOnly:true, heartSnapshot:{ ...profile, sleeping, samples:mood ? profile.samples : [],
-            mood:mood ? { name:mood.label, v:mood.valence, energy:mood.arousal } : null } });
+          }, { heartOnly:true, heartSnapshot:snapPayload });
           if (hook?.skip) return { ok:true, silent:true };
           heartHint = (hook?.extraPrompts || []).filter(p => p.extensionId === 'hakimi-heart').map(p => p.text).join('\n').slice(0,1200);
         }

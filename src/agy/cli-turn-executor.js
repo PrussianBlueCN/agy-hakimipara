@@ -4,7 +4,9 @@
  * 从 src/agy-client.js 拆出的独立执行器（绑定 AgyApiClient 实例上下文调用）。
  */
 import { spawn as nodeSpawn } from 'node:child_process';
-import { GEMINI_SETTINGS, isModelSelectionError, rejectionKey, splitChoice } from './chat-model-routing.js';
+import {
+  GEMINI_SETTINGS, HELIUM_LOW, HELIUM_LOW_SETTINGS, isModelSelectionError, rejectionKey, splitChoice,
+} from './chat-model-routing.js';
 import { TURN_CLOCK } from '../turn-performance.js';
 import { isExternalChatBackendMode } from '../external-chat-backend.js';
 import {
@@ -40,7 +42,25 @@ function isUnavailableResult(error) {
   return /^(?:(?:HTTP(?:\/[\d.]+)?\s+)?503\b|(?:SERVICE_)?UNAVAILABLE(?:\s*:|$))/i.test(message.trim());
 }
 
+// A recall can arrive in the slot queue or during backend discovery. End the
+// same logical turn without reserving quota or switching the conversation.
+function finishQueuedRecall(client, session, job) {
+  const { sessionId } = session;
+  const turn = job.routeTurnId ? session.turnSeq : (session.turnSeq = (session.turnSeq || 0) + 1);
+  const turnId = job.routeTurnId || `t-${sessionId}-${turn}-${Date.now().toString(36)}`;
+  session.lastTurnId = turnId;
+  if (session.activeTurn) Object.assign(session.activeTurn, { aborted: true, finished: true });
+  if (!job.routeTurnId) {
+    client._emitSessionEvent(sessionId, 'turn/start', {
+      turn, turnId, [TURN_CLOCK]: job.clock, priority: job.priority, guidedWake: job.guidedWake === true,
+    });
+  }
+  client._emitLive({ type: 'turn_aborted', sessionId, turnId, status: 'ABORTED', durationSeconds: 0 });
+  client._emitSessionEvent(sessionId, 'turn/end', { turn, turnId, reason: { kind: 'aborted', message: 'message recalled' } });
+}
+
 export async function executeCliTurnWithSlot(session, job, isRetryWithoutConversation = false) {
+    if (job.recallSignal?.aborted) return finishQueuedRecall(this, session, job);
     if (!isRetryWithoutConversation) {
       const autoRot = this.checkAndRotateIfNeeded(session.sessionId);
       if (autoRot.rotated) {
@@ -54,7 +74,8 @@ export async function executeCliTurnWithSlot(session, job, isRetryWithoutConvers
     // Check again after slot acquisition, so queued sessions observe the latest quota.
     const direct = isExternalChatBackendMode(this.backendMode);
     if (!direct && !job.route && !job.nextChannel && (this.routing.status().hasKey || this._chatRefreshAt || this._chatRejected.size)) {
-      await this.refreshChatCatalogs();
+      await this.refreshChatCatalogs(false, session.model || this.defaultModel, session.effort ?? this.defaultEffort);
+      if (job.recallSignal?.aborted) return finishQueuedRecall(this, session, job);
     }
     if (session.activeTurn?.aborted) {
       if (job.clock) this.recordPerformance?.(job.clock, 'cancelled');
@@ -100,11 +121,19 @@ export async function executeCliTurnWithSlot(session, job, isRetryWithoutConvers
     // An invalid conversation retry keeps its reservation. A safe provider switch
     // reserves the second channel only if we actually send to that channel.
     const channel = external ? '' : (job.route?.channel || job.nextChannel || plan.next);
-    const turnModel = plan.targets[channel] || job.choice.model;
     const useApi = channel === 'api';
+    const target = plan.targets[channel] || job.choice.model;
+    // Keep the selected ID and settings together if a stale conversation is
+    // retried while another session refreshes the provider catalog.
+    if (useApi) job.apiChoice ??= {
+      model: target,
+      settings: target === HELIUM_LOW && this._chatCatalogs.heliumLowCompat ? HELIUM_LOW_SETTINGS : GEMINI_SETTINGS,
+    };
+    const turnModel = useApi ? job.apiChoice.model : target;
     // Do not yield between checking the API cap and reserving it. On the
     // account path, check the selected model against upstream quota thresholds.
     const chosenBackend = useApi ? 'gemini-api' : await this._selectTurnBackend(turnModel);
+    if (job.recallSignal?.aborted) return finishQueuedRecall(this, session, job);
     if (job.clock) {
       job.clock.selectedAt ??= Date.now();
       job.clock.backend = chosenBackend;
@@ -147,10 +176,13 @@ export async function executeCliTurnWithSlot(session, job, isRetryWithoutConvers
     }
     session.lastBackend = sessionBackend;
     if (session.activeTurn) session.activeTurn.activeBackend = sessionBackend;
+    const isPrivateCli = !viaHttp && chosenBackend !== 'client-ls'
+      && /(?:^|:)private:/i.test(session.sessionKey || this._resolveSessionKey(session.sessionId));
+    const MAX_CLI_PROMPT_CHARS = isPrivateCli ? 36000 : 24000;
     if (job.routeContext) {
       // Keep the original prompt (especially target and identity instructions) intact.
       job.originalPrompt ??= job.promptText;
-      job.promptText = job.originalPrompt + job.routeContext.slice(0, Math.max(0, 24000 - job.originalPrompt.length));
+      job.promptText = job.originalPrompt + job.routeContext.slice(0, Math.max(0, MAX_CLI_PROMPT_CHARS - job.originalPrompt.length));
     }
 
     if (viaHttp) {
@@ -175,7 +207,6 @@ export async function executeCliTurnWithSlot(session, job, isRetryWithoutConvers
     const usedConversationId = session.conversationId || null;
     if (job.clock) job.clock.fresh = !usedConversationId;
 
-    const MAX_CLI_PROMPT_CHARS = 24000;
     let promptForCli = job.promptText;
     if (job.hasWakeImages) {
       promptForCli = fitPromptWithinBudget(job.promptText, MAX_CLI_PROMPT_CHARS - CLI_IMAGE_GUIDE.length) + CLI_IMAGE_GUIDE;
@@ -187,7 +218,7 @@ export async function executeCliTurnWithSlot(session, job, isRetryWithoutConvers
       '--output-format', 'stream-json',
       '--model', turnModel,
     ];
-    if (useApi) cliArgs.push('--settings', GEMINI_SETTINGS);
+    if (useApi) cliArgs.push('--settings', job.apiChoice.settings);
     // 模型 ID 已携带强度后缀（如 -low/-medium/-high/-xhigh/-max）时不重复传 --effort，避免 agy.exe 冲突报错
     if (!MODEL_HAS_EFFORT_SUFFIX_RE.test(turnModel) && turnEffort && AGY_ACCEPTED_EFFORT_OPTIONS.includes(turnEffort)) {
       cliArgs.push('--effort', turnEffort);
@@ -512,7 +543,15 @@ export async function executeCliTurnWithSlot(session, job, isRetryWithoutConvers
     };
 
     let turnDurationOverride = null;
-    const exitCode = !useApi && this.warmPoolEnabled
+    const stopRecalledTurn = () => {
+      turnState.aborted = true;
+      turnState.abortThinkingGuard?.();
+    };
+    if (job.recallSignal?.aborted) stopRecalledTurn();
+    job.recallSignal?.addEventListener('abort', stopRecalledTurn, { once: true });
+    let exitCode;
+    try {
+      exitCode = turnState.aborted ? -1 : !useApi && this.warmPoolEnabled
       ? await (async () => {
         let entry;
         try {
@@ -726,6 +765,9 @@ export async function executeCliTurnWithSlot(session, job, isRetryWithoutConvers
         });
       });
 
+    } finally {
+      job.recallSignal?.removeEventListener('abort', stopRecalledTurn);
+    }
     const durationSeconds = turnDurationOverride !== null
       ? turnDurationOverride
       : (Number.isFinite(Number(finalResult?.duration_seconds))

@@ -34,7 +34,11 @@ export const CONSOLE_ADMIN_COMMANDS = Object.freeze([
   { cmd: '/role', aliases: [], usage: '/role [角色名]', desc: '查看或切换当前角色卡', scope: 'all', ownerOnly: true },
   { cmd: '/silent', aliases: ['/active'], usage: '/silent | /active', desc: '切换全局静默模式（仅管理员可对话）或恢复正常接话', scope: 'all', ownerOnly: true },
   { cmd: '/pause', aliases: ['/resume'], usage: '/pause | /resume', desc: '暂停或恢复 AI 自动唤醒回复', scope: 'all', ownerOnly: true },
-  { cmd: '/成长', aliases: [], usage: '/成长 [状态|暂停|恢复|撤销|清空]', desc: '查看或管理角色长期相处成长记录', scope: 'all', ownerOnly: true },
+  {
+    cmd: '/心', aliases: ['/heart', '/成长'], scope: 'all', ownerOnly: true, primaryOwnerOnly: true,
+    usage: '/心 [状态|开启|本群开启|暂停|撤销 主题|停用 主题|恢复 主题|清空 确认]',
+    desc: '仅主人管理哈基米之心。私聊与各群档案独立，首次在群里用 /心 本群开启。日记、梦境、心愿及免打扰等设置仅限私聊',
+  },
 ]);
 
 const TABLETOP_SLASH_MAP = Object.freeze({
@@ -134,8 +138,9 @@ function formatScopeTag(scope) {
   return '群聊/私聊';
 }
 
-function formatOwnerTag(ownerOnly) {
-  return ownerOnly ? '仅管理员' : '所有人';
+function formatOwnerTag(command) {
+  if (command.primaryOwnerOnly) return '仅主人';
+  return command.ownerOnly ? '仅管理员' : '所有人';
 }
 
 function parseGroupTarget(raw) {
@@ -270,6 +275,7 @@ export function buildGlobalCommandCatalog({ cfg = null, extensionManager = null,
       desc: c.desc,
       scope: c.scope,
       ownerOnly: Boolean(c.ownerOnly),
+      primaryOwnerOnly: Boolean(c.primaryOwnerOnly),
       sourceId: 'console-admin',
       sourceName: '控制台管理',
       group: '系统管理',
@@ -311,6 +317,8 @@ export function buildGlobalCommandCatalog({ cfg = null, extensionManager = null,
     for (const c of rawMenuCmds) {
       const cmdStr = String(c?.cmd || '').trim();
       if (!cmdStr) continue;
+      // The built-in service also owns the old MOD's scoped command spellings.
+      if (entry.id === 'hakimi-heart' && /^\/(?:心|heart)$/iu.test(cmdStr)) continue;
       if (c.ownerOnly === true && !isOwner) continue;
       if (!includeAllScopes && !scopeMatches(c.scope, kind)) continue;
       const triggers = splitDeclaredMenuTriggers(cmdStr);
@@ -395,7 +403,7 @@ function getDisabledExtensions(extensionManager) {
   const list = extensionManager.list();
   if (!Array.isArray(list)) return [];
   return list
-    .filter((item) => item && item.id && item.enabled === false)
+    .filter((item) => item && item.id && item.enabled === false && !item.reserved)
     .map((item) => ({ id: String(item.id), name: String(item.name || item.id) }));
 }
 
@@ -468,7 +476,7 @@ function renderModuleDetail(matchedMod, otherMatches = []) {
   ].filter(Boolean);
   for (const c of matchedMod.commands) {
     const aliasText = c.aliases.length ? ` | 兼容别名：${c.aliases.join(' / ')}` : '';
-    lines.push(`• ${c.usage} — ${c.desc || '无描述'}（${formatScopeTag(c.scope)} · ${formatOwnerTag(c.ownerOnly)}${aliasText}）`);
+    lines.push(`• ${c.usage} — ${c.desc || '无描述'}（${formatScopeTag(c.scope)} · ${formatOwnerTag(c)}${aliasText}）`);
   }
   if (Array.isArray(otherMatches) && otherMatches.length > 0) {
     const names = otherMatches.slice(0, 4).map((x) => x.name).join(' / ');
@@ -499,7 +507,7 @@ function renderCommandDetails(matchedCmds, queryBare = '') {
       `• 用法：${cmd.usage}`,
       cmd.desc ? `• 说明：${cmd.desc}` : '',
       cmd.aliases.length ? `• 兼容别名：${cmd.aliases.join('、')}` : '',
-      `• 适用场景：${formatScopeTag(cmd.scope)} | 权限：${formatOwnerTag(cmd.ownerOnly)}`,
+      `• 适用场景：${formatScopeTag(cmd.scope)} | 权限：${formatOwnerTag(cmd)}`,
       cmd.hasConflict
         ? (mod.builtin
           ? (cmd.cmd !== cmd.recommended ? `• 宿主内置别名：${cmd.cmd}` : '• 说明：此命令为宿主内置命令')
@@ -763,6 +771,16 @@ export function rewriteUnifiedSlashForBuiltin(plainContent, cfg = null, { platfo
   }
 
   return null;
+}
+
+// 旧 MOD 被内置服务接管后不再列入可用插件，仍兼容按原名称或 ID 定向调用。
+export function resolveHeartCommand(plainContent, extensionManager) {
+  const text = String(plainContent ?? '').trim();
+  if (/^\/(?:心|heart|成长)(?:\s|$)/iu.test(text)) return text;
+  if (!/^\/\S+\s+\/?(?:心|heart)(?:\s|$)/iu.test(text)) return '';
+  if (/^\/(?:hakimi-heart|哈基米之心)\s/iu.test(text)) return text.replace(/^\/\S+\s+\/?/u, '/');
+  const scoped = resolveScopedExtensionCommand(text, extensionManager);
+  return scoped?.extensionId === 'hakimi-heart' ? scoped.innerCommand : '';
 }
 
 /**

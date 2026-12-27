@@ -4,8 +4,17 @@
 import { botConfigStore } from '../bot-credentials.js';
 import { settings, probe, botRates } from '../chat-bots.js';
 import { sharedMemoryItemForModel } from '../shared-memory.js';
+import { isHeartShareSession } from '../bridge/owner-heart-share.js';
 import crypto from 'node:crypto';
 import path from 'node:path';
+
+function rejectMissingMemoryEntry(result, sendJson) {
+  const disabled = result?.reason === 'shared_memory_disabled';
+  sendJson(disabled
+    ? { ok: false, skipped: true, reason: result.reason, error: '跨端共享记忆已关闭' }
+    : { ok: false, error: '共享记忆未写入' }, 400, { safeError: true });
+  return true;
+}
 
 /**
  * 创建跨端共享记忆与通用接入通道管理路由处理器。
@@ -83,6 +92,7 @@ export function createSharedMemoryAndGenericRoutes(ctx) {
             pinned: Boolean(body?.pinned),
             canWriteOwner: true,
           });
+          if (!r?.entry) return rejectMissingMemoryEntry(r, sendJson);
           log(`控制台：写入跨端共享记忆 [${r.entry.visibility}] ${r.entry.content.slice(0, 50)}`);
           sendJson(r);
         } catch (err) {
@@ -162,6 +172,7 @@ export function createSharedMemoryAndGenericRoutes(ctx) {
             pinned: Boolean(body?.pinned),
             canWriteOwner: true,
           });
+          if (!r?.entry) return rejectMissingMemoryEntry(r, sendJson);
           log(`[shared-memory] 桌面客户端写入共享记忆 [${r.entry.visibility}]: ${r.entry.content.slice(0, 60)}`);
           appendActivity(`共享记忆 [桌面写入·${r.entry.visibility}]：${r.entry.content.slice(0, 50)}`);
           sendJson({ ...r, entry: sharedMemoryItemForModel(r.entry) });
@@ -245,6 +256,10 @@ export function createSharedMemoryAndGenericRoutes(ctx) {
             sendJson({ ok: false, error: '当前主人私聊已启用 外部角色记忆，已禁用跨端共享记忆写入以避免双写' }, 403);
             return true;
           }
+          if (isHeartShareSession(ctx, auth.cKey, agentTok)) {
+            sendJson({ ok: false, error: '主动分享心愿时不能写入跨端共享记忆。' }, 403);
+            return true;
+          }
           if (!auth.isOwner && body?.category === 'qzone') {
             sendJson({ ok: false, error: '普通聊天会话不能写入空间见闻' }, 403);
             return true;
@@ -257,6 +272,7 @@ export function createSharedMemoryAndGenericRoutes(ctx) {
             pinned: auth.isOwner ? Boolean(body?.pinned) : false,
             canWriteOwner: auth.isOwner,
           });
+          if (!r?.entry) return rejectMissingMemoryEntry(r, sendJson);
           log(`[shared-memory] 猫猫会话 (${auth.cKey}) 写入共享记忆 [${r.entry.visibility}]: ${r.entry.content.slice(0, 60)}`);
           appendActivity(`共享记忆 [${auth.cKey}·${r.entry.visibility}]：${r.entry.content.slice(0, 50)}`);
           sendJson({ ...r, entry: sharedMemoryItemForModel(r.entry) });

@@ -437,6 +437,10 @@ export function createIncomingPreprocess({
       return { handled: true };
     }
 
+    // 多个引用可能乱序完成。只采用本会话中已核实的首条引用作者，不补查。
+    const replyTargetUserId = kind === 'group' && quotedMessageId
+      ? String(quotedMetaList.find(q => q.messageId === quotedMessageId)?.userId ?? '').trim()
+      : '';
     return {
       handled: false,
       incomingChannel,
@@ -449,6 +453,7 @@ export function createIncomingPreprocess({
       quotedMetaList,
       quoteTargetIsSelf,
       quotedMessageId,
+      replyTargetUserId,
       isOwner,
       roleState,
       resolvedAtNames,

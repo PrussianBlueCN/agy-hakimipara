@@ -1,20 +1,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
-  checkPluginUpdate, compareVersions, DEFAULT_BRANCH, DEFAULT_GITHUB_REPO, INSTALL_META_FILE,
-  readResponseBytesWithIdleTimeout, requiresManualMerge, runCommandAsync,
+  checkPluginUpdate, compareVersions, DEFAULT_BRANCH, DEFAULT_GITHUB_REPO,
+  readResponseBytesWithIdleTimeout, runCommandAsync,
 } from '../self-updater.js';
+export { requiresManualMerge as isCustomUpdateRoot } from '../self-updater.js';
 
 // Known public upstream commit integrated into this build. Never compare with a
 // private HEAD, a guessed version tag, or a repository supplied by a chat.
-const INTEGRATED_UPSTREAM = '81a0d5a2a5c79731dd115b13242119cf49400e04';
+const INTEGRATED_UPSTREAM = '8b8878eab1ced5b8e4d557e9f41afa59c7604b84';
 const REPO = DEFAULT_GITHUB_REPO.toLowerCase();
 const SHA = /^[0-9a-f]{40}$/i;
-
-export function isCustomUpdateRoot(root, readJsonSafe) {
-  if (fs.existsSync(path.join(root, '.git'))) return requiresManualMerge(root);
-  return readJsonSafe(path.join(root, INSTALL_META_FILE), null)?.branch === 'custom';
-}
 
 export async function integratedUpstreamBase(root, run = runCommandAsync) {
   if (!fs.existsSync(path.join(root, '.git'))) return INTEGRATED_UPSTREAM;

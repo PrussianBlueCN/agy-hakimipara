@@ -391,7 +391,8 @@ test('5. Incremental Sleep memory_watermarks advance per slice, hold cursor on D
   const tmpDir = makeTempDir('hakimi-watermarks-');
   const mem = createSqliteMemoryEngine({ stateDir: tmpDir });
   try {
-    const baseTs = Date.now() - 3600_000;
+    // 固定北京中午时间戳，避免午夜 00:00~01:00 跑 CI 时 baseTs 跨越北京时间零点拆成两天日记
+    const baseTs = Date.parse('2026-12-20T12:00:00+08:00');
     for (let i = 1; i <= 30; i += 1) {
       mem.recordEvent({
         scope: 'group:60001',
@@ -957,7 +958,7 @@ test('9. 喵星图谱高密度羁绊合并、跨群同好隔离与防塌缩物�
     assert.equal(orphanMembers.length, 0, '多群图谱不应出现没有归属 group Hub 的孤儿成员节点');
 
     // 2) 前端物理引擎：在 Node vm 沙盒中直接运行真实 public/views/memory.js 图谱布局代码
-    const uiCode = (fs.readFileSync(new URL('../public/views/memory.js', import.meta.url), 'utf8') + '\n' + fs.readFileSync(new URL('../public/views/memory-starmap.js', import.meta.url), 'utf8'));
+    const uiCode = (fs.readFileSync(new URL('../public/views/memory-formatters.js', import.meta.url), 'utf8') + '\n' + fs.readFileSync(new URL('../public/views/memory-avatars.js', import.meta.url), 'utf8') + '\n' + fs.readFileSync(new URL('../public/views/memory.js', import.meta.url), 'utf8') + '\n' + fs.readFileSync(new URL('../public/views/memory-starmap.js', import.meta.url), 'utf8'));
     const startIdx = uiCode.indexOf('const memStarmapState = {');
     const endIdx = uiCode.indexOf("document.getElementById('memStarmapGroupFilter')?.addEventListener");
     assert.ok(startIdx > 0 && endIdx > startIdx, '应能在 memory.js 中定位完整喵星图谱模块');

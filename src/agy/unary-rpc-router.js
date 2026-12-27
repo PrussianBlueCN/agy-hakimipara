@@ -285,6 +285,10 @@ export function createAgyRpcFacades(client, { slotHeadStartMs }) {
         wakeTiming: payload.wakeTiming,
         hasWakeImages: payload.hasWakeImages === true,
         guidedWake: payload.guidedWake === true,
+        quickProvider: payload.quickProvider || 'openai-compat',
+        quickModel: payload.guidedWake === true && !isBg && !lookupContinuation && typeof payload.quickModel === 'string'
+          && /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$/.test(payload.quickModel) ? payload.quickModel : '',
+        recallSignal: payload.recallSignal instanceof AbortSignal ? payload.recallSignal : null,
         rawEnvelope: payload.rawEnvelope === true,
         ...(typeof payload.incomingBiliDmMid === 'string'
           && /^\d{1,20}$/.test(payload.incomingBiliDmMid)

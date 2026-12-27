@@ -1,3 +1,5 @@
+import { completeWish, listWishes } from './heart-wishes.js';
+
 const DAY = 86400000;
 const day = (t) => new Date(t + 28800000).toISOString().slice(0, 10);
 const topics = {
@@ -17,12 +19,36 @@ const habits = {
   早安招呼: /早安|早上好|早呀/,
 };
 // Group profiles contain aggregate category/date evidence only. Never resolve identity aliases here.
-const groupScope = scope => /^(?:(?:qq|wechat):)?group:[1-9]\d{0,23}$/.test(scope);
+export const groupScope = scope => /^(?:(?:qq|wechat):)?group:[1-9]\d{0,23}$/.test(scope);
 const rules = { ...topics, ...habits };
 const names = Object.keys(rules);
-const help = '/成长 开启、联动、断开、暂停、撤销 摄影、停用 摄影、恢复 摄影、清空 确认';
+const privateWishTopics = ['游戏', '动画', '电影'];
+
+// Backwards-compatible ranking of already approved interest tags only. Never
+// surface the text of a wish, a private idea or an unverified legacy entry.
+function latestShared(s, t = Infinity) {
+  if (!s?.enabled || !s.heart) return null;
+  let latest = null;
+  for (const w of listWishes(s.heart)) {
+    if (w.source === 'shared' && !s.blocked.includes(w.topic) && w.createdAt <= t
+      && (!latest || w.createdAt > latest.createdAt)) latest = w;
+  }
+  return latest;
+}
+
+// “别再提拍月亮” refers to one activity. “别再提摄影” disables
+// the whole interest, including all its proposals and future reminders.
+function closeNamedWish(s, text) {
+  const name = /^(?:请)?(?:以后)?(?:别再|不要再|别|不要)(?:提起?|聊|说)(.+?)(?:这件事)?[了啦。！!]*$/u.exec(text.trim())?.[1];
+  if (!name || !s.heart || names.includes(name) || privateWishTopics.includes(name)) return false;
+  const matches = listWishes(s.heart).filter(w => w.source !== 'legacy' && w.text === name);
+  return matches.length === 1 && completeWish(s.heart, matches[0].id);
+}
+
+const help = '/心 开启、暂停、撤销 摄影、停用 摄影、恢复 摄影、清空 确认';
 export function createPersonalityGrowth({
   store,
+  heart,
   resolveOwnerQq,
   resolveOwnerWechatId,
   writeAudit,
@@ -34,23 +60,24 @@ export function createPersonalityGrowth({
     return m && m[2] === (m[1] === 'wechat' ? resolveOwnerWechatId() : resolveOwnerQq()) ? m[2] : '';
   };
   const supported = scope => groupScope(scope) || Boolean(uidFor(scope));
-  function read(scope) {
+  function read(scope, t) {
     if (isClosed() || !supported(scope)) return null;
-    return store.read(scope);
+    return store.read(scope, t);
   }
   const { save } = store;
   function change(s, t, why) {
     s.history.unshift({ at: t, why });
     s.history.length = Math.min(30, s.history.length);
   }
-  function stop(s, key, t) {
-    if (!names.includes(key) || s.blocked.includes(key)) return;
+  function stop(s, key, t, extraInterest = false) {
+    if ((!extraInterest && !names.includes(key)) || s.blocked.includes(key)) return;
     s.blocked.push(key);
     delete s.evidence[key];
     if (s.pending?.key === key) delete s.pending;
+    if (s.heart) heart?.sync(s, '停用', key, t);
     change(s, t, '停用 ' + key);
   }
-  function observe(scope, uid, text, t) {
+  function observe(scope, uid, text, t = Date.now()) {
     if (
       (groupScope(scope) ? !/^[1-9]\d{0,23}$/.test(uid) : String(uid) !== uidFor(scope)) ||
       !uid ||
@@ -59,7 +86,7 @@ export function createPersonalityGrowth({
       /^(?:\/|>)|转发|引用|[「」“”"]|他说|她说|原话|\[CQ:/u.test(text)
     )
       return;
-    const s = read(scope);
+    const s = read(scope, t);
     if (!s?.enabled) return;
     if (s.last?.at > t) return;
     const group = groupScope(scope);
@@ -70,10 +97,20 @@ export function createPersonalityGrowth({
       delete s.livelyUntil;
       change(s, t, '对方暂时不便或话题冷场，安静两小时');
     } else if (/别再|不要再|不想聊|别提|别聊|不要提|别这么|别这样|不喜欢/.test(text)) {
+      if (!group && closeNamedWish(s, text)) {
+        save(scope, s);
+        return;
+      }
       for (const k of names) if (text.includes(k) || rules[k].test(text)) stop(s, k, t);
+      if (!group) for (const k of privateWishTopics) if (text.includes(k)) stop(s, k, t, true);
       if (/别再用[咯喽啦哒]|别这么说|别再这么叫我|不要再这么叫我/.test(text)) stop(s, '俏皮句尾', t);
-      if (!group && /别再提这个|别再聊这个|别再开这个玩笑/.test(text) && prior && t >= prior.at && t - prior.at < 600000) {
-        for (const k of prior.topics) stop(s, k, t);
+      if (!group && /别再提这个|别再聊这个|别再开这个玩笑/.test(text)) {
+        const last = s.heart?.last;
+        if (last?.at > (prior?.at || 0) && t >= last.at && t - last.at < 600000) {
+          stop(s, last.k, t, privateWishTopics.includes(last.k));
+        } else if (prior && t >= prior.at && t - prior.at < 600000) {
+          for (const k of prior.topics) stop(s, k, t);
+        }
       }
     } else {
       if (/哈哈哈|太开心了|好耶|好有趣|好喜欢/.test(text) && !(s.quietUntil > t)) {
@@ -94,41 +131,39 @@ export function createPersonalityGrowth({
         s.samples.push({ at: bucket, v: Math.round(current.valence) });
         s.samples = s.samples.filter((p) => p.at >= t - 7 * DAY).slice(-48);
       }
-      s.last.wish = /下次|改天|以后一起|有空一起|想和你/.test(text);
       s.last.goodnight = /晚安|睡了|睡觉了|睡啦/.test(text);
       for (const k of names) {
         if (!rules[k].test(text)) continue;
         s.last.cues.push(k);
         if (s.blocked.includes(k)) continue;
-        if (Object.hasOwn(topics, k)) {
-          s.last.topics.push(k);
-          if (!group && s.last.wish) s.pending = { key: k, at: t };
-        }
+        if (Object.hasOwn(topics, k)) s.last.topics.push(k);
         const dates = (s.evidence[k] = (s.evidence[k] || []).filter((d) => d >= day(t - 29 * DAY)));
         if (dates.includes(today)) continue;
         dates.push(today);
         if (dates.length === (Object.hasOwn(topics, k) ? 2 : 3))
           change(s, t, k + ' · ' + dates.length + (group ? ' 天群内互动' : ' 天本人互动'));
       }
+      if (!group) heart?.observe(s, text, t);
     }
     save(scope, s);
   }
   function snapshot(scope, t = Date.now(), incomingAt = 0) {
-    const s = read(scope);
+    const s = read(scope, t);
     if (!s) return null;
     const evidence = {};
     for (const k of names) {
       const days = (s.evidence[k] || []).filter((d) => d >= day(t - 29 * DAY) && d <= day(t));
       if (days.length && !s.blocked.includes(k)) evidence[k] = days;
     }
+    const shared = groupScope(scope) ? null : latestShared(s, t);
     const interaction =
       s.last && s.last.at === incomingAt && t >= incomingAt && t - incomingAt < 600000
-        ? { ...s.last, topics: s.last.topics.filter((k) => !s.blocked.includes(k)) }
+        ? { ...s.last, wish: shared?.createdAt === incomingAt, topics: s.last.topics.filter((k) => !s.blocked.includes(k)) }
         : null;
     return {
       group: groupScope(scope),
-      pendingTopic: !groupScope(scope) && s.enabled && s.pending && t >= s.pending.at && t - s.pending.at < 7 * DAY
-        && evidence[s.pending.key]?.length >= 2 ? s.pending.key : '',
+      pendingTopic: shared && !shared.remindedAt && shared.createdAt > (s.topicUsedThrough || 0)
+        && t - shared.createdAt < 7 * DAY && evidence[shared.topic]?.length >= 2 ? shared.topic : '',
       enabled: s.enabled,
       linked: s.linked,
       blocked: s.blocked,
@@ -145,12 +180,15 @@ export function createPersonalityGrowth({
   }
   function command(scope, action = '', key = '', t = Date.now()) {
     const group = groupScope(scope);
+    const extraInterest = group
+      ? !scope.startsWith('wechat:') && ['游戏', '动画'].includes(key)
+      : privateWishTopics.includes(key);
     if (isClosed() || !supported(scope)) return '仅支持当前主人私聊或已授权群聊。';
     if (group && ['联动','断开'].includes(action)) return '群成长独立保存，不与私聊 MOD 联动。';
-    let s = read(scope);
+    let s = read(scope, t);
     if (action === '清空' && key === '确认') {
-      store.remove(scope);
-      return '已清除本会话的成长档案。普通记忆及 MOD 手记分别管理。';
+      store.remove(scope, s);
+      return '已清除本会话的成长档案。普通记忆、角色手账与离线升级备份保留。';
     }
     if (group && !s && action !== '本群开启') return '仅支持由主人在本群发送 /成长 本群开启。';
     if (group && action === '本群开启') action = '开启';
@@ -178,7 +216,8 @@ export function createPersonalityGrowth({
     else if (action === '断开') {
       s.linked = false;
       s.last = null;
-    } else if (action === '撤销' && names.includes(key) && s.evidence[key]?.length) {
+    } else if (action === '撤销' && (extraInterest || (names.includes(key)
+      && (s.evidence[key]?.length || (!group && s.heart?.wishes.includes(key)))))) {
       delete s.evidence[key];
       if (s.pending?.key === key) delete s.pending;
       if (s.last) {
@@ -186,15 +225,20 @@ export function createPersonalityGrowth({
         s.last.topics = s.last.topics.filter(k => k !== key);
       }
       change(s, t, '撤销 ' + key + '，从下一次互动重新积累');
-    } else if (action === '停用' && names.includes(key)) stop(s, key, t);
+    } else if (action === '停用' && (names.includes(key) || extraInterest)) stop(s, key, t, extraInterest);
     else if (action === '恢复' && s.blocked.includes(key)) {
       s.blocked = s.blocked.filter((x) => x !== key);
       change(s, t, '恢复 ' + key + '，重新积累');
     } else return help;
-    save(scope, s);
+    if (!group && action !== '停用') heart?.sync(s, action, key, t);
+    save(scope, s, { action, key });
     const label = action + (['撤销', '停用', '恢复'].includes(action) ? ' ' + key : '');
     writeAudit('growth_change', 'growth', scope, '', label, t);
     if (group) return '本群成长已' + label + '。仅汇总本群话题、表达类别与日期，不带入其他会话。';
+    if (heart) {
+      if (action === '联动' || action === '断开') return '已记录旧版偏好。成长已内置，无需联动，不向 MOD 传送档案。';
+      return '已' + label + '。' + (action === '开启' ? '发送 /心 查看成长和心情。' : '');
+    }
     return (
       '已' +
       label +
@@ -214,7 +258,7 @@ export function createPersonalityGrowth({
     return { reason: cues.length ? '跨天依据不足，继续观察' : '话题不相关，跳过旧习惯' };
   }
   function preview(scope, t = Date.now()) {
-    const last = read(scope)?.last;
+    const last = read(scope, t)?.last;
     const v = snapshot(scope, t, last?.at);
     if (!v) return null;
     return explain(v, v.interaction?.cues);
@@ -248,9 +292,10 @@ export function createPersonalityGrowth({
   function consumeTopic(scope, theme) {
     if (!uidFor(scope)) return;
     const s = read(scope);
-    const k = s?.pending?.key;
-    if (k && (theme.includes(k) || topics[k]?.test(theme))) {
-      delete s.pending;
+    const shared = latestShared(s);
+    if (shared && shared.createdAt > (s.topicUsedThrough || 0)
+      && (theme.includes(shared.topic) || topics[shared.topic]?.test(theme))) {
+      s.topicUsedThrough = shared.createdAt;
       save(scope, s);
     }
   }
@@ -258,7 +303,16 @@ export function createPersonalityGrowth({
     if (isClosed()) return [];
     return store.scopes()
       .filter((x) => supported(x.scope))
-      .map(({ scope }) => ({ scope, ...snapshot(scope), preview: preview(scope) }));
+      .flatMap(({ scope }) => {
+        try {
+          const v = snapshot(scope);
+          return v ? [{ scope, ...v, preview: preview(scope) }] : [];
+        } catch (error) {
+          if (!heart) throw error;
+          heart.report(error);
+          return [];
+        }
+      });
   }
   return { observe, snapshot, command, hint, profiles, preview, rankTopics, consumeTopic };
 }

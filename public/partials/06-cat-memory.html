@@ -86,12 +86,51 @@
 
     <section id="section-sqlite-memory" data-page="memory" class="card span-all mem-shell" hidden>
       <details class="settings-group" id="personalityGrowth">
-          <summary>人格与成长 · 主人私聊与独立群聊</summary>
+          <summary>哈基米之心 · 成长档案</summary>
           <div class="settings-content">
-            <p class="meta">在主人私聊发送 /成长 开启。群聊默认关闭，主人可在目标群发送 /成长 本群开启。每群单独汇总话题和表达类别，不记录成员原话，不联动 MOD。近 30 天内，兴趣需两天，习惯需三天。撤销会清除该项依据，下次重新积累。停用后须手动恢复。短时语气会自然消退。</p>
-            <p class="meta">联动只向已安装的 hakimi-heart 提供当前会话的主题、习惯、日期、变化和心情摘要。暂停成长会断开联动。旧手记需在插件中单独清除。</p>
+            <p class="meta">主人可以在下方「状态与设置」开启私聊成长，或在私聊发送 /心 开启。群聊默认关闭，首次由主人在目标群发送 /心 本群开启。各群独立汇总类别和日期，不记录成员原话。原来的 /成长 仍可用。</p>
+            <p class="meta">近 30 天内，兴趣需两天，习惯需三天。撤销会清除该项依据，下次重新积累。停用后须手动恢复。暂停保留已有档案。</p>
             <div id="growthProfiles" aria-live="polite"></div>
           </div>
+      </details>
+      <details id="memBuiltinHeartDrawer" class="lg-inset-box u-mt-8">
+        <summary class="ov-cls-summary">
+          <span class="ov-cls-title"><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20.5s-7-4.5-9-9.2A5 5 0 0 1 12 6.8a5 5 0 0 1 9 4.5c-2 4.7-9 9.2-9 9.2z"/></svg>哈基米之心 · 状态与设置</span>
+          <span class="ov-cls-status" id="hhBadge">展开查看</span>
+        </summary>
+        <div style="margin-top:10px;display:flex;flex-direction:column;gap:10px">
+          <select id="hhProfile" aria-label="选择成长档案" disabled></select>
+          <div id="hhPrivateStats" class="ov-stat-bar" style="display:none;margin:0;flex-wrap:wrap;gap:6px">
+            <span class="ov-stat-chip">当前心情 <strong id="hhMood">—</strong></span>
+            <span class="ov-stat-chip">今日灵感 <strong id="hhThought">—</strong></span>
+            <span class="ov-stat-chip">最近梦境 <strong id="hhDream">—</strong></span>
+            <div style="flex:1 1 100%;min-width:0">
+              <strong>未完成心愿</strong> <span class="meta">心愿不会记作你的承诺。</span>
+              <div id="hhWishes" style="display:grid;gap:6px;margin-top:6px;overflow-wrap:anywhere">—</div>
+            </div>
+          </div>
+          <div class="meta u-m-0" id="hhDiary"></div>
+          <div id="hhPrivateSettings" style="display:none;flex-wrap:wrap;gap:10px;align-items:center">
+            <label class="inline-check-label" style="width:auto;margin:0"><input type="checkbox" id="hhHints" style="width:auto" checked> 启用灵感/梦境提示</label>
+            <label class="inline-check-label" style="width:auto;margin:0"><input type="checkbox" id="hhDreams" style="width:auto" checked> 晚安后组合梦境</label>
+            <div style="flex:1 1 100%">
+              <label class="inline-check-label" style="width:auto;margin:0"><input type="checkbox" id="hhShare" style="width:auto" disabled> 在本私聊主动联系时分享心愿或灵感</label>
+              <div class="meta">默认关闭。每 24 小时最多分享一次，不会开启主动联系或新增定时器。静音和免打扰设置由各主人私聊共用。</div>
+              <div class="meta" id="hhShareStatus" role="status"></div>
+            </div>
+            <label class="inline-check-label" style="width:auto;margin:0"><input type="checkbox" id="hhMuted" style="width:auto"> 暂停心愿与灵感分享</label>
+            <label class="inline-check-label" style="width:auto;margin:0"><input type="checkbox" id="hhDndEnabled" style="width:auto" checked> 免打扰</label>
+            <input type="number" id="hhDndStart" min="0" max="23" value="23" style="width:54px;padding:2px 6px" aria-label="免打扰开始小时">
+            <span>-</span>
+            <input type="number" id="hhDndEnd" min="0" max="23" value="7" style="width:54px;padding:2px 6px" aria-label="免打扰结束小时">
+          </div>
+          <div class="row" style="gap:8px;flex-wrap:wrap">
+            <button type="button" class="small" id="btnHhRefresh">刷新状态</button>
+            <button type="button" class="small" id="btnHhToggle" style="display:none" disabled>开启本私聊成长</button>
+            <button type="button" class="small primary" id="btnHhSave" style="display:none" disabled>保存设置</button>
+            <span class="meta" id="hhStatusMsg" role="status"></span>
+          </div>
+        </div>
       </details>
       <div class="mem-topbar">
         <div class="mem-top-tabs v2-main-tabs" id="memMainTabs" role="tablist" aria-label="长期记忆视图切换">

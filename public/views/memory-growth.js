@@ -4,6 +4,7 @@ async function renderGrowthProfiles(payload) {
   try {
     const data = await api('/api/memory-v2/growth', payload ? 'POST' : 'GET', payload);
     if (!data?.ok) throw new Error('成长档案暂不可用');
+    if (payload && document.getElementById('memBuiltinHeartDrawer')?.open) document.getElementById('btnHhRefresh')?.click();
     host.replaceChildren();
     const add = (parent, tag, text, cls = '') => {
       const el = document.createElement(tag);
@@ -12,7 +13,7 @@ async function renderGrowthProfiles(payload) {
     if (!data.profiles.length) add(host,'p','尚无已开启的会话。');
     for (const p of data.profiles) {
       const top = add(host,'div','','row');
-      add(top,'strong',p.scope + (p.enabled ? ' · 成长中' : ' · 已暂停'));
+      add(top,'strong',(p.label || p.scope) + (p.enabled ? ' · 成长中' : ' · 已暂停'));
       const control = (row, action, item) => {
         const btn = add(row,'button',action,'small');
         btn.type = 'button';
@@ -25,8 +26,7 @@ async function renderGrowthProfiles(payload) {
       control(top,p.enabled ? '暂停' : '开启');
       if (p.enabled) add(top,'small','当前语气 · '+p.tone,'meta');
       if (p.group) add(top,'small','仅本群 · 不与私聊共享','meta');
-      if (p.pendingTopic) add(host,'div','未完话题 · '+p.pendingTopic+'，仅在已批准的候选中优先考虑','meta');
-      if (p.enabled && !p.group) control(top,p.linked ? '断开' : '联动');
+      if (!p.group && p.pendingTopic) add(host,'div','未完话题 · '+p.pendingTopic+'，仅在已批准的候选中优先考虑','meta');
       if (p.preview) add(host,'div','最近十分钟的成长提示预览 · '+p.preview.reason,'meta');
       for (const [k,days] of Object.entries(p.evidence)) {
         const row = add(host,'div','','row');

@@ -1342,12 +1342,12 @@ async function loadSessionDrawerData(key) {
   }
 
   if (wakeBox) {
-    if (stRes.status === 'fulfilled' && stRes.value?.ok) {
+    if (stRes.status === 'fulfilled' && stRes.value?.ok && stRes.value.key === key) {
       wakeBox.innerHTML = typeof formatWakeStatus === 'function'
         ? formatWakeStatus(stRes.value)
         : `<pre>${esc(JSON.stringify(stRes.value.wakeConfig || {}, null, 2))}</pre>`;
     } else {
-      wakeBox.innerHTML = '<span class="meta">该会话尚无二代唤醒配置记录（收到首条消息或主动唤醒后生成）。</span>';
+      wakeBox.innerHTML = '<span class="meta">无法读取当前会话的唤醒状态，请检查访问权限或稍后重试。</span>';
     }
   }
   if (promptEl) {

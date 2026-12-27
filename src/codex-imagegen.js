@@ -206,6 +206,11 @@ function unknownCodexResult(reason) {
   });
 }
 
+// Public, fixed diagnostics only. Never include prompts or process stderr in a QQ error.
+function codexFailure(code, reason) {
+  return Object.assign(new Error(reason), { code, retryable: false });
+}
+
 /**
  * 调用本机 Codex CLI 生成或按参考图重绘一张 PNG 图片。
  *
@@ -228,7 +233,7 @@ export async function generateImageWithCodex({
 }) {
   const bin = resolveCodexBinary(codexBin);
   if (!bin) {
-    throw new Error('本机未检测到 OpenAI Codex CLI（codex），请检查服务账号的 PATH。');
+    throw codexFailure('codex_unavailable', '本机未检测到 OpenAI Codex CLI（codex），请检查服务账号的 PATH。');
   }
   const cleanPrompt = String(prompt || '').trim();
   if (!cleanPrompt) {
@@ -244,7 +249,7 @@ export async function generateImageWithCodex({
     const limitedRefs = Array.isArray(referenceImages) ? referenceImages.slice(0, 3) : [];
     for (let i = 0; i < limitedRefs.length; i += 1) {
       const item = limitedRefs[i];
-      if (!Buffer.isBuffer(item?.buffer) || !item.buffer.length) throw new Error('Codex 参考图缺失，已停止生图。');
+      if (!Buffer.isBuffer(item?.buffer) || !item.buffer.length) throw codexFailure('codex_reference', 'Codex 参考图缺失，已停止生图。');
       const ext = item.mimeType === 'image/png' ? '.png' : (item.mimeType === 'image/webp' ? '.webp' : '.jpg');
       const refPath = path.join(tmpRefDir, `ref_${i + 1}${ext}`);
       fs.writeFileSync(refPath, item.buffer);
@@ -371,7 +376,7 @@ export async function generateImageWithCodex({
     }
 
     if (!foundPngPath || !fs.existsSync(foundPngPath)) {
-      if (launchFailed) throw new Error('Codex CLI 启动失败，请检查服务账号的执行权限。');
+      if (launchFailed) throw codexFailure('codex_unavailable', 'Codex CLI 启动失败，请检查服务账号的执行权限。');
       // The CLI may exit successfully after reporting a moderation refusal in prose.
       let finalMessage = '';
       try { finalMessage = fs.readFileSync(lastMessage, 'utf8'); } catch {}
@@ -382,13 +387,13 @@ export async function generateImageWithCodex({
         throw unknownCodexResult(`Codex 等待图片超时（${Math.ceil(timeoutMs / 1000)} 秒）`);
       }
       if (/not logged in|unauthorized|refresh token.*failed|authentication required/i.test(combinedLog)) {
-        throw new Error('Codex 登录无效，请检查服务器上的 codex login status。');
+        throw codexFailure('codex_auth_required', 'Codex 登录无效，请检查服务器上的 codex login status。');
       }
       if (/rate limit exceeded|too many requests|usage limit|insufficient_quota|HTTP 429/i.test(combinedLog)) {
-        throw new Error('Codex 返回限流或额度不足，请稍后再试。');
+        throw codexFailure('codex_rate_limit', 'Codex 返回限流或额度不足，请稍后再试。');
       }
       if (/please (?:attach|upload|provide).{0,40}image|请.{0,8}(?:上传|提供).{0,8}(?:原图|参考图)/i.test(combinedLog)) {
-        throw new Error('Codex 要求提供参考图，请检查原图是否有效。');
+        throw codexFailure('codex_reference', 'Codex 要求提供参考图，请检查原图是否有效。');
       }
       if (exitCode !== 0) throw unknownCodexResult('Codex CLI 异常退出');
       if (!sessionId) throw unknownCodexResult('未能识别 Codex 会话编号');
