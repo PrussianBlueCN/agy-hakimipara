@@ -5,6 +5,8 @@ import { createEmbeddingSyncMethods } from './memory/embedding-sync.js';
 import { createPromptInjectionMethods } from './memory/prompt-injection.js';
 import { safeParseJsonArray, safeParseJsonObj } from './memory/profile-json.js';
 import { createAffectionSync } from './memory/affection-sync.js';
+import { createFamiliarityActivity } from './memory/familiarity.js';
+import { relationshipSourceId } from './relationship-event-inputs.js';
 import { createVectorRecall } from './memory/vector-recall.js';
 import { memoryTextDigest } from './memory/erasure-guards.js';
 import { classifyMemoryConfidence } from './memory/memory-v3-intelligence.js';
@@ -217,7 +219,7 @@ export function createSqliteMemoryEngine({
     sanitizeDisplayName,
     log,
   });
-  const { syncUserAffectionRows, mergeOwnerAffectionNow, mergeAllUsersAffectionNow } = createAffectionSync({
+  const { syncUserAffectionRows, resolveQualityRow, mergeOwnerAffectionNow, mergeAllUsersAffectionNow } = createAffectionSync({
     db, isClosed: () => closed, isWechatGroupId, isMergedUser, getIdentityCluster, buildClusterWhereSql,
     isNumericUserUid, resolveOwnerQq, resolveOwnerWechatId, resolveActiveIdentityLinks, getAffectionConfig,
   });
@@ -243,9 +245,20 @@ export function createSqliteMemoryEngine({
     } catch {}
   }
   const stmtInsertEvent = db.prepareCached(`
-    INSERT INTO raw_events(scope, group_id, user_id, nickname, text, is_self, created_at, habit_evidence)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO raw_events(scope, group_id, user_id, nickname, text, is_self, created_at, habit_evidence, relationship_source)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
+  function getRelationshipEventId({ groupId = '', userId = '', id } = {}) {
+    if (closed || affCfg.relationshipMode !== 'quality' || !affCfg.enabled) return '';
+    if (![groupId, userId, id].every(v => typeof v === 'string' || Number.isSafeInteger(v))) return '';
+    const gid = String(groupId), uid = String(userId);
+    if (!/^(?:wechat:)?(?:private|[1-9]\d*)$/.test(gid) || !/^[1-9]\d*$/.test(uid)
+      || !/^[1-9]\d*$/.test(String(id)) || !Number.isSafeInteger(Number(id))) return '';
+    const source = db.prepareCached(`SELECT relationship_source FROM raw_events
+      WHERE id = ? AND group_id = ? AND user_id = ? AND is_self = 0`)
+      .get(Number(id), gid, uid)?.relationship_source;
+    return /^[a-f0-9]{64}$/.test(source) ? source : '';
+  }
   const stmtUpsertActivity = db.prepareCached(`
     INSERT INTO member_profiles(group_id, user_id, nickname, summary, tags_json, msg_count, interaction_count, affinity, last_seen_at, updated_at)
     VALUES (?, ?, ?, '', '[]', 1, ?, MIN(?, ?), ?, ?)
@@ -561,6 +574,7 @@ export function createSqliteMemoryEngine({
     habitEvidence,
     sourceMessageId = '',
     sourceSentAt = 0,
+    historical = false,
     heartShare = false,
     ts = Date.now(),
   } = {}) {
@@ -584,7 +598,13 @@ export function createSqliteMemoryEngine({
     try {
       const directEvidence = !isSelf && habitEvidence === true && /^[1-9]\d{0,23}$/.test(uid)
         && String(userId).trim() === uid;
-      const evRes = stmtInsertEvent.run(sc, profileGid, uid, cleanName, cleanText, isSelf ? 1 : 0, now, directEvidence ? 1 : 0);
+      const quality = affCfg.relationshipMode === 'quality';
+      const knownSender = quality && uid === String(userId) && /^[1-9]\d{0,23}$/.test(uid)
+        && (!scRaw || /^(?:(?:qq|wechat):)?(?:group|private):[1-9]\d{0,23}$/i.test(scRaw))
+        && (!scRaw || (gm ? gm[1] === rawGid : pm && pm[1] === uid && !rawGid));
+      const source = knownSender && affCfg.enabled && !isSelf && !historical && profileGid
+        ? relationshipSourceId(sourceMessageId) : '';
+      const evRes = stmtInsertEvent.run(sc, profileGid, uid, cleanName, cleanText, isSelf ? 1 : 0, now, directEvidence ? 1 : 0, source || null);
       upsertRawEventSegFts(evRes.lastInsertRowid, cleanName, cleanText);
       // Retain the cat's words in this conversation only. A shared idea cannot
       // assert a global persona fact, create a promise or close anyone's task.
@@ -684,6 +704,14 @@ export function createSqliteMemoryEngine({
         }
       }
       if (!isSelf && profileGid && uid) {
+        if (quality) {
+          recordQualityActivity({
+            groupId: profileGid, userId: uid, nickname: cleanName, nowMs: now, interactions: isDirectToBot ? 1 : 0,
+            text: knownSender && (habitEvidence !== false || source) ? cleanText : '',
+            historical, source, eventId: evRes.lastInsertRowid, sourceSentAt,
+          });
+          return;
+        }
         const wcFlag = isWechatGroupId(profileGid) ? 1 : 0;
         const mergedUser = isMergedUser(uid, Boolean(wcFlag));
         const clusterWhere = mergedUser
@@ -1325,6 +1353,7 @@ export function createSqliteMemoryEngine({
     listUnconsolidatedProfiles,
     resolveTargetMember,
     insertAffectionLog,
+    recordFamiliarityLog,
     listAffectionLogs,
     setMemberAffection,
     applyAffectionDelta,
@@ -1344,8 +1373,12 @@ export function createSqliteMemoryEngine({
     getIdentityCluster,
     buildClusterWhereSql,
     syncUserAffectionRows,
+    resolveQualityRow,
     markProfileDeleted,
     writeAudit,
+  });
+  const recordQualityActivity = createFamiliarityActivity({
+    db, stmtUpsertActivity, getAffectionConfig, isMergedUser, resolveQualityRow, syncUserAffectionRows, recordFamiliarityLog,
   });
   const DEFAULT_AUTO_INJECT_MIN_EVIDENCE_C = 0.25;
   const DEFAULT_EXPLICIT_LOOKUP_MIN_EVIDENCE_C = 0.12;
@@ -1409,6 +1442,8 @@ export function createSqliteMemoryEngine({
     db,
     isClosed: () => closed,
     getAffectionConfig,
+    resolveQualityRow,
+    isMergedUser,
     getQuerySlangFn: () => activeQuerySlangFn,
     resolveOwnerQq,
     resolveFirstOwnerAt,
@@ -1484,6 +1519,8 @@ export function createSqliteMemoryEngine({
   } = createSleepConsolidationMethods({
     db,
     isClosed: () => closed,
+    getAffectionConfig,
+    resolveQualityRow,
     markHasSupersededFacts: () => { hasSupersededFactsCache = true; },
     prepareCached,
     isWechatGroupId,
@@ -1582,6 +1619,7 @@ export function createSqliteMemoryEngine({
       db,
       getAffCfg: () => affCfg,
       stmtUpsertActivity,
+      recordQualityActivity,
       recordEvent,
       upsertProfile,
       addFact,
@@ -1712,6 +1750,7 @@ export function createSqliteMemoryEngine({
     setMemberAffection,
     applyAffectionDelta,
     listAffectionLogs,
+    getRelationshipEventId,
     getAffectionOverview,
     getWatermark,
     setWatermark,

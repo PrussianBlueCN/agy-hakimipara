@@ -54,10 +54,58 @@ export function mergeAffectionSnapshot(rows) {
   };
 }
 
+// A recent penalty must survive a restart or a newly encountered group. Scores
+// belong to a single decision, not to the highest values in different chats.
+export function mergeQualitySnapshot(rows) {
+  if (!rows?.length) return null;
+  // Normally all members of a merged set are already identical. Parse the
+  // (potentially quite long) list of fingerprints only to break a real tie.
+  const recent = (a, b, key, stamp) => {
+    if (a[key] === b[key]) return 0;
+    return (Number(safeParseJsonObj(a[key])[stamp]) || 0) - (Number(safeParseJsonObj(b[key])[stamp]) || 0);
+  };
+  const auth = rows.reduce((a, b) => {
+    const cmp = Number(Boolean(a.affinity_locked)) - Number(Boolean(b.affinity_locked))
+      || (Number(a.affinity_updated_at) || 0) - (Number(b.affinity_updated_at) || 0)
+      || recent(a, b, 'relationship_limits_json', 'updatedAt');
+    return cmp >= 0 ? a : b;
+  });
+  // Familiarity is independent of score edits. Never sum duplicate histories.
+  const activity = rows.reduce((a, b) => {
+    const cmp = (Number(a.familiarity) || 0) - (Number(b.familiarity) || 0)
+      || recent(a, b, 'familiarity_state_json', 'lastAt')
+      || (Number(a.streak_days) || 0) - (Number(b.streak_days) || 0);
+    return cmp >= 0 ? a : b;
+  });
+  return {
+    affinity: roundAffectionScore(auth.affinity),
+    trust: roundDimensionScore(auth.trust),
+    intimacy: roundDimensionScore(auth.intimacy),
+    affinity_locked: Boolean(auth.affinity_locked),
+    affinity_updated_at: Number(auth.affinity_updated_at) || 0,
+    relationship_limits_json: auth.relationship_limits_json || '{}',
+    familiarity: roundDimensionScore(activity.familiarity),
+    familiarity_state_json: activity.familiarity_state_json || '{}',
+    streak_days: Number(activity.streak_days) || 0,
+    last_interaction_date: activity.last_interaction_date || '',
+  };
+}
+
 export function createAffectionSync({
   db, isClosed, isWechatGroupId, isMergedUser, getIdentityCluster, buildClusterWhereSql,
   isNumericUserUid, resolveOwnerQq, resolveOwnerWechatId, resolveActiveIdentityLinks, getAffectionConfig,
 }) {
+  function resolveQualityRow(uid, sourceGroupId = '') {
+    const isWc = isWechatGroupId(sourceGroupId);
+    if (isClosed() || getAffectionConfig().relationshipMode !== 'quality' || !isMergedUser(uid, isWc)) return null;
+    const { members } = getIdentityCluster(String(uid).trim(), isWc);
+    const where = buildClusterWhereSql(members, 'user_id', 'group_id');
+    const rows = db.prepareCached(`SELECT affinity, trust, intimacy, affinity_locked,
+      affinity_updated_at, relationship_limits_json, familiarity,
+      familiarity_state_json, streak_days, last_interaction_date FROM member_profiles
+      WHERE ${where.sql} ORDER BY rowid ASC`).all(...where.args);
+    return mergeQualitySnapshot(rows);
+  }
   function syncUserAffectionRows(uid, snapshot = {}, sourceGroupId = '') {
     const isWc = isWechatGroupId(sourceGroupId);
     if (isClosed() || !isMergedUser(uid, isWc)) return 0;
@@ -80,20 +128,24 @@ export function createAffectionSync({
     const msJson = typeof snapshot.milestones_json === 'string'
       ? snapshot.milestones_json
       : JSON.stringify(Array.isArray(snapshot.milestones_json) ? snapshot.milestones_json : []);
+    const quality = getAffectionConfig().relationshipMode === 'quality';
+    // Notes, emotional imprints and milestones contain free text. In quality
+    // mode keep them in the profile where they were originally recorded.
+    const extra = quality ? [roundDimensionScore(snapshot.familiarity), snapshot.familiarity_state_json || '{}',
+      snapshot.relationship_limits_json || '{}'] : [note, impJson, msJson];
     const res = db.prepareCached(`
       UPDATE member_profiles SET
         affinity = ?,
         trust = ?,
         intimacy = ?,
         affinity_locked = ?,
-        affinity_note = ?,
         affinity_updated_at = ?,
         streak_days = ?,
         last_interaction_date = ?,
-        emotion_imprint_json = ?,
-        milestones_json = ?
+        ${quality ? 'familiarity = ?, familiarity_state_json = ?, relationship_limits_json = ?'
+          : 'affinity_note = ?, emotion_imprint_json = ?, milestones_json = ?'}
       WHERE ${where.sql}
-    `).run(aff, tru, intm, locked, note, updatedAt, streakDays, lastDate, impJson, msJson, ...where.args);
+    `).run(aff, tru, intm, locked, updatedAt, streakDays, lastDate, ...extra, ...where.args);
     return Number(res.changes) || 0;
   }
   function mergeUserAffectionGroup(uid, isWechat = false) {
@@ -105,7 +157,7 @@ export function createAffectionSync({
     // 下方各跨群 LIMIT 1 查询也用相同的末位排序，不改变平台或身份条件。
     const rows = db.prepareCached(`SELECT * FROM member_profiles WHERE ${where.sql} ORDER BY rowid ASC`).all(...where.args);
     if (rows.length <= 1) return { ok: true, mergedCount: 0 };
-    const snapshot = mergeAffectionSnapshot(rows);
+    const snapshot = getAffectionConfig().relationshipMode === 'quality' ? mergeQualitySnapshot(rows) : mergeAffectionSnapshot(rows);
     const changed = syncUserAffectionRows(cleanUid, snapshot, isWechat ? 'wechat:merged' : '');
     return { ok: true, mergedCount: changed, affinity: snapshot.affinity, trust: snapshot.trust, intimacy: snapshot.intimacy };
   }
@@ -173,5 +225,5 @@ export function createAffectionSync({
     return { ok: true, mergedUsers, mergedCount };
   }
 
-  return { syncUserAffectionRows, mergeOwnerAffectionNow, mergeAllUsersAffectionNow };
+  return { syncUserAffectionRows, resolveQualityRow, mergeOwnerAffectionNow, mergeAllUsersAffectionNow };
 }

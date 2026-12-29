@@ -181,6 +181,8 @@ test('Step 1A: MCP 协议层按 QQ_MCP_PROFILE 与群聊作用域动态裁剪 to
     await fs.promises.mkdir(path.join(tmpRoot, 'src', 'onebot-mcp'), { recursive: true });
     for (const fn of [
       'mcp-onebot-safe.js',
+      'relationship-event-inputs.js',
+      'platform-key.js',
       'qq-model-view.js',
       'flow-options.js',
       'sensitive.js',

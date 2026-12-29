@@ -395,6 +395,7 @@ export function runBackfillFromSocialV2(ctx, conversations) {
     db,
     getAffCfg,
     stmtUpsertActivity,
+    recordQualityActivity,
     recordEvent,
     upsertProfile,
     addFact,
@@ -444,6 +445,7 @@ export function runBackfillFromSocialV2(ctx, conversations) {
           const sender = String(m.sender || '').trim();
           if (!hasRaw && txt) {
             recordEvent({
+              historical: true,
               scope,
               groupId: privGid,
               userId: m.userId != null ? String(m.userId) : uid,
@@ -464,7 +466,14 @@ export function runBackfillFromSocialV2(ctx, conversations) {
         }
         const affinity = msgCount + interCount * 2;
         if (msgCount > 0 || lastNick) {
-          if (hasRaw) {
+          if (hasRaw && getAffCfg().relationshipMode === 'quality') {
+            // The events already exist. Restore counters and the shared relationship
+            // without treating the imported history as fresh interactions.
+            recordQualityActivity({
+              groupId: privGid, userId: uid, nickname: lastNick, historical: true,
+              interactions: interCount, messages: msgCount, nowMs: lastSeenAt || Date.now(),
+            });
+          } else if (hasRaw) {
             const nowTs = Date.now();
             const warmCap = getAffCfg().enabled ? getAffCfg().passiveWarmupCap : 0;
             stmtUpsertActivity.run(privGid, uid, lastNick, interCount, warmCap, affinity, lastSeenAt || nowTs, nowTs, warmCap, warmCap, warmCap);
@@ -510,6 +519,7 @@ export function runBackfillFromSocialV2(ctx, conversations) {
           const txt = String(m.plain || m.text || '').trim();
           if (!txt) continue;
           recordEvent({
+            historical: true,
             scope,
             groupId,
             userId: rawUid,

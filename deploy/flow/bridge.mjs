@@ -1,5 +1,6 @@
 // Only image requests over a permission-restricted Unix socket. No raw MCP pass-through.
 import http from 'node:http';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import { constants, statSync } from 'node:fs';
 import path from 'node:path';
@@ -345,16 +346,25 @@ export function createFlowServer({project,root=home,open=connect,prepare=prepare
   if (typeof project!=='string' || !/^[\w-]{4,100}$/.test(project)) throw Error('Invalid dedicated project');
   let busy=false;
   const review = createReviewHold(root);
+  // The hold survives restarts. Its notification deliberately does not.
+  // Only a live transition can signal a new problem to the existing QQ poll.
+  let incident;
   const browser = browserSession(open);
   const paused = () => ({ok:false,code:review.code,reason:'review_pending'});
   async function retain(code) {
     if (code!=='account_flagged' && code!=='verification_required') return;
+    const fresh = !review.paused;
     if (!await review.hold(code)) console.error('Flow review hold not persisted. Keep the bridge offline.');
+    if (fresh) incident = {id:randomUUID(), at:Date.now()};
   }
   const login = createLoginMonitor(browser,{onReview:retain});
   const server=http.createServer(async(req,res)=>{
     const reply = body => {
       if (res.destroyed) return;
+      if (req.url === '/session/check' && req.headers['x-hakimi-flow-review'] === '1' &&
+          body.reason === 'review_pending' && incident && Date.now() - incident.at < 120_000) {
+        body = {...body, incident};
+      }
       res.writeHead(body.ok ? 200 : 409,{'content-type':'application/json','cache-control':'no-store'});
       res.end(JSON.stringify(body));
     };

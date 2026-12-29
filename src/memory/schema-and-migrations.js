@@ -271,7 +271,13 @@ export function initSqliteMemorySchema(db, log = () => {}) {
   }
 
   // Old records have no trustworthy direct-vs-quoted provenance.
-  ensureColumns('raw_events', [['habit_evidence', 'INTEGER NOT NULL DEFAULT 0']]);
+  ensureColumns('raw_events', [
+    ['habit_evidence', 'INTEGER NOT NULL DEFAULT 0'],
+    ['relationship_source', 'TEXT'],
+  ]);
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_raw_relationship_source
+    ON raw_events(relationship_source, group_id, user_id) WHERE relationship_source IS NOT NULL`);
+  ensureColumns('member_affection_logs', [['quality_json', "TEXT NOT NULL DEFAULT '{}'"]]);
   ensureColumns('memory_embeddings', [['vector_blob', 'BLOB']]);
   db.exec(`
     CREATE TRIGGER IF NOT EXISTS trg_mem_emb_json_sync
@@ -334,6 +340,9 @@ export function initSqliteMemorySchema(db, log = () => {}) {
     ['affinity_updated_at', 'INTEGER NOT NULL DEFAULT 0'],
     ['trust', 'REAL NOT NULL DEFAULT 0'],
     ['intimacy', 'REAL NOT NULL DEFAULT 0'],
+    ['familiarity', 'INTEGER NOT NULL DEFAULT 0'],
+    ['familiarity_state_json', "TEXT NOT NULL DEFAULT '{}'"],
+    ['relationship_limits_json', "TEXT NOT NULL DEFAULT '{}'"],
     ['streak_days', 'INTEGER NOT NULL DEFAULT 0'],
     ['last_interaction_date', "TEXT NOT NULL DEFAULT ''"],
     ['emotion_imprint_json', "TEXT NOT NULL DEFAULT '{}'"],

@@ -74,10 +74,13 @@ function fixture(t, { key = group, rows = [row(1)], history = [], origin = key, 
   });
   const reason = isGroupSessionKey(key) ? 'atMention' : 'private';
   const prebuild = () => scheduler.prebuildWakePromptBundleV2(key, reason, st);
-  async function fire(extra = {}) {
-    const before = posted.length;
+  async function deliver(extra = {}) {
     await queue.deliverPromptNow(key, '', { wakeReason: reason, triggerSeq: 1,
       scheduledAt: Date.now(), wakeAt: Date.now(), ...extra });
+  }
+  async function fire(extra = {}) {
+    const before = posted.length;
+    await deliver(extra);
     assert.equal(posted.length, before + 1);
     return posted.at(-1);
   }
@@ -90,7 +93,7 @@ function fixture(t, { key = group, rows = [row(1)], history = [], origin = key, 
     // QQ 入站处理器只在实时、单独 @ 自身后紧跟纯文字时保留这个非持久字段。
     if (r.mergeBody !== undefined) Object.defineProperty(incoming, 'mergeBody', { value: r.mergeBody });
   }
-  return { st, prebuild, fire, injected, memory, sqliteMemory, fact, cfg };
+  return { st, prebuild, fire, deliver, posted, injected, memory, sqliteMemory, fact, cfg };
 }
 
 for (const [name, prefix, body, allowed] of [
@@ -309,13 +312,25 @@ for (const change of ['delete', 'noInject', 'archive']) {
   });
 }
 
-test('预热后触发消息撤回，不再问进展', async t => {
+test('预热后群点名撤回，取消整次投递，不能回访', async t => {
   const f = fixture(t);
   assert.deepEqual(f.prebuild().precomputedFacts, [{ id: f.fact.id }]);
   f.st.unread[0].recalled = true;
-  const prompt = await f.fire();
+  await f.deliver();
+  assert.equal(f.posted.length, 0);
+  assert.equal(f.injected.length, 0);
+});
+
+test('群点名撤回后其他有效点名仍然投递，不从已撤回原文中取回访话题', async t => {
+  const f = fixture(t, { rows: [row(1), row(2, peer, weather)] });
+  for (const row of [...f.st.unread, ...f.st.recentMessages]) {
+    if (row.seq === 1) Object.assign(row, { recalled: true, text: '[该消息已被撤回]', plain: '[该消息已被撤回]', tail: '' });
+  }
+  const prompt = await f.fire({ triggerSeq: 2 });
   assert.equal(f.injected[0].claimTurn, null);
   assert.doesNotMatch(prompt, hint);
+  assert.ok(!prompt.includes(question));
+  assert.ok(prompt.includes(weather));
 });
 
 test('异步召回后计划归档，过期结果不能恢复计划或回访', async t => {

@@ -3,6 +3,7 @@ import { createGroupIcebreaker } from './group-icebreaker.js';
 import { cancelQqPokes, enqueueQqPoke } from './qq-poke-batches.js';
 import { cancelQqPokeDispatch } from './qq-poke-dispatch.js';
 import { resolveRoleDiarySpeaker } from './role-diary-turn.js';
+import { clearGroupTriggers, rememberGroupTrigger, withdrawnGroupTrigger, groupWakeSeq } from './qq-wake-recall.js';
 /**
  * 二代社交唤醒调度、防抢话合并、预热快照与主动定时器运行时
  * (src/bridge/wake-scheduler-runtime.js)
@@ -47,6 +48,7 @@ import {
   WAKE_PRIORITY,
   wakePriorityV2,
   wakePriorityV2 as conversationPriority,
+  catchReplySourceId,
   isDirectedWakeReason,
   recordCatchReplyParticipant,
   evaluateCatchReplyFollowup,
@@ -454,6 +456,17 @@ export function createWakeSchedulerRuntime({
   }
 
   const pendingPrewarms = new WeakMap();
+  function replaceWithdrawnWake(key, st, next) {
+    clearTimeout(st.pendingWakeTimer);
+    clearTimeout(pendingPrewarms.get(st));
+    pendingPrewarms.delete(st);
+    speculativePromptBundles.delete(key);
+    st.pendingWakeTimer = null;
+    st.pendingWakeTriggerSeq = st.pendingWakeFirstAt = st.pendingWakeDeadlineAt = st.pendingWakeImmediateDeadlineAt = 0;
+    st.pendingWakeReason = null;
+    st.pendingDirectSender = '';
+    if (next && socialV2.conversations.get(key) === st) scheduleWakeV2(key, next.reason, next);
+  }
   function armPendingWakeTimerV2(key, st, delayMs, fallbackReason, direct = null) {
     clearTimeout(pendingPrewarms.get(st));
     pendingPrewarms.delete(st);
@@ -475,6 +488,8 @@ export function createWakeSchedulerRuntime({
       st.pendingWakeReason = null;
       st.pendingWakeTriggerSeq = 0;
       st.pendingDirectSender = '';
+      clearGroupTriggers(st);
+      if (withdrawnGroupTrigger(key, st, finalReason, triggerSeq)) return;
       void sendWakePromptV2(key, finalReason, scheduledAt, null, prepTicket, triggerSeq).catch((error) => log(`[reserved2] 计划唤醒异常 ${key}:`, error?.message ?? error));
     };
     const earlyMs = direct ? Math.max(0, direct.msg.receivedAt + 120 - scheduledAt) : cleanDelay;
@@ -711,7 +726,7 @@ export function createWakeSchedulerRuntime({
     if (!plan || (!pending && isConversationBusyV2(key, st))) {
       // Preserve another sender's deadline and trigger. If this message isn't
       // covered by that snapshot, the normal unread replay will pick it up.
-      if (!supplemental) queueBusyWakeV2(key, st, reason);
+      if (!supplemental) queueBusyWakeV2(key, st, reason, replay?.queuedAt, trigger.seq);
       return false;
     }
     if (!pending) {
@@ -772,9 +787,9 @@ export function createWakeSchedulerRuntime({
     return true;
   }
 
-  function queueBusyWakeV2(key, st, reason, scheduledAt = 0) {
+  function queueBusyWakeV2(key, st, reason, scheduledAt = 0, sourceSeq = 0) {
     if (!Array.isArray(st.pendingWakeReasons)) st.pendingWakeReasons = [];
-    const seq = st.lastUnreadSeq || 0;
+    const seq = groupWakeSeq(key, reason, sourceSeq) || st.lastUnreadSeq || 0;
     if (!st.pendingWakeReasons.some((r) => r && r.reason === reason && r.seq === seq)) {
       const now = Date.now();
       const trigger = scheduledAt > 0 && st.unread?.findLast((m) => m?.seq === seq);
@@ -816,6 +831,11 @@ export function createWakeSchedulerRuntime({
         },
       });
       return;
+    }
+    if (key.startsWith('qq:group:') && isConversationReason(reason)) {
+      const msg = replay ? st.unread?.find(m => m?.seq === replay.seq) : direct?.msg ?? latestIncomingV2(st);
+      rememberGroupTrigger({ key, st, reason, msg, reschedule: replaceWithdrawnWake, priority: conversationPriority,
+        sourceId: reason === 'direct:followup' ? catchReplySourceId(st, msg?.userId) : '' });
     }
     if (qqConversationMergeEnabled(cfg.socialV2?.wake, key) && isConversationReason(reason)
       && (reason !== 'bootstrap' || latestIncomingV2(st)?.receivedAt > 0)) {
@@ -958,6 +978,10 @@ export function createWakeSchedulerRuntime({
   function replayPendingWakeReasonsV2(key) {
     const st = getSocialV2State(key);
     if (!Array.isArray(st.pendingWakeReasons) || !st.pendingWakeReasons.length) return null;
+    // A second busy notification cannot consume another person's valid
+    // callout. Wait until the conversation can actually accept the replay.
+    if (st.pendingWakeReasons.some(item => groupWakeSeq(key, item?.reason, item?.seq))
+      && isConversationBusyV2(key, st)) return null;
     const queued = st.pendingWakeReasons.splice(0, st.pendingWakeReasons.length);
     const hadFactCheckAuto = queued.some((item) => item?.reason === 'fact_check_auto');
     const relevantMsgs = [];
@@ -975,7 +999,7 @@ export function createWakeSchedulerRuntime({
         continue;
       }
       const stillRelevant = Array.isArray(st.unread) && st.unread.some(m => m
-        && (qqMerge && isConversationReason(item.reason)
+        && ((qqMerge && isConversationReason(item.reason)) || groupWakeSeq(key, item.reason, item.seq)
           ? !m.recalled && !m.isSelf && Number(m.seq) === Number(item.seq)
           : Number(m.seq) >= Number(item.seq)));
       if (stillRelevant) {
@@ -1234,6 +1258,9 @@ export function createWakeSchedulerRuntime({
     const st = socialV2.conversations.get(key);
     ice.cancel(st);
     if (!st) return;
+    clearGroupTriggers(st);
+    clearTimeout(pendingPrewarms.get(st));
+    pendingPrewarms.delete(st);
     cancelQqPokes(key, st);
     cancelQqPokeDispatch(st);
     if (st.pendingWakeTimer) {
@@ -1354,9 +1381,10 @@ export function createWakeTriggerAndDigestHelpers({
       return (explicitAtSelf || quoteTargetIsSelf) ? 'atMention' : null;
     }
     const speakerUid = String(event?.user_id ?? event?.sender?.user_id ?? '');
+    const calloutId = key.startsWith('qq:group:') ? incoming?.messageId ?? event?.message_id ?? event?.msg_id : '';
     const tr = st.wakeConfig?.triggers ?? {};
     if (tr.atMention && (explicitAtSelf || quoteTargetIsSelf)) {
-      recordCatchReplyParticipant(st, speakerUid);
+      recordCatchReplyParticipant(st, speakerUid, Date.now(), calloutId);
       return 'atMention';
     }
     if (!explicitAtSelf && !quoteTargetIsSelf && qqConversationMergeEnabled(cfg.socialV2?.wake, key)
@@ -1397,7 +1425,7 @@ export function createWakeTriggerAndDigestHelpers({
     const catchFollowup = () => evaluateCatchReplyFollowup(st, speakerUid, event, effectiveSelfId, nowMs, replyTargetUserId);
     if (tr.anyMessage) {
       if (matchNameMention()) {
-        recordCatchReplyParticipant(st, speakerUid, nowMs);
+        recordCatchReplyParticipant(st, speakerUid, nowMs, calloutId);
         return 'nameMention';
       }
       const kwReason = matchKeyword();
@@ -1416,7 +1444,7 @@ export function createWakeTriggerAndDigestHelpers({
       ? evaluateGroupRhythmGuardrails({ st, config: scCfg, isOwner: isOwnerSpeaker, isChimeAttempt: false, now: nowMs })
       : { allowed: true, blockedReason: null };
     if (rhythmGuard.blockedReason !== 'burst_cap' && matchNameMention()) {
-      recordCatchReplyParticipant(st, speakerUid, nowMs);
+      recordCatchReplyParticipant(st, speakerUid, nowMs, calloutId);
       return 'nameMention';
     }
     if (rhythmGuard.blockedReason !== 'burst_cap' && catchFollowup()) {

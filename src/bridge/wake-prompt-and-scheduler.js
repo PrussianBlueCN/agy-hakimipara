@@ -1,5 +1,6 @@
 import { isCodexDrawRequest, requestChoices } from '../flow-options.js';
 import { runWakeExtensionHook } from './wake-extension-hook.js';
+import { groupWakeSeq, withdrawnGroupTrigger } from './qq-wake-recall.js';
 import { notifySessionUnreadAdvancement } from '../routes/http-abort-and-error-helpers.js';
 import { buildWakeImagePrompt } from './wake-image-prompt.js';
 import { createHash } from 'node:crypto';
@@ -39,6 +40,7 @@ import {
 } from './qq-poke-dispatch.js';
 import { WAKE_PRIORITY, wakePriorityV2, isDirectedWakeReason, isTimerWakeReason, resolvePendingClaimTurn, buildWakeCrossSessionMemoryBlock, buildOwnerProactiveOrAlarmPromptV2, trimOverBudgetWakePromptV2, createWakeSchedulerRuntime, createWakeTriggerAndDigestHelpers } from './wake-scheduler-runtime.js';
 import { ownerWakeGuard } from './owner-contact-turn.js';
+import { isQualityMode, isRelationshipEvidence, relationshipGuide, relationshipTactic } from '../relationship-event-inputs.js';
 
 function resolveWakeTurnPolicy(options) {
   const policy = resolveTurnReadOnlyPolicy(options);
@@ -226,7 +228,7 @@ export function createWakePromptAndScheduler(deps) {
         isSelf: false,
         isDirectToBot: Boolean(quoteTargetIsSelf),
         habitEvidence,
-        sourceMessageId: msg.messageId,
+        sourceMessageId: isQualityMode(cfg) && !isRelationshipEvidence(msg) ? '' : msg.messageId,
         sourceSentAt: extraMeta?.sentAt || receivedAt || msg.time,
         ts: msg.time,
       });
@@ -301,7 +303,9 @@ export function createWakePromptAndScheduler(deps) {
         if (body) lines.push(`- ${who}：${body}`);
       }
       if (lines.length) sections.push(`【前情对话接力（上一段超长上下文已自动归档瘦身，以下是最近 ${lines.length} 条已读对话供承接语境）】\n${truncateText(lines.join('\n'), 2200)}`);
-      if (selfToneSamples.length) sections.push(`【语气与熟络度延续锚点（勿因后台瘦身而突然变谨慎、变礼貌或重新寒暄）】以下是你刚才亲口发过的原话，请直接延续完全一致的熟络口吻与接梗尺度：\n${selfToneSamples.slice(-5).map((t) => `- 「${t}」`).join('\n')}`);
+      if (selfToneSamples.length && isQualityMode(cfg)) {
+        sections.push('【语气衔接】前情只用来接上话题，按本轮对象的相处画像和当下意愿把握亲疏。双方乐意时再接梗，别沿用别人的外号。');
+      } else if (selfToneSamples.length) sections.push(`【语气与熟络度延续锚点（勿因后台瘦身而突然变谨慎、变礼貌或重新寒暄）】以下是你刚才亲口发过的原话，请直接延续完全一致的熟络口吻与接梗尺度：\n${selfToneSamples.slice(-5).map((t) => `- 「${t}」`).join('\n')}`);
     }
     return sections.length ? `${sections.join('\n\n')}\n\n` : '';
   }
@@ -853,9 +857,6 @@ export function createWakePromptAndScheduler(deps) {
         ? `【目标会话】${key}${thinShellActive ? '' : '（本轮为免写工具极速直出回合，收尾请直接单轮输出 <cat-reply> / <cat-silent/> / <lookup/>。必要时可使用本轮已放行的辅助工具，本会话身份已由 CLI 绑定，传 key 并省略 token）'}\n\n`
         : `【目标会话】${key}${thinShellActive ? `（本轮工具 token="${st.agentToken}"）` : `（本轮已锁定发文字写工具，请单轮直出标签响应；调用本轮已放行的辅助工具时传 token="${st.agentToken}"）`}\n\n`)
       : tokenLine) + recallActionHint;
-    const effectiveAffectionGuideLine = (fastTagEnabled && !preSleepEnabled && affectionGuideLine)
-      ? '【好感度姿态(-20~100)】按画像关系分展现亲疏态度；若本轮对方明显暖心投缘(+1~+5)或无礼冒犯(-2~-8)，直接在 `<cat-reply affection="+2" target="对方昵称或QQ号" reason="简短原因">` 属性中附带（平淡日常无需填）。\n\n'
-      : affectionGuideLine;
     const effPreSleepLine = (showSelf || thinShellActive || directText || !useDiet)
       ? preSleepLine
       : (preSleepEnabled
@@ -870,11 +871,9 @@ export function createWakePromptAndScheduler(deps) {
       ? (allowReplyWaitNow ? replyLine : '')
       : (!directText && (!useDiet || allowReplyWaitNow || lastMsgUnfinished) ? replyLine : '');
     const effWakeLine = (useDiet || thinShellActive) ? '' : wakeLine;
-    const effAffectionGuideLine = thinShellActive
-      ? ''
-      : (!useDiet ? effectiveAffectionGuideLine
-        : fastTagEnabled && !preSleepEnabled && affectionGuideLine
-          ? '明显暖心或冒犯时可用 <cat-reply affection="+2" target="对方QQ号" reason="简短原因">，日常不填。\n' : '');
+    const effAffectionGuideLine = relationshipGuide(cfg, affectionGuideLine, {
+      fast: fastTagEnabled && !preSleepEnabled, thinShellActive, useDiet,
+    });
     const deltaSnapshotActive = Boolean(useDiet && cfg.socialV2?.fastPath?.deltaSnapshot !== false && dietCursor);
     const ambientContextBlock = companionLine + scheduleLine + groupStyleLine;
     const ambientContextSig = hashDietTextSig(ambientContextBlock);
@@ -1066,9 +1065,7 @@ export function createWakePromptAndScheduler(deps) {
         isGroup: isGroupSessionKey(key),
         affectionScore: speakerAffection,
       });
-      if (microTactic.line) {
-        resultPrompt += `\n${microTactic.line}`;
-      }
+      resultPrompt += relationshipTactic(providerActive ? null : cfg, microTactic);
       const recentSelfReplies = (Array.isArray(scopedSt.recentMessages) ? scopedSt.recentMessages : [])
         .filter((m) => m && m.isSelf)
         .slice(-5)
@@ -1174,6 +1171,8 @@ export function createWakePromptAndScheduler(deps) {
       return;
     }
     const st = getSocialV2State(key);
+    const originalSeq = groupWakeSeq(key, reason, retry?.triggerSeq || triggerSeqArg);
+    if (withdrawnGroupTrigger(key, st, reason, originalSeq)) return schedulerRuntime.replayPendingWakeReasonsV2(key);
     if (!isTimerWakeReason(reason) && String(reason ?? '').split(':')[0] !== 'poke' && !(Array.isArray(st.unread) && st.unread.length > 0)) {
       rollbackFactCheckAutoCooldown(key, reason);
       log(`[reserved2] 跳过空唤醒 ${key}（${reason}）：当前无未读消息 (unreadCount=0)`);
@@ -1195,6 +1194,7 @@ export function createWakePromptAndScheduler(deps) {
       replyDelivery = hook.replyDelivery;
     }
     const pokeTurn = pokeBatch && await resolveQqPokeAction(deps, pokeBatch, isConversationBusyV2);
+    if (withdrawnGroupTrigger(key, st, reason, originalSeq)) return schedulerRuntime.replayPendingWakeReasonsV2(key);
     if (pokeBatch && !pokeTurn) {
       st.pendingExtExtraPrompt = null;
       return;
@@ -1202,7 +1202,7 @@ export function createWakePromptAndScheduler(deps) {
     if (isConversationBusyV2(key, st)) {
       if (contact?.ordinary) return;
       if (purePokes) return consumeQqPokes(deps, purePokes);
-      queueBusyWakeV2(key, st, reason, scheduledAt);
+      queueBusyWakeV2(key, st, reason, scheduledAt, originalSeq);
       return true;
     }
     const now = Date.now();
@@ -1211,7 +1211,7 @@ export function createWakePromptAndScheduler(deps) {
       if (contact?.ordinary) return;
       if (purePokes) return consumeQqPokes(deps, purePokes);
       if (!st.rateLimitRetryTimer) {
-        const triggerSeq = retry?.triggerSeq ?? (pokeBatch ? triggerSeqArg
+        const triggerSeq = retry?.triggerSeq ?? (pokeBatch || originalSeq ? triggerSeqArg
           : st.unread?.findLast(msg => msg && !msg.isSelf && msg.receivedAt <= scheduledAt)?.seq);
         st.rateLimitRetryTimer = setTimeout(() => {
           st.rateLimitRetryTimer = null;
@@ -1225,7 +1225,7 @@ export function createWakePromptAndScheduler(deps) {
           }).catch((error) => log(`[reserved2] 限频重试唤醒异常 ${key}:`, error?.message ?? error));
         }, waitMs);
         st.rateLimitRetryTimer.unref?.();
-      }
+      } else if (originalSeq) queueBusyWakeV2(key, st, reason, scheduledAt, originalSeq);
       log(`[reserved2] ${isDirectWake ? '直接点名唤醒触发防轰炸上限' : '常规唤醒频率超限（直接 @/引用仍可唤醒）'}，${Math.round(waitMs / 1000)}s 后重试 ${key}（${reason}）`);
       return true;
     }
@@ -1293,6 +1293,7 @@ export function createWakePromptAndScheduler(deps) {
       });
       if (result && (result.ok === false || result.skipped === true)) {
         rollbackDispatch();
+        if (withdrawnGroupTrigger(key, st, reason, originalSeq)) schedulerRuntime.replayPendingWakeReasonsV2(key);
         log(`[reserved2] 唤醒${result.skipped ? '已跳过' : '投递被拒'} ${key}: ${result.error || 'skipped'}`);
       } else if (result && result.queued === true) {
         log(`[reserved2] 唤醒已入队 ${key}（${reason}），等待推理引擎就绪后补投`);

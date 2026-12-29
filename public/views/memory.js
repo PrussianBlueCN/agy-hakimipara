@@ -669,6 +669,7 @@ function renderMemDetailPane(overrideProfile = null, fetchDetail = true, preserv
     const affMilestones = Array.isArray(prof.milestones) ? prof.milestones : [];
     const affLogRowsHtml = affectionLogs.length
       ? affectionLogs.slice(0, 6).map((lg) => {
+        if (lg.quality) return renderMemQualityLogHtml(lg);
         const sign = lg.appliedDelta > 0 ? '+' : '';
         const dampBadge = lg.damped && lg.damperNote ? `<span class="mem-cat-pill apple-badge-emerald">🛡️ ${esc(lg.damperNote)}</span> ` : '';
         return `<div style="font-size:12px;padding:4px 0;border-bottom:0.5px solid rgba(148,163,184,0.18)">`
@@ -683,12 +684,12 @@ function renderMemDetailPane(overrideProfile = null, fetchDetail = true, preserv
       <div class="mem-sub-section" style="border:1px solid ${affStageObj.color}38;background:linear-gradient(135deg,${affStageObj.color}0d,transparent)">
         <div class="mem-card-head" style="flex-wrap:wrap;gap:8px">
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-            <strong>💗 三维好感度与关系态度</strong>
-            <span id="memDetailAffBadge">${renderAffectionBadgeHtml(affScoreVal, Boolean(prof.affinityLocked), true)}</span>
+            <strong>💗 ${Number.isFinite(prof.familiarity) ? '关系画像' : '三维好感度与关系态度'}</strong>
+            <span id="memDetailAffBadge">${renderAffectionBadgeHtml(affScoreVal, Boolean(prof.affinityLocked), true, prof.familiarity)}</span>
             ${affComp ? `<span class="mem-cat-pill apple-badge-violet" title="${esc(affComp.hint || '')}">${affComp.icon || '✨'} ${esc(affComp.label)}</span>` : ''}
             ${prof.isOwnerMerged ? '<span class="mem-cat-pill apple-badge-amber" title="管理员私聊与所有群聊好感度已自动合并同步">👑 私聊/群聊合并</span>' : (prof.isAffectionMerged ? '<span class="mem-cat-pill apple-badge-blue" title="该成员私聊与各群好感度已按账号合并互通">🔗 跨群/私聊互通</span>' : '')}
             ${Number(prof.streakDays) >= 2 ? `<span class="mem-cat-pill apple-badge-orange">🔥 连续 ${Number(prof.streakDays)} 天</span>` : ''}
-            <span class="meta" id="memDetailAffHint">${esc(affComp?.hint || affStageObj.hint)}</span>
+            <span class="meta" id="memDetailAffHint">${esc(affComp?.hint || (Number.isFinite(prof.familiarity) ? '' : affStageObj.hint))}</span>
           </div>
           <div class="row" style="gap:6px;flex-wrap:wrap">
             <label class="meta" style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-weight:600">
@@ -713,7 +714,7 @@ function renderMemDetailPane(overrideProfile = null, fetchDetail = true, preserv
         ${affImprint ? `<div class="row" style="gap:8px;align-items:center;margin-top:6px;flex-wrap:wrap"><span class="mem-cat-pill apple-badge-pink">🫧 情绪烙印：${esc(affImprint.label)}（强度 ${Math.round((Number(affImprint.strength) || 0) * 100)}%）</span><button type="button" class="small" id="memClearImprintBtn">🧹 清除烙印</button></div>` : ''}
         ${affMilestoneHtml}
         <details style="margin-top:8px">
-          <summary class="meta" style="cursor:pointer">查看最近好感度变动与阻尼记录 (${affectionLogs.length})</summary>
+          <summary class="meta" style="cursor:pointer">查看最近关系记录 (${Math.min(6, affectionLogs.length)})</summary>
           <div style="margin-top:6px">${affLogRowsHtml}</div>
         </details>
       </div>`;
@@ -890,7 +891,7 @@ function renderMemDetailPane(overrideProfile = null, fetchDetail = true, preserv
             ${prof.isFriend ? `<span class="mem-friend-badge">${platformLabel} 好友</span>` : ''}
             <span class="mem-detail-uid">${showOrigNick ? `${platformLabel} 昵称: ${esc(origNick)} · ` : ''}${esc(uidDisplay)} · ${esc(scopeLabel)}</span>
           </div>
-          <div class="meta">累计 ${prof.msgCount || 0} 消息 · 互动 ${prof.interactionCount || 0} 次 · ${renderAffectionBadgeHtml(prof.affinity, Boolean(prof.affinityLocked), true)} · 最近活跃 ${formatMemTime(prof.lastSeenAt)}</div>
+          <div class="meta">累计 ${prof.msgCount || 0} 消息 · 互动 ${prof.interactionCount || 0} 次 · ${renderAffectionBadgeHtml(prof.affinity, Boolean(prof.affinityLocked), true, prof.familiarity)} · 最近活跃 ${formatMemTime(prof.lastSeenAt)}</div>
         </div>
       </div>
       <div class="row" style="gap:6px">
@@ -1244,8 +1245,10 @@ function renderMemDetailPane(overrideProfile = null, fetchDetail = true, preserv
       const badgeEl = document.getElementById('memDetailAffBadge');
       const hintEl = document.getElementById('memDetailAffHint');
       const fillEl = document.getElementById('memDetailAffBarFill');
-      if (badgeEl) badgeEl.innerHTML = renderAffectionBadgeHtml(num, Boolean(affLk?.checked), true);
-      if (hintEl) hintEl.textContent = stObj.hint;
+      if (badgeEl) badgeEl.innerHTML = renderAffectionBadgeHtml(num, Boolean(affLk?.checked), true, prof.familiarity);
+      if (hintEl) hintEl.textContent = Number.isFinite(prof.familiarity)
+        ? (num === Number(prof.affinity) ? prof.compositeProfile?.hint || '' : '保存后更新关系态度')
+        : stObj.hint;
       if (fillEl) {
         fillEl.style.width = `${computeAffBarPctUi(num)}%`;
         fillEl.style.background = stObj.color;
@@ -1282,7 +1285,8 @@ function renderMemDetailPane(overrideProfile = null, fetchDetail = true, preserv
           reason: note || '画像页手动调整好感',
         });
         if (r?.ok) {
-          showConsoleToast(`💗 已更新好感度为 ${r.afterScore}（信任 ${r.trust ?? trustVal} / 亲密 ${r.intimacy ?? intimacyVal}）【${r.stage?.label || ''}】${r.locked ? ' 🔒已锁定' : ''}`);
+          const stage = Number.isFinite(prof.familiarity) ? '' : `【${r.stage?.label || ''}】`;
+          showConsoleToast(`💗 已更新好感度为 ${r.afterScore}（信任 ${r.trust ?? trustVal} / 亲密 ${r.intimacy ?? intimacyVal}）${stage}${r.locked ? ' 🔒已锁定' : ''}`);
           reloadMember();
         } else {
           showConsoleToast('❌ ' + (r?.error || '保存好感度失败'));
@@ -1323,7 +1327,9 @@ function renderMemDetailPane(overrideProfile = null, fetchDetail = true, preserv
         if (r?.ok && r.result) {
           const sign = (r.result.appliedDelta || 0) > 0 ? '+' : '';
           const dampTip = r.result.damped && r.result.damperNote ? `（${r.result.damperNote}）` : '';
-          showConsoleToast(`✨ AI 评估完成：${r.result.beforeScore} → ${r.result.afterScore} (${sign}${r.result.appliedDelta || 0})${dampTip} · ${r.evaluation?.reason || ''}`);
+          showConsoleToast(r.result.quality
+            ? `${formatMemQualityEvent(r.result.quality)} · ${formatMemQualityChanges(r.result.quality)}`
+            : `✨ AI 评估完成：${r.result.beforeScore} → ${r.result.afterScore} (${sign}${r.result.appliedDelta || 0})${dampTip} · ${r.evaluation?.reason || ''}`);
           reloadMember();
         } else {
           showConsoleToast('⚠️ ' + (r?.error || '评估未完成'));
@@ -1584,7 +1590,7 @@ function renderMemMemberList({ skipDetailRender = false } = {}) {
   const nextSig = visible.map((p) => {
     const key = profileKey(p);
     const tagStr = p.tags?.length ? p.tags.slice(0, 3).join(',') : '';
-    return `${key}:${memAvatarUid(p.userId, p)}:${memScopeLabel(p)}:${p._mergedScopeLabel || ''}:${p.groupName || ''}:${memDisplayTitle(p)}:${p.msgCount || 0}:${p.affinity ?? ''}:${p.affinityLocked ? 1 : 0}:${p.factCount || 0}:${p.remark || ''}:${p.isFriend ? 1 : 0}:${p.hasDm ? 1 : 0}:${p.isOwnerMerged ? 1 : 0}:${p.isAffectionMerged ? 1 : 0}:${tagStr}:${(p.summary || '').slice(0, 24)}:${(p.dmSummary || '').slice(0, 24)}`;
+    return `${key}:${memAvatarUid(p.userId, p)}:${memScopeLabel(p)}:${p._mergedScopeLabel || ''}:${p.groupName || ''}:${memDisplayTitle(p)}:${p.msgCount || 0}:${p.affinity ?? ''}:${p.familiarity ?? ''}:${p.affinityLocked ? 1 : 0}:${p.factCount || 0}:${p.remark || ''}:${p.isFriend ? 1 : 0}:${p.hasDm ? 1 : 0}:${p.isOwnerMerged ? 1 : 0}:${p.isAffectionMerged ? 1 : 0}:${tagStr}:${(p.summary || '').slice(0, 24)}:${(p.dmSummary || '').slice(0, 24)}`;
   }).join('|');
   if (profList.__memRenderedSig === nextSig && profList.children && profList.children.length === visible.length) {
     profList.querySelectorAll('[data-mem-select]').forEach((itemBtn) => {
@@ -1619,7 +1625,7 @@ function renderMemMemberList({ skipDetailRender = false } = {}) {
           <span class="mem-member-msgcnt">${p.msgCount || 0} 条</span>
         </div>
         <div class="mem-member-badges" style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;margin-top:4px">
-          ${renderAffectionBadgeHtml(p.affinity, Boolean(p.affinityLocked), true)}
+          ${renderAffectionBadgeHtml(p.affinity, Boolean(p.affinityLocked), true, p.familiarity)}
           ${p.isOwnerMerged ? '<span class="mem-cat-pill apple-badge-amber">👑 互通</span>' : (p.isAffectionMerged ? '<span class="mem-cat-pill apple-badge-blue">🔗 互通</span>' : '')}
           ${p.remark ? '<span class="mem-remark-badge">备注</span>' : ''}
           ${p.isFriend && !p.remark ? '<span class="mem-friend-badge">好友</span>' : ''}
@@ -1847,6 +1853,33 @@ async function refreshSqliteMemoryOverview({ skipDetailRender = false, force = f
   return task;
 }
 
+function syncMemAffectionMode(config, refill = false) {
+  const panel = document.getElementById('memAffModePanel');
+  const mode = config?.relationshipMode;
+  if (panel) panel.hidden = mode !== 'legacy' && mode !== 'quality';
+  const quality = mode === 'quality';
+  if (panel && !panel.hidden) {
+    document.getElementById('memAffModeLabel').textContent = quality ? '按相处质量评分' : '按原有规则评分';
+    document.getElementById('memAffModeSwitch').textContent = quality ? '切回原有规则' : '改用相处质量';
+    document.getElementById('memAffModeHelp').textContent = quality
+      ? '聊天次数只影响熟悉度。好感看相处感受，信任看守约与边界，亲密看共同经历。闲聊升温和未联系衰减已暂停。'
+      : '发言和互动可自动增加好感。改用相处质量后，聊天频率只影响熟悉度，已有分数和锁定状态保留。';
+  }
+  const legacyOnly = {
+    affCfgWarmupCap: config?.passiveWarmupCap ?? 24, affCfgDecayEnabled: config?.decayEnabled !== false,
+    affCfgDecayGraceDays: config?.decayGraceDays ?? 7, affCfgDecayDailyRate: config?.decayDailyRate ?? 0.35, affCfgDecayFloor: config?.decayFloor ?? 20,
+  };
+  for (const [id, value] of Object.entries(legacyOnly)) {
+    const field = document.getElementById(id);
+    if (!field) continue;
+    if (refill || field.disabled !== quality) {
+      if (id === 'affCfgDecayEnabled') field.checked = Boolean(value);
+      else field.value = String(value);
+    }
+    field.disabled = quality;
+  }
+}
+
 async function loadMemAffectionTab({ fillConfig = false } = {}) {
   const wrap = document.getElementById('affTableWrap');
   if (!wrap) return;
@@ -1861,6 +1894,8 @@ async function loadMemAffectionTab({ fillConfig = false } = {}) {
     const r = await api('/api/memory-v2/affection' + (qs.toString() ? `?${qs.toString()}` : ''));
     if (seq !== memAffReqSeq || !r?.ok) return;
     memUiState.affData = r;
+    syncMemAffectionMode(r.config, fillConfig || !memAffConfigLoaded);
+    const qualityMode = r.config?.relationshipMode === 'quality';
 
     // 好感度响应可能已按组、阶段或搜索词过滤，仍保留总览中的范围。
     const scopes = collectMemScopes(memUiState.overview, r);
@@ -1880,15 +1915,10 @@ async function loadMemAffectionTab({ fillConfig = false } = {}) {
       setChk('affCfgMergeAllUsers', ac.mergeAllUserAffection !== false);
       setChk('affCfgMoodLink', ac.moodLinkEnabled !== false);
       setChk('affCfgAntiSpam', ac.antiSpamDiminish !== false);
-      setChk('affCfgDecayEnabled', ac.decayEnabled !== false);
       setVal('affCfgHighThreshold', ac.highDamperThreshold ?? 40);
       setVal('affCfgHighMultiplier', ac.highDamperMultiplier ?? 0.5);
       setVal('affCfgSpiralLimit', ac.negativeSpiralLimit ?? 2);
       setVal('affCfgDailyMaxDrop', ac.dailyMaxDrop ?? 12);
-      setVal('affCfgWarmupCap', ac.passiveWarmupCap ?? 24);
-      setVal('affCfgDecayGraceDays', ac.decayGraceDays ?? 7);
-      setVal('affCfgDecayDailyRate', ac.decayDailyRate ?? 0.35);
-      setVal('affCfgDecayFloor', ac.decayFloor ?? 20);
       memAffConfigLoaded = true;
     }
 
@@ -1899,8 +1929,12 @@ async function loadMemAffectionTab({ fillConfig = false } = {}) {
       const allActive = !memUiState.affStageFilter && !memUiState.affLockedOnly;
       const pills = [
         `<button type="button" class="mem-filter-pill${allActive ? ' is-active' : ''}" data-aff-stage="">全部 (${sc.total || 0})</button>`,
-        ...AFF_UI_STAGES.map((st) => {
+        ...AFF_UI_STAGES.map((st, i) => {
           const isAct = memUiState.affStageFilter === st.key && !memUiState.affLockedOnly;
+          if (qualityMode) {
+            const range = ['-20 至 -0.1', '0 至 19.9', '20 至 39.9', '40 至 59.9', '60 至 79.9', '80 至 100'][i];
+            return `<button type="button" class="mem-filter-pill${isAct ? ' is-active' : ''}" data-aff-stage="${st.key}" title="按好感分筛选">${st.icon} ${range} (${sc[st.key] || 0})</button>`;
+          }
           return `<button type="button" class="mem-filter-pill${isAct ? ' is-active' : ''}" data-aff-stage="${st.key}" title="${esc(st.range)}：${esc(st.hint)}">${st.icon} ${esc(st.label)} (${sc[st.key] || 0})</button>`;
         }),
         `<button type="button" class="mem-filter-pill${memUiState.affLockedOnly ? ' is-active' : ''}" data-aff-locked="1">🔒 已锁定 (${sc.locked || 0})</button>`,
@@ -1953,7 +1987,7 @@ async function loadMemAffectionTab({ fillConfig = false } = {}) {
             </div>
           </td>
           <td style="min-width:135px" data-aff-cell-badge>
-            <div>${renderAffectionBadgeHtml(score, Boolean(p.affinityLocked), true)}</div>
+            <div>${renderAffectionBadgeHtml(score, Boolean(p.affinityLocked), true, p.familiarity)}</div>
             <div class="meta" style="margin-top:3px">${comp ? `${comp.icon || ''} ${esc(comp.label)} · ` : ''}信任 ${trustScore} · 亲密 ${intimacyScore}</div>
           </td>
           <td style="min-width:265px">
@@ -1982,12 +2016,12 @@ async function loadMemAffectionTab({ fillConfig = false } = {}) {
           </td>
         </tr>`;
       }).join('');
-      const nextTableHtml = `<table class="table"><thead><tr><th>成员 / 作用域</th><th>三维关系画像</th><th>好感 / 信任 / 亲密调整</th><th>备注</th><th>锁定与操作</th></tr></thead><tbody>${rowsHtml}</tbody></table>`;
+      const nextTableHtml = `<table class="table"><thead><tr><th>成员 / 作用域</th><th>${qualityMode ? '关系画像' : '三维关系画像'}</th><th>好感 / 信任 / 亲密调整</th><th>备注</th><th>锁定与操作</th></tr></thead><tbody>${rowsHtml}</tbody></table>`;
       if (patchHtmlIfChanged(wrap, nextTableHtml)) {
         bindAvatarFallbacks(wrap);
         if (typeof upgradeLgGlassSliders === 'function') upgradeLgGlassSliders(wrap);
 
-        wrap.querySelectorAll('tr[data-aff-uid]').forEach((tr) => {
+        wrap.querySelectorAll('tr[data-aff-uid]').forEach((tr, idx) => {
         const gid = tr.dataset.affGid;
         const uid = tr.dataset.affUid;
         const nick = tr.dataset.affNick;
@@ -2006,7 +2040,7 @@ async function loadMemAffectionTab({ fillConfig = false } = {}) {
           const lockedNow = lockBtn?.dataset.locked === '1';
           if (badgeCell) {
             const firstDiv = badgeCell.querySelector('div');
-            if (firstDiv) firstDiv.innerHTML = renderAffectionBadgeHtml(s, lockedNow, true);
+            if (firstDiv) firstDiv.innerHTML = renderAffectionBadgeHtml(s, lockedNow, true, profs[idx]?.familiarity);
           }
           if (barEl) {
             barEl.style.width = `${computeAffBarPctUi(s)}%`;
@@ -2056,7 +2090,8 @@ async function loadMemAffectionTab({ fillConfig = false } = {}) {
               reason: noteVal || '好感度表格手动改分',
             });
             if (resp?.ok) {
-              showConsoleToast(`💗 已保存「${nick}」好感度：${resp.afterScore}【${resp.stage?.label || ''}】`);
+              const stage = qualityMode ? '' : `【${resp.stage?.label || ''}】`;
+              showConsoleToast(`💗 已保存「${nick}」的好感度 ${resp.afterScore}${stage}`);
               await loadMemAffectionTab();
               void refreshSqliteMemoryOverview();
             } else {
@@ -2076,7 +2111,9 @@ async function loadMemAffectionTab({ fillConfig = false } = {}) {
             if (resp?.ok && resp.result) {
               const sign = (resp.result.appliedDelta || 0) > 0 ? '+' : '';
               const damp = resp.result.damped && resp.result.damperNote ? ` [${resp.result.damperNote}]` : '';
-              showConsoleToast(`✨ ${nick}: ${resp.result.beforeScore} → ${resp.result.afterScore} (${sign}${resp.result.appliedDelta || 0})${damp} · ${resp.evaluation?.reason || ''}`);
+              showConsoleToast(resp.result.quality
+                ? `${formatMemQualityEvent(resp.result.quality)} · ${formatMemQualityChanges(resp.result.quality)}`
+                : `✨ ${nick}: ${resp.result.beforeScore} → ${resp.result.afterScore} (${sign}${resp.result.appliedDelta || 0})${damp} · ${resp.evaluation?.reason || ''}`);
               await loadMemAffectionTab();
               void refreshSqliteMemoryOverview();
             } else {
@@ -2109,6 +2146,7 @@ async function loadMemAffectionTab({ fillConfig = false } = {}) {
     if (logsBox) {
       patchHtmlIfChanged(logsBox, logs.length
         ? logs.map((lg) => {
+          if (lg.quality) return renderMemQualityLogHtml(lg, true);
           const sign = lg.appliedDelta > 0 ? '+' : '';
           const rawDiff = lg.damped ? ` <span class="meta">（原始 ${lg.rawDelta > 0 ? '+' : ''}${lg.rawDelta}）</span>` : '';
           const dampPill = lg.damped && lg.damperNote

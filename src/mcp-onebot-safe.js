@@ -16,6 +16,7 @@ import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
+import { isQualityMode, RELATIONSHIP_KINDS } from './relationship-event-inputs.js';
 // 出站文本的敏感信息拦截**统一由桥接负责**（bridge.js 的 auditAndSend / 各发送端点的
 // SENSITIVE_RE 校验）：所有 QQ 发送都经由桥接 HTTP API，因此 MCP 侧不再重复实现一遍。
 // 这里 import 只用于「出站审计口径一致」的说明，不在 MCP 内做拦截——
@@ -154,6 +155,8 @@ const {
   onebot,
 } = mcpRuntimeHttp;
 const cfg = getConfig();
+const qualityMode = isQualityMode(cfg);
+const relationshipKindField = z.enum(RELATIONSHIP_KINDS).optional().describe('相处质量模式计分时填本人明确事件，日常和玩笑不计分');
 
 // 与 bridge.allowed 保持一致：支持 blacklist 模式，whitelist 模式下 allow 为空时按 allowAllWhenEmpty 放行
 function isAllowed(allowList, denyList, id, allowAllWhenEmpty, accessMode = 'whitelist') {
@@ -1139,9 +1142,10 @@ server.tool(
     gapMode: z.enum(['auto', 'fixed', 'byLength']).optional().describe('auto=桥接随机；fixed=固定间隔；byLength=按字数计算'),
     gapMs: z.number().optional().describe('fixed 模式下的统一间隔（毫秒）'),
     gaps: z.array(z.number()).optional().describe('fixed 模式下逐条间隔（长度=条数-1）'),
-    affectionDelta: z.number().min(-10).max(10).optional().describe('可选：根据本轮互动质量对目标发言人动态加减好感度（-8~+6，普通日常不传或填0；暖心投缘+1~+5；熟人善意斗嘴0~-1；冒犯惹厌/骚扰-2~-8；后端自带高好感阻尼防崩）'),
-    affectionTrustDelta: z.number().min(-10).max(10).optional().describe('可选：信任度变动（护短撑腰/靠谱守信/真心倾诉 +0.5~+3；背刺爽约/欺骗 -2~-5；不传时随正向好感平滑联动）'),
-    affectionIntimacyDelta: z.number().min(-10).max(10).optional().describe('可选：亲密度变动（深度交心/专属默契 +0.5~+3；冷漠划清界限 -1~-4；不传时随正向好感平滑联动）'),
+    affectionEvent: relationshipKindField,
+    affectionDelta: z.number().min(-10).max(10).optional().describe(qualityMode ? '只评明确善意或伤害，拿不准或玩笑不计分，群里需明确本轮目标' : '可选：根据本轮互动质量对目标发言人动态加减好感度（-8~+6，普通日常不传或填0；暖心投缘+1~+5；熟人善意斗嘴0~-1；冒犯惹厌/骚扰-2~-8；后端自带高好感阻尼防崩）'),
+    affectionTrustDelta: z.number().min(-10).max(10).optional().describe(qualityMode ? '守约才加信任，失约才减，无联动' : '可选：信任度变动（护短撑腰/靠谱守信/真心倾诉 +0.5~+3；背刺爽约/欺骗 -2~-5；不传时随正向好感平滑联动）'),
+    affectionIntimacyDelta: z.number().min(-10).max(10).optional().describe(qualityMode ? '共同经历才加亲密，伤害破坏边界才减，无联动' : '可选：亲密度变动（深度交心/专属默契 +0.5~+3；冷漠划清界限 -1~-4；不传时随正向好感平滑联动）'),
     affectionReason: z.string().max(100).optional().describe('可选：好感度变动简短原因（如“老大护短安慰”“熟人互损斗嘴”“故意挑衅”）'),
     affectionTarget: z.string().max(48).optional().describe('群聊强烈推荐必传：指定本次加减好感的目标群友昵称或 QQ 号，严防多人插话时加错对象（私聊自动识别）'),
     affectionFriendlyBanter: z.boolean().optional().describe('可选：若属于熟人之间善意玩梗/傲娇斗嘴设为 true，触发熟人斗嘴免伤保护'),
@@ -1149,7 +1153,7 @@ server.tool(
     affectionEmotionLabel: z.string().max(40).optional().describe('可选：短时情绪烙印描述（如“因为被贴心记挂而心情变暖”）'),
     affectionMilestone: z.string().max(60).optional().describe('可选：若本轮达成了显著关系里程碑事件，记录简短一句话'),
   },
-  async ({ key, token, messages, throughSeq, stickerId, kaomoji, replyToMessageId, atUserId, gapMode, gapMs, gaps, affectionDelta, affectionTrustDelta, affectionIntimacyDelta, affectionReason, affectionTarget, affectionFriendlyBanter, affectionEmotionTag, affectionEmotionLabel, affectionMilestone }) => {
+  async ({ key, token, messages, throughSeq, stickerId, kaomoji, replyToMessageId, atUserId, gapMode, gapMs, gaps, affectionEvent, affectionDelta, affectionTrustDelta, affectionIntimacyDelta, affectionReason, affectionTarget, affectionFriendlyBanter, affectionEmotionTag, affectionEmotionLabel, affectionMilestone }) => {
     try {
       let finalMessages = messages;
       if (typeof finalMessages === 'string') {
@@ -1184,6 +1188,7 @@ server.tool(
           gapMode,
           gapMs,
           gaps,
+          ...(affectionEvent ? { affectionEvent } : {}),
           ...(affectionDelta !== undefined ? { affectionDelta } : {}),
           ...(affectionTrustDelta !== undefined ? { affectionTrustDelta } : {}),
           ...(affectionIntimacyDelta !== undefined ? { affectionIntimacyDelta } : {}),
@@ -1211,22 +1216,24 @@ server.tool(
     key: z.string().describe('会话 key，格式 qq:group:群号、qq:private:QQ号 或 wechat:group:ID（原样透传唤醒消息里的会话 key）'),
     token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
     delta: z.number().min(-10).max(10).describe('好感度变动值（推荐 -8 ~ +6，支持 0.5 步进）'),
-    trustDelta: z.number().min(-10).max(10).optional().describe('可选：信任度变动（-5 ~ +5；护短守信/靠谱倾诉可传 +0.5~+3，不传时按好感变化自动联动）'),
-    intimacyDelta: z.number().min(-10).max(10).optional().describe('可选：亲密度变动（-5 ~ +5；不传时按好感变化自动联动）'),
-    reason: z.string().min(1).max(100).describe('好感度变动简短原因（如“真诚帮忙解答”“无礼刷屏挑衅”“熟人玩梗斗嘴”）'),
+    eventKind: relationshipKindField,
+    trustDelta: z.number().min(-10).max(10).optional().describe(qualityMode ? '守约才加信任，失约才减，无联动' : '可选：信任度变动（-5 ~ +5；护短守信/靠谱倾诉可传 +0.5~+3，不传时按好感变化自动联动）'),
+    intimacyDelta: z.number().min(-10).max(10).optional().describe(qualityMode ? '共同经历才加亲密，伤害破坏边界才减，无联动' : '可选：亲密度变动（-5 ~ +5；不传时按好感变化自动联动）'),
+    reason: z.string().min(1).max(100).describe(qualityMode ? '只填写事件类别，不抄原话' : '好感度变动简短原因（如“真诚帮忙解答”“无礼刷屏挑衅”“熟人玩梗斗嘴”）'),
     target: z.string().max(48).optional().describe('群聊强烈推荐必传：目标群友昵称或 QQ 号，防止多人发言时加错对象（私聊无需传）'),
     isFriendlyBanter: z.boolean().optional().describe('是否为熟人之间的善意玩梗/日常斗嘴（true 时触发斗嘴免伤保护）'),
     emotionTag: z.string().max(32).optional().describe('可选：情绪烙印标签'),
     emotionLabel: z.string().max(40).optional().describe('可选：短时情绪烙印描述'),
     milestone: z.string().max(60).optional().describe('可选：关系里程碑事件简述'),
   },
-  async ({ key, token, delta, trustDelta, intimacyDelta, reason, target, isFriendlyBanter, emotionTag, emotionLabel, milestone }) => {
+  async ({ key, token, delta, eventKind, trustDelta, intimacyDelta, reason, target, isFriendlyBanter, emotionTag, emotionLabel, milestone }) => {
     try {
       const data = await agentApi('/api/socialV2/affection-adjust', {
         method: 'POST',
         body: JSON.stringify({
           key,
           delta,
+          ...(eventKind ? { eventKind } : {}),
           ...(trustDelta !== undefined ? { trustDelta } : {}),
           ...(intimacyDelta !== undefined ? { intimacyDelta } : {}),
           reason: String(reason || '').trim(),

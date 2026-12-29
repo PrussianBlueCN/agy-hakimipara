@@ -28,6 +28,7 @@ import { buildAssistantStickerRecord, prepareOutboundV2Messages, raceAutoVoiceWi
  */
 import path from 'node:path';
 import { normalizeAffectionConfig } from '../affection-system.js';
+import { isQualityMode, qualityEventFields, qualityTurnAllowed, qualityTurnTarget } from '../relationship-event-inputs.js';
 import { syncLiveFfmpegPathFromDisk } from '../voice-core.js';
 import { normalizeTrpgConfig } from '../trpg-dice.js';
 import { normalizeTabletopConfig } from '../tabletop-games.js';
@@ -2053,11 +2054,18 @@ export function createSocialV2WakeAndWaitRoutes(ctx) {
         return true;
       }
       const st = ctx.getSocialV2State(key);
-      const tgt = resolveAffectionTargetFromSession(st, key, {
-        target: body?.target,
-        prevReadThroughSeq: Number.isSafeInteger(st.lastReadThroughSeq) ? st.lastReadThroughSeq : 0,
-        reasonText: [body?.reason, body?.emotionLabel, body?.milestone].filter(Boolean).join(' '),
-      });
+      const quality = isQualityMode(ctx.cfg);
+      const tgt = quality
+        ? qualityTurnAllowed(ctx.cfg) && qualityTurnTarget(st, key, ctx.readThroughSeqV2?.(st), body?.target)
+        : resolveAffectionTargetFromSession(st, key, {
+          target: body?.target,
+          prevReadThroughSeq: Number.isSafeInteger(st.lastReadThroughSeq) ? st.lastReadThroughSeq : 0,
+          reasonText: [body?.reason, body?.emotionLabel, body?.milestone].filter(Boolean).join(' '),
+        });
+      if (quality && !tgt) {
+        sendJson({ ok: true, skipped: true, appliedDelta: 0, reason: '本轮未开放评分或无法唯一确认发言人与消息，未计分' });
+        return true;
+      }
       if (!tgt.userId && !tgt.nickname) {
         const errMsg = tgt.ambiguous
           ? `当前群聊近期有多位成员发言（${(tgt.candidateNames || []).join('、')}），请传入 target（对方昵称或 QQ 号）以防好感度加错对象`
@@ -2077,6 +2085,7 @@ export function createSocialV2WakeAndWaitRoutes(ctx) {
         milestone: String(body?.milestone || '').trim().slice(0, 60),
         reason: String(body?.reason || '对话互动好感调整').slice(0, 100),
         isFriendlyBanter: Boolean(body?.isFriendlyBanter),
+        ...(quality ? qualityEventFields(body?.eventKind, tgt.eventId) : {}),
         source: 'llm_tool',
       });
       if (!resAff) {

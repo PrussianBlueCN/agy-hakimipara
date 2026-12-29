@@ -16,12 +16,57 @@ function computeAffBarPctUi(rawScore) {
   const s = Math.min(100, Math.max(-20, Number(rawScore) || 0));
   return Math.min(100, Math.max(0, Math.round(((s + 20) / 120) * 1000) / 10));
 }
-function renderAffectionBadgeHtml(rawScore, locked = false, showScore = true) {
+function renderAffectionBadgeHtml(rawScore, locked = false, showScore = true, familiarity) {
   const s = Math.min(100, Math.max(-20, Math.round((Number(rawScore) || 0) * 10) / 10));
   const st = resolveAffectionStageUi(s);
   const lockStr = locked ? ' 🔒' : '';
   const scoreStr = showScore ? ` ${s}` : '';
-  return `<span style="display:inline-flex;align-items:center;gap:3px;padding:1px 8px;border-radius:999px;font-size:11.5px;font-weight:600;white-space:nowrap;flex-shrink:0;line-height:1.35;background:${st.color}20;color:${st.color};border:1px solid ${st.color}48">${st.icon} ${esc(st.label)}${esc(scoreStr)}${lockStr}</span>`;
+  const quality = Number.isFinite(familiarity);
+  const familiar = quality
+    ? ` <span class="mem-cat-pill" title="按有效互动累计，独立于好感">熟悉度 ${Math.min(100, Math.max(0, Math.round(familiarity * 10) / 10))}</span>`
+    : '';
+  return `<span style="display:inline-flex;align-items:center;gap:3px;padding:1px 8px;border-radius:999px;font-size:11.5px;font-weight:600;white-space:nowrap;flex-shrink:0;line-height:1.35;background:${st.color}20;color:${st.color};border:1px solid ${st.color}48">${st.icon} ${quality ? '好感' : esc(st.label)}${esc(scoreStr)}${lockStr}</span>${familiar}`;
+}
+
+const MEM_RELATIONSHIP_KINDS = new Map(Object.entries({
+  activity: '日常互动', manual: '手动调整', lock: '锁定', unlock: '解除锁定',
+  kindness: '善意', support: '帮助与支持', respect: '尊重边界', hurt: '冒犯',
+  escalation: '冲突升级', apology: '道歉', kept_promise: '守约', broken_promise: '失约',
+  shared_experience: '共同经历', banter: '玩笑', ambiguous: '含义不明', neutral: '普通交流',
+}));
+function formatMemQualityEvent(quality) {
+  const kind = MEM_RELATIONSHIP_KINDS.get(quality?.kind) || '关系事件';
+  const status = quality?.status === 'applied' ? '已记录' : quality?.status === 'limited' ? '已限幅'
+    : quality?.status === 'skipped' ? '未计分' : '';
+  return [kind, status].filter(Boolean).join(' · ');
+}
+function formatMemQualityChanges(quality) {
+  const changes = [];
+  const unchanged = [];
+  for (const [field, label] of [['affinity', '好感'], ['familiarity', '熟悉度'], ['trust', '信任'], ['intimacy', '亲密']]) {
+    const before = quality?.before?.[field];
+    const after = quality?.after?.[field];
+    if (!Number.isFinite(before) || !Number.isFinite(after)) continue;
+    const requested = quality?.requested?.[field];
+    const adjusted = Number.isFinite(requested) && requested !== Math.round((after - before) * 10) / 10;
+    const note = adjusted ? `（原评 ${requested > 0 ? '+' : ''}${requested}）` : '';
+    if (before === after) unchanged.push(`${label} ${after}${note}`);
+    else changes.push(`${label} ${before} → ${after}${note}`);
+  }
+  return [...changes, ...unchanged].join(' · ');
+}
+// 只展示质量事件的结构化字段，旧流水的自由文本不作为新流水的兜底。
+function renderMemQualityLogHtml(lg, showName = false) {
+  const q = lg.quality;
+  const name = showName ? `<b>${esc(lg.nickname || lg.userId)}</b> · ` : '';
+  const scope = formatMemScopeOption(normalizeMemGroupId(lg.groupId || lg.scope));
+  const reasons = Array.isArray(q?.reasons) ? q.reasons.filter((s) => typeof s === 'string' && s.trim()) : [];
+  const note = [formatMemTime(lg.createdAt), scope, ...new Set(reasons)].filter(Boolean).join(' · ');
+  return `<div class="mem-event-row"><div style="flex:1;min-width:0">
+    <div>${name}<strong>${esc(formatMemQualityEvent(q))}</strong></div>
+    <div>${esc(formatMemQualityChanges(q))}</div>
+    <div class="meta">${esc(note)}</div>
+  </div></div>`;
 }
 // 白名单使用会话键，画像与好感度接口使用 group_id。只接受已知键格式。
 function normalizeMemGroupId(value) {

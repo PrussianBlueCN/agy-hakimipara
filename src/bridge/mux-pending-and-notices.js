@@ -4,6 +4,8 @@
  */
 import { finishReplyTurn } from '../reply-completion.js';
 import { cancelRecalledMessage } from './message-intake.js';
+import { retractCatchReplyParticipant } from './wake-scheduler-helpers.js';
+import { retractGroupTrigger } from './qq-wake-recall.js';
 import crypto from 'node:crypto';
 import { createMuxQueue } from '../mux-queue.js';
 import { createTurnCollector } from '../turn-collector.js';
@@ -323,9 +325,16 @@ export function createMuxPendingAndNoticeHelpers({
     const st = getSocialV2().conversations.get(canonical);
     if (!st) return false;
 
+    if (type === 'group_recall' && channel === 'qq' && groupId != null) {
+      retractCatchReplyParticipant(st, messageId);
+    }
     const originals = [...(st.recentMessages || []), ...(st.unread || [])]
       .filter((m) => m && String(m.messageId ?? '') === messageId);
-    if (!originals.length) return false;
+    if (!originals.length) {
+      // Busy groups can evict both copies of a row before the timer fires.
+      return type === 'group_recall' && channel === 'qq' && groupId != null
+        && retractGroupTrigger(canonical, st, messageId, originals);
+    }
     for (const original of originals) cancelRecalledMessage(original);
 
     const placeholder = (m) => ({
@@ -352,6 +361,9 @@ export function createMuxPendingAndNoticeHelpers({
     }
     for (const m of originals) {
       for (const fid of m.forwardIds || []) seenForwardIds.get(canonical)?.delete(String(fid));
+    }
+    if (type === 'group_recall' && channel === 'qq' && groupId != null) {
+      retractGroupTrigger(canonical, st, messageId, originals);
     }
     saveSocialV2State({ key: canonical });
     log(`已处理撤回：${canonical} messageId=${messageId}`);

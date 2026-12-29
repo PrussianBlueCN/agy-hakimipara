@@ -217,6 +217,15 @@ function checkReceipt(result) {
   for (const field of ['model', 'resolution']) assert.equal(Object.hasOwn(result, field), false, field);
 }
 
+async function requestAnotherDrawing(f) {
+  const before = [f.calls.length, f.flowCalls.length, f.images.length, f.texts.length, f.used()];
+  assert.equal((await f.invoke()).requestStatus, 'delivered');
+  assert.deepEqual([f.calls.length, f.flowCalls.length, f.images.length, f.texts.length, f.used()], before);
+  const first = f.state.unread[0] || f.state.recentMessages[0];
+  f.state.unread = [{ ...first, messageId: '45' }];
+  return f.invoke({ requestMessageId: 45, replyToMessageId: 45 });
+}
+
 const reverseRequest = '用 GPT 画只猫，不行就用 NB3，4:3';
 const flowImage = { ok: true, image, model: 'nb3', resolution: '1K', width: 1152, height: 864 };
 
@@ -287,7 +296,7 @@ test('明确指定 GPT 优先、NB3 兜底，启动失败后带原图和画幅�
   assert.equal(fs.existsSync(sent.file), false);
   assert.deepEqual(f.texts, [{ k: group, lines: [caption] }]);
   assert.deepEqual([f.used(), f.groupFull()], [1, true]);
-  const blocked = await f.invoke();
+  const blocked = await requestAnotherDrawing(f);
   assert.equal(blocked.code, 'group_member_daily_limit');
   assert.deepEqual(f.trace, ['codex', 'flow', 'image', 'caption']);
 });
@@ -426,7 +435,7 @@ for (const [key, original, shape] of [
     assert.deepEqual(f.texts, [{ k: key, lines: [caption] }]);
     assert.equal(f.used(), 1);
     assert.equal(f.groupFull(), key === group);
-    const blocked = await f.invoke();
+    const blocked = await requestAnotherDrawing(f);
     assert.deepEqual([blocked.ok, blocked.status, f.calls.length], [false, 429, 1]);
     if (key === group) assert.equal(blocked.code, 'group_member_daily_limit');
   });

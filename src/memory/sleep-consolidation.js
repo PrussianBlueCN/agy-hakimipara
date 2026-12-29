@@ -13,6 +13,7 @@ import {
 } from '../bm25-search.js';
 import {
   getAffectionBeijingDate,
+  resolveRelationshipToneContext,
   resolveActiveEmotionImprint,
   resolveAffectionStage,
   resolveCompositeRelationshipProfile,
@@ -68,6 +69,8 @@ export function createSleepConsolidationMethods({
   buildClusterWhereSql,
   isMergedOwner,
   isMergedUser,
+  getAffectionConfig = () => ({}),
+  resolveQualityRow = () => null,
   getProfileDeleteEpoch = () => 0,
   pinProfileDeleteEpoch = null,
   unpinProfileDeleteEpoch = () => {},
@@ -675,6 +678,9 @@ export function createSleepConsolidationMethods({
         }
       : null;
     const profRow = db.prepareCached(`SELECT * FROM member_profiles WHERE group_id = ? AND user_id = ?`).get(gid, uid);
+    const quality = getAffectionConfig().relationshipMode === 'quality';
+    const scores = (profRow && quality && isMergedUser(uid, isWc) && resolveQualityRow(uid, gid)) || profRow;
+    const qualityInfo = quality ? resolveRelationshipToneContext(scores) : {};
     const privRow = !isPriv
       ? db.prepareCached(`SELECT dm_nickname, dm_relation, dm_summary FROM member_profiles WHERE group_id = ? AND user_id = ?`).get(privGid, uid)
       : null;
@@ -694,17 +700,19 @@ export function createSleepConsolidationMethods({
           archivedJokes: safeParseJsonArray(profRow.archived_jokes_json, 30),
           msgCount: profRow.msg_count,
           interactionCount: profRow.interaction_count,
-          affinity: roundAffectionScore(profRow.affinity),
-          trust: roundDimensionScore(profRow.trust),
-          intimacy: roundDimensionScore(profRow.intimacy),
-          affinityLocked: Boolean(profRow.affinity_locked),
+          affinity: roundAffectionScore(scores.affinity),
+          trust: roundDimensionScore(scores.trust),
+          intimacy: roundDimensionScore(scores.intimacy),
+          ...qualityInfo,
+          affinityLocked: Boolean(scores.affinity_locked),
           affinityNote: profRow.affinity_note || '',
-          affinityUpdatedAt: Number(profRow.affinity_updated_at) || 0,
-          affinityStage: resolveAffectionStage(profRow.affinity),
+          affinityUpdatedAt: Number(scores.affinity_updated_at) || 0,
+          affinityStage: resolveAffectionStage(scores.affinity),
           compositeProfile: resolveCompositeRelationshipProfile({
-            affinity: profRow.affinity,
-            trust: profRow.trust,
-            intimacy: profRow.intimacy,
+            affinity: scores.affinity,
+            trust: scores.trust,
+            intimacy: scores.intimacy,
+            ...qualityInfo,
           }),
           streakDays: Number(profRow.streak_days) || 0,
           activeImprint: resolveActiveEmotionImprint(profRow.emotion_imprint_json),
@@ -993,6 +1001,24 @@ export function createSleepConsolidationMethods({
     `).get(gid, uid);
   }
 
+  function privateBootstrapScores(gid, uid, isWc) {
+    if (!isMergedUser(uid, isWc)) return null;
+    if (getAffectionConfig().relationshipMode === 'quality') {
+      const scores = resolveQualityRow(uid, gid);
+      // 私聊只承接关系分与防刷状态。原会话里的印记和里程碑留在原地。
+      return scores && { ...scores, affinity_note: '', emotion_imprint_json: '{}', milestones_json: '[]' };
+    }
+    const cw = buildClusterWhereSql(getIdentityCluster(uid, isWc).members, 'user_id', 'group_id');
+    return db.prepareCached(`
+      SELECT affinity, trust, intimacy, affinity_locked, affinity_note, affinity_updated_at,
+             streak_days, last_interaction_date, emotion_imprint_json, milestones_json, first_met_at
+      FROM member_profiles
+      WHERE ${cw.sql}
+      ORDER BY affinity_locked DESC, affinity DESC, updated_at DESC, rowid ASC
+      LIMIT 1
+    `).get(...cw.args);
+  }
+
   function probePrivateBootstrapCandidate(gid, uid) {
     if (!isPrivateProfileGroupId(gid)) return null;
     const probe = collectMemberContextBundle({ groupId: gid, userId: uid, ownLimit: 20, contextLimit: 20 });
@@ -1006,18 +1032,7 @@ export function createSleepConsolidationMethods({
     `).get(uid, isWc ? 1 : 0, isWc ? 1 : 0);
     const evNick = probe.ownEvents.find((e) => e.nickname)?.nickname || '';
     const nick = sanitizeDisplayName(evNick || peerNickRow?.nickname || uid, 40) || uid;
-    let authRow = null;
-    if (isMergedUser(uid, isWc)) {
-      const cw = buildClusterWhereSql(getIdentityCluster(uid, isWc).members, 'user_id', 'group_id');
-      authRow = db.prepareCached(`
-        SELECT affinity, trust, intimacy, affinity_locked, affinity_note, affinity_updated_at,
-               streak_days, last_interaction_date, emotion_imprint_json, milestones_json, first_met_at
-        FROM member_profiles
-        WHERE ${cw.sql}
-        ORDER BY affinity_locked DESC, affinity DESC, updated_at DESC, rowid ASC
-        LIMIT 1
-      `).get(...cw.args);
-    }
+    const authRow = privateBootstrapScores(gid, uid, isWc);
     return {
       profile_gen: '',
       _syntheticBootstrap: true,
@@ -1060,27 +1075,16 @@ export function createSleepConsolidationMethods({
       ...probe.dialogueEvents.map((e) => Number(e.createdAt) || 0),
       0,
     ) || nowMs;
-    let authRow = null;
-    if (isMergedUser(uid, isWc)) {
-      const cw = buildClusterWhereSql(getIdentityCluster(uid, isWc).members, 'user_id', 'group_id');
-      authRow = db.prepareCached(`
-        SELECT affinity, trust, intimacy, affinity_locked, affinity_note, affinity_updated_at,
-               streak_days, last_interaction_date, emotion_imprint_json, milestones_json, first_met_at
-        FROM member_profiles
-        WHERE ${cw.sql}
-        ORDER BY affinity_locked DESC, affinity DESC, updated_at DESC, rowid ASC
-        LIMIT 1
-      `).get(...cw.args);
-    }
+    const authRow = privateBootstrapScores(gid, uid, isWc);
     db.prepareCached(`
       INSERT OR IGNORE INTO member_profiles(
         group_id, user_id, nickname, summary, tags_json,
         msg_count, interaction_count, affinity, trust, intimacy,
         affinity_locked, affinity_note, affinity_updated_at,
         streak_days, last_interaction_date, emotion_imprint_json, milestones_json, first_met_at,
-        last_seen_at, updated_at
+        last_seen_at, updated_at, familiarity, familiarity_state_json, relationship_limits_json
       )
-      VALUES (?, ?, ?, '', '[]', ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      VALUES (?, ?, ?, '', '[]', ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       gid,
       uid,
@@ -1099,6 +1103,9 @@ export function createSleepConsolidationMethods({
       Number(authRow?.first_met_at) || 0,
       latestTs,
       nowMs,
+      roundDimensionScore(authRow?.familiarity),
+      String(authRow?.familiarity_state_json || '{}'),
+      String(authRow?.relationship_limits_json || '{}'),
     );
     return selectProfileForConsolidation(gid, uid) || null;
   }

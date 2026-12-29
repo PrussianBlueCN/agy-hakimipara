@@ -1,4 +1,5 @@
 import { takeShareReceipt } from './owner-heart-share.js';
+import { isQualityMode, qualityEventFields, qualityTurnAllowed, qualityTurnTarget, relationshipSourceId } from '../relationship-event-inputs.js';
 import { notifySessionUnreadAdvancement } from '../routes/http-abort-and-error-helpers.js';
 import { hasSoupReveal } from '../tabletop-games.js';
 import fs from 'node:fs';
@@ -517,21 +518,27 @@ export function createSnapshotAndNoticesRuntime({
       && typeof semanticAux?.evaluateAffectionWithLlm === 'function'
     ) {
       const maxVisibleSeqBg = readThroughSeqV2(st);
+      const quality = isQualityMode(cfg);
+      const source = quality ? qualityTurnTarget(st, key, maxVisibleSeqBg, '', { background: true }) : null;
+      if (quality && !source) return;
       const visibleBgPool = (Array.isArray(st.recentMessages) ? st.recentMessages : []).filter(
         (m) => m && !m.isSelf && (m.userId || m.sender) && !(Number.isSafeInteger(m.seq) && maxVisibleSeqBg > 0 && m.seq > maxVisibleSeqBg),
       );
       const recentBgWindow = visibleBgPool.slice(-4);
       const uniqueBgUids = new Set(recentBgWindow.map((m) => String(m.userId || m.sender || '')).filter(Boolean));
-      const targetMsg = (parsePlatformKey(key)?.kind === 'private' || uniqueBgUids.size === 1)
-        ? recentBgWindow[recentBgWindow.length - 1]
-        : null;
+      const targetMsg = quality
+        ? visibleBgPool.findLast(m => String(m.userId) === source.userId && relationshipSourceId(m.messageId) === source.eventId)
+        : (parsePlatformKey(key)?.kind === 'private' || uniqueBgUids.size === 1)
+          ? recentBgWindow[recentBgWindow.length - 1]
+          : null;
       if (targetMsg) {
         st.lastAffectionEvalAt = now;
         const parsedAff = parsePlatformKey(key);
-        const gid = parsedAff?.kind === 'group' ? parsedAff.id : 'private';
-        const uid = parsedAff?.kind === 'private' ? parsedAff.id : String(targetMsg.userId || '');
+        const gid = source?.groupId ?? (parsedAff?.kind === 'group' ? parsedAff.id : 'private');
+        const uid = source?.userId ?? (parsedAff?.kind === 'private' ? parsedAff.id : String(targetMsg.userId || ''));
         const nick = String(targetMsg.sender || '');
-        const sliceEvents = st.recentMessages.slice(-16).map((m) => ({
+        const context = quality ? st.recentMessages.slice(0, st.recentMessages.lastIndexOf(targetMsg) + 1) : st.recentMessages;
+        const sliceEvents = context.slice(-16).map((m) => ({
           userId: m.userId != null ? String(m.userId) : '',
           nickname: m.sender || '',
           text: m.plain || m.text || '',
@@ -543,6 +550,7 @@ export function createSnapshotAndNoticesRuntime({
             if (det?.profile?.affinityLocked) return;
             const roleName = String(resolveSessionRole(key) || '哈基米').trim() || '哈基米';
             const evalOut = await semanticAux.evaluateAffectionWithLlm({
+              ...(quality ? { relationshipMode: 'quality' } : {}),
               roleName,
               nickname: nick || uid,
               userId: uid,
@@ -552,8 +560,12 @@ export function createSnapshotAndNoticesRuntime({
               currentStage: det?.profile?.affinityStage?.label || '正常',
               dialogueEvents: sliceEvents,
             });
-            if (Math.abs(Number(evalOut?.delta) || 0) >= 0.1 || Math.abs(Number(evalOut?.trustDelta) || 0) >= 0.1 || Math.abs(Number(evalOut?.intimacyDelta) || 0) >= 0.1) {
-              sqliteMemory.applyAffectionDelta({
+            const liveCfg = getCfg();
+            if (quality ? !qualityTurnAllowed(liveCfg) || liveCfg.socialV2.affection.autoBackgroundEval !== true
+              || ownerContext?.isTargetKey?.(key) : isQualityMode(liveCfg)) return;
+            const evaluatedEvent = quality && evalOut?.eventKind && evalOut.eventKind !== 'neutral';
+            if (evaluatedEvent || Math.abs(Number(evalOut?.delta) || 0) >= 0.1 || Math.abs(Number(evalOut?.trustDelta) || 0) >= 0.1 || Math.abs(Number(evalOut?.intimacyDelta) || 0) >= 0.1) {
+              const applied = sqliteMemory.applyAffectionDelta({
                 groupId: gid,
                 userId: uid,
                 nickname: nick,
@@ -565,10 +577,11 @@ export function createSnapshotAndNoticesRuntime({
                 milestone: evalOut.milestone,
                 isFriendlyBanter: evalOut.isFriendlyBanter,
                 reason: evalOut.reason,
+                ...(quality ? qualityEventFields(evalOut.eventKind, source.eventId) : {}),
                 source: 'llm_bg',
               });
               try {
-                const d = Number(evalOut.delta) || 0;
+                const d = Number(quality ? applied?.appliedDelta : evalOut.delta) || 0;
                 if (d > 0) companionState.nudgeMood({ dValence: Math.min(8, d * 2), dArousal: 2, reason: `${nick || '群友'}聊天聊得很投缘`, source: 'affection' });
                 else if (d < 0 && !evalOut.isFriendlyBanter) companionState.nudgeMood({ dValence: Math.max(-12, d * 2.5), dArousal: 5, reason: `${nick || '群友'}让猫猫有点不开心`, source: 'affection' });
               } catch {}
@@ -1036,7 +1049,7 @@ export function createSnapshotAndNoticesRuntime({
       if (!st.unread.length) return -1;
       const explicitSeq = Number(opts?.triggerSeq || wakeReasonSeq(opts?.wakeReason) || 0) || 0;
       if (explicitSeq > 0) {
-        const idx = st.unread.findIndex((m) => m && m.seq === explicitSeq);
+        const idx = st.unread.findIndex((m) => m && !m.recalled && m.seq === explicitSeq);
         if (idx >= 0) return idx;
       }
       const rawReason = String(opts?.wakeReason || '').trim();
@@ -1047,7 +1060,7 @@ export function createSnapshotAndNoticesRuntime({
         const selfNick = String(getSelfDisplayName?.() || '').trim();
         const selfId = String(getSelfUserId?.() || '').trim();
         const idx = st.unread.findLastIndex((m) => {
-          if (!m || m.isSelf) return false;
+          if (!m || m.isSelf || m.recalled) return false;
           if (m.quoteTargetIsSelf || m.atSelf) return true;
           const t = String(m.text || m.plain || '');
           if (selfNick && t.includes(`@${selfNick}`)) return true;

@@ -20,7 +20,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { sniffOptionalChatToolIntents } from './optional-chat-tool-intents.js';
 import { authorizeGeneratedImageTask } from './generated-preview.js';
-import { isCodexDrawRequest, requestChoices } from './flow-options.js';
+import { codexSettingNote, isCodexDrawRequest, requestChoices } from './flow-options.js';
 import { qqInlineImageIntent } from './imagegen-guard.js';
 import { SENSITIVE_RE } from './sensitive.js';
 import { SANDBOX_PROMPT_MARKER } from '../hooks/client-guard.mjs';
@@ -93,12 +93,13 @@ function finalizeParsedReplyEnvelope(tagName, attrs, rawBodyText, extra = {}) {
     .trim()
     .slice(0, 300);
   const pokeTarget = String(attrs.poke ?? attrs.pokeUserId ?? attrs['poke-user'] ?? '').trim();
+  const affectionEvent = String(attrs.affectionEvent ?? attrs.affectionevent ?? attrs['affection-event'] ?? '').trim().slice(0, 32);
   const affectionDelta = parseOptionalNumber(attrs.affection ?? attrs.affectionDelta);
   const affectionTrustDelta = parseOptionalNumber(attrs.trust ?? attrs.affectionTrustDelta);
   const affectionIntimacyDelta = parseOptionalNumber(attrs.intimacy ?? attrs.affectionIntimacyDelta);
   const affectionTarget = String(attrs.target ?? attrs.affectionTarget ?? '').trim();
   const affectionReason = String(attrs.reason ?? attrs.affectionReason ?? '').trim();
-  const affectionFriendlyBanter = /^(?:1|true|yes)$/i.test(String(attrs.banter ?? attrs.friendlyBanter ?? ''));
+  const affectionFriendlyBanter = /^(?:1|true|yes)$/i.test(String(attrs.banter ?? attrs.friendlyBanter ?? attrs.affectionFriendlyBanter ?? ''));
 
   const bubbles = cleanedBody
     .split(/\s*\|\|\s*/)
@@ -128,6 +129,7 @@ function finalizeParsedReplyEnvelope(tagName, attrs, rawBodyText, extra = {}) {
     kaomoji,
     voiceTone,
     ...(pokeTarget ? { pokeTarget } : {}),
+    ...(affectionEvent ? { affectionEvent } : {}),
     affectionDelta,
     affectionTrustDelta,
     affectionIntimacyDelta,
@@ -451,7 +453,7 @@ export const ALLOWED_DEFERRED_STREAM_ATTRS = new Set([
   'reply', 'replyto', 'replytomessageid',
   'sticker', 'stickerid',
   'kaomoji',
-  'affection', 'affectiondelta',
+  'affection', 'affectiondelta', 'affectionevent', 'affection-event',
   'trust', 'affectiontrustdelta',
   'intimacy', 'affectionintimacydelta',
   'target', 'affectiontarget',
@@ -1578,6 +1580,7 @@ export function sniffWakePromptIntents({
   let currentDrawIntent = false;
   const imageGenUserIds = [];
   const imageRequestIds = [];
+  const imageOrigins = [];
   const imageDeliveryUserIds = [];
   for (const m of (Array.isArray(unreadMessages) ? unreadMessages : []).slice(-12)) {
     if (!m) continue;
@@ -1592,7 +1595,12 @@ export function sniffWakePromptIntents({
       const inlineEdit = Object.hasOwn(m, 'videoRequestText') ? qqInlineImageIntent(m) : null;
       if (inlineEdit ?? hasDrawIntent(request, selfNames)) {
         currentDrawIntent = true;
-        if (m.messageId != null) imageRequestIds.push(String(m.messageId));
+        if (m.messageId != null) {
+          imageRequestIds.push(String(m.messageId));
+          // Parameter-only messages can constrain the draw, not create a new
+          // authorization that displaces an earlier recoverable artifact.
+          if (!codexSettingNote(m)) imageOrigins.push([uid, String(m.messageId)]);
+        }
         if (uid && !imageGenUserIds.includes(uid)) imageGenUserIds.push(uid);
       }
       if (uid && (IMAGE_DELIVERY_INTENT_RE.test(request) || isStudioResendRequest(request)) && !imageDeliveryUserIds.includes(uid)) {
@@ -1650,6 +1658,7 @@ export function sniffWakePromptIntents({
       needsImageGen: needsImageGen || !needsImageDelivery,
       needsImageDelivery: true,
       imageGenUserIds, imageRequestIds,
+      ...(imageRequestIds.length && { imageOrigins }),
       imageDeliveryUserIds,
       needsMusic,
       needsSongTools,
@@ -1689,6 +1698,7 @@ export function sniffWakePromptIntents({
     needsImageGen,
     needsImageDelivery,
     imageGenUserIds, imageRequestIds,
+    ...(imageRequestIds.length && { imageOrigins }),
     imageDeliveryUserIds,
     needsMusic,
     needsSongTools,
@@ -1721,12 +1731,14 @@ export function syncWakeImageTaskLease({
   now = Date.now(),
 } = {}) {
   if (!key || !imagegenAllowed || !intentSniff?.needsImageGen) return null;
+  if (intentSniff.imageOrigins?.length === 0 && !String(key).startsWith('wechat:')) return null;
   const reqIds = Array.isArray(intentSniff.imageGenUserIds) && intentSniff.imageGenUserIds.length > 0
     ? intentSniff.imageGenUserIds
     : (triggerUserId ? [String(triggerUserId).trim()] : []);
   return authorizeGeneratedImageTask({
     key,
     requesterUserIds: reqIds,
+    imageOrigins: intentSniff.imageOrigins,
     conversationId,
     now,
   });

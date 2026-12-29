@@ -105,10 +105,11 @@ test('QQ route binds the source, checks permissions before generation and forwar
   server.listen(socket);
   await once(server,'listening');
   const key='qq:private:17001';
+  let sourceId='45';
   const ctx={ ROOT:root, cfg:{}, currentMode:'reserved2', agentTokenOk:(k,v)=>k===key&&v==='session',
     v2SessionAllowed:()=>true, v2ToolEnabled:()=>true, modeAllowed:()=>true, shouldBlockSilentReply:()=>false,
     refImageStore:{getStudioConfig:()=>({provider:'flow'})},
-    getSocialV2State:()=>({recentMessages:[{messageId:'45',plain:'用 NB3 2K 画一张 4:3 小船，不要换模型'},{messageId:'46',plain:'用 NB2 Lite 来张猫'}]}),
+    getSocialV2State:()=>({recentMessages:[{messageId:sourceId,plain:'用 NB3 2K 画一张 4:3 小船，不要换模型'},{messageId:'46',plain:'用 NB2 Lite 来张猫'}]}),
     sendGeneratedImageV2: async(k,file)=>{ assert.equal(k,key); sent.push(file); assert.equal(await fs.readFile(file,'base64'),image); return {messageId:'out'}; },
     log:()=>{}, appendActivity:()=>{} };
   const route=createSocialV2MediaRoutes(ctx);
@@ -128,19 +129,27 @@ test('QQ route binds the source, checks permissions before generation and forwar
   assert.deepEqual([first.provider,first.model,first.resolution,first.width,first.height,first.fallbackUsed],['flow','nb3','2K',2336,1752,false]);
   assert.deepEqual(calls[0],['/image/v2',{prompt:'boat',model:'nb3',resolution:'2K',aspect:'4:3',references:[]}]);
   assert.equal(sent.length,1);
+  const duplicate=await call({requestMessageId:'45',prompt:'different description'});
+  assert.equal(duplicate.code,'duplicate_image_request');
+  assert.equal(duplicate.requestStatus,'delivered');
+  assert.deepEqual([calls.length,sent.length],[1,1]);
   await assert.rejects(fs.stat(sent[0]),{code:'ENOENT'});
   response={...response,model:'nb2.1',resolution:'1K',width:1024,height:1024};
   const next=await call({});
   assert.equal(next.model,'nb2.1');
   assert.equal(calls[1][1].aspect,'1:1');
   assert.equal(sent.length,2);
+  // Each independent provider failure needs a fresh, server-observed request.
+  let nextId=47;
   for(const code of ['size_mismatch','account_flagged','moderation_blocked','outcome_unknown']){
     response={ok:false,code};
-    const failed=await call({requestMessageId:'45'});
+    sourceId=String(nextId++);
+    const failed=await call({requestMessageId:sourceId});
     assert.equal(failed.code,code);
     assert.equal(failed.retryable,false);
   }
   response={ok:true,image,model:'nb2.1',resolution:'1K',width:1376,height:768};
-  assert.equal((await call({requestMessageId:'45'})).code,'outcome_unknown');
+  sourceId=String(nextId);
+  assert.equal((await call({requestMessageId:sourceId})).code,'outcome_unknown');
   assert.equal(sent.length,2);
 });

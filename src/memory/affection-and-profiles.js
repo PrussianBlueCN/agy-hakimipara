@@ -1,4 +1,7 @@
 import { noteProfileTextEdit } from './erasure-guards.js';
+import { safeParseJsonObj } from './profile-json.js';
+import { qualityEntry, relationshipScores } from './relationship-quality.js';
+import { createRelationshipLedger, withRelationshipWrite } from './relationship-ledger.js';
 /**
  * 猫的记忆 — 群友立体画像与多维好感度关系引擎子模块 (src/memory/affection-and-profiles.js)
  *
@@ -12,6 +15,7 @@ import {
   computeDampedAffectionDelta,
   computeMoodMultiplier,
   getAffectionBeijingDate,
+  resolveRelationshipToneContext,
   resolveActiveEmotionImprint,
   resolveAffectionStage,
   resolveCompositeRelationshipProfile,
@@ -38,9 +42,16 @@ export function createAffectionAndProfileMethods({
   getIdentityCluster,
   buildClusterWhereSql,
   syncUserAffectionRows,
+  resolveQualityRow,
   markProfileDeleted = () => 0,
   writeAudit,
 }) {
+  const { recordFamiliarityLog, applyQualityDecision } = createRelationshipLedger({
+    db, getMoodState, getAffectionConfig, resolveTargetMember, resolveQualityRow,
+    insertAffectionLog, formatProfileScope, isMergedUser, isMergedOwner, isWechatGroupId,
+    syncUserAffectionRows, writeAudit,
+  });
+
   function upsertProfile({
     groupId = '',
     userId = '',
@@ -397,8 +408,13 @@ export function createAffectionAndProfileMethods({
     const rows = gid
       ? db.prepareCached(`SELECT * FROM member_profiles WHERE group_id = ? ORDER BY affinity DESC, msg_count DESC, last_seen_at DESC LIMIT ?`).all(gid, lim)
       : db.prepareCached(`SELECT * FROM member_profiles ORDER BY affinity DESC, msg_count DESC, last_seen_at DESC LIMIT ?`).all(lim);
+    const qualityMode = getAffectionConfig().relationshipMode === 'quality';
     return rows.map((r) => {
       const wcFlag = isWechatGroupId(r.group_id) ? 1 : 0;
+      if (qualityMode && isMergedUser(r.user_id, Boolean(wcFlag))) {
+        r = { ...r, ...resolveQualityRow(r.user_id, r.group_id) };
+      }
+      const context = qualityMode ? resolveRelationshipToneContext(r) : {};
       const dmScope = wcFlag ? `wechat:private:${r.user_id}` : `private:${r.user_id}`;
       const dmScopeAlt = wcFlag ? dmScope : `qq:private:${r.user_id}`;
       const dmFactsRow = db.prepareCached(`
@@ -432,6 +448,7 @@ export function createAffectionAndProfileMethods({
         factCount: Number(factCntRow?.c) || 0,
         msgCount: r.msg_count,
         interactionCount: r.interaction_count,
+        ...context,
         affinity: roundAffectionScore(r.affinity),
         trust: roundDimensionScore(r.trust),
         intimacy: roundDimensionScore(r.intimacy),
@@ -440,6 +457,7 @@ export function createAffectionAndProfileMethods({
         affinityUpdatedAt: Number(r.affinity_updated_at) || 0,
         affinityStage: resolveAffectionStage(r.affinity),
         compositeProfile: resolveCompositeRelationshipProfile({
+          ...context,
           affinity: r.affinity,
           trust: r.trust,
           intimacy: r.intimacy,
@@ -565,6 +583,7 @@ export function createAffectionAndProfileMethods({
     damped = false,
     damperNote = '',
     reason = '',
+    quality = null,
     nowMs = Date.now(),
   } = {}) {
     if (isClosed()) return;
@@ -574,9 +593,9 @@ export function createAffectionAndProfileMethods({
         INSERT INTO member_affection_logs(
           scope, group_id, user_id, nickname, source,
           raw_delta, applied_delta, before_score, after_score,
-          stage_key, stage_label, damped, damper_note, reason, date_str, created_at
+          stage_key, stage_label, damped, damper_note, reason, date_str, created_at, quality_json
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         String(scope || '').slice(0, 64),
         String(groupId || '').slice(0, 32),
@@ -594,13 +613,18 @@ export function createAffectionAndProfileMethods({
         String(reason || '').trim().slice(0, 140),
         dateStr,
         Number(nowMs) || Date.now(),
+        quality ? JSON.stringify(quality) : '{}',
       );
-      const cnt = Number(db.prepareCached(`SELECT COUNT(*) AS c FROM member_affection_logs`).get()?.c) || 0;
-      if (cnt > 1000) {
-        const cut = db.prepareCached(`SELECT id FROM member_affection_logs ORDER BY id DESC LIMIT 1 OFFSET 999`).get();
-        if (cut?.id) db.prepareCached(`DELETE FROM member_affection_logs WHERE id < ?`).run(cut.id);
-      }
-    } catch {}
+      // Activity is more frequent than an evaluation. It must not evict old
+      // score history, or consume the retention budget of quality decisions.
+      const bucket = !quality ? "quality_json = '{}'" : quality.kind === 'activity'
+        ? "source = 'activity' AND quality_json <> '{}'" : "source <> 'activity' AND quality_json <> '{}'";
+      const cut = db.prepareCached(`SELECT id FROM member_affection_logs WHERE ${bucket}
+        ORDER BY id DESC LIMIT 1 OFFSET 999`).get();
+      if (cut?.id) db.prepareCached(`DELETE FROM member_affection_logs WHERE ${bucket} AND id < ?`).run(cut.id);
+    } catch (error) {
+      if (quality) throw error;
+    }
   }
 
   function listAffectionLogs({ groupId = '', userId = '', limit = 40 } = {}) {
@@ -644,6 +668,7 @@ export function createAffectionAndProfileMethods({
       damped: Boolean(r.damped),
       damperNote: r.damper_note || '',
       reason: r.reason || '',
+      ...(r.quality_json && r.quality_json !== '{}' ? { quality: safeParseJsonObj(r.quality_json) } : {}),
       dateStr: r.date_str || '',
       createdAt: Number(r.created_at) || 0,
     }));
@@ -652,7 +677,13 @@ export function createAffectionAndProfileMethods({
   /**
    * 管理员手动设置好感度分值与锁定状态（WebUI 专用，绕过自动阻尼，立即生效并记入审计账本）。
    */
-  function setMemberAffection({
+  function setMemberAffection(options = {}) {
+    if (isClosed()) return { ok: false, error: 'closed' };
+    return getAffectionConfig().relationshipMode === 'quality'
+      ? withRelationshipWrite(db, () => saveMemberAffection(options, true))
+      : saveMemberAffection(options, false);
+  }
+  function saveMemberAffection({
     groupId = '',
     userId = '',
     nickname = '',
@@ -664,7 +695,7 @@ export function createAffectionAndProfileMethods({
     clearImprint = false,
     reason = '控制台手动修改',
     nowMs = Date.now(),
-  } = {}) {
+  }, qualityMode) {
     if (isClosed()) return { ok: false, error: 'closed' };
     const target = resolveTargetMember({ groupId, userId, nickname });
     if (!target) return { ok: false, error: 'missing_target' };
@@ -672,7 +703,8 @@ export function createAffectionAndProfileMethods({
     const wcFlag = isWechatGroupId(gid) ? 1 : 0;
     const mergedUser = isMergedUser(uid, Boolean(wcFlag));
     const cwSet = mergedUser ? buildClusterWhereSql(getIdentityCluster(uid, Boolean(wcFlag)).members, 'user_id', 'group_id') : null;
-    const authCur = cur || (cwSet
+    const snapshot = qualityMode && mergedUser && resolveQualityRow(uid, gid);
+    const authCur = snapshot ? { ...cur, ...snapshot } : cur || (cwSet
       ? db.prepareCached(`
           SELECT * FROM member_profiles
           WHERE ${cwSet.sql}
@@ -710,6 +742,12 @@ export function createAffectionAndProfileMethods({
       SET trust = ?, intimacy = ?, emotion_imprint_json = ?, milestones_json = ?, streak_days = ?, last_interaction_date = ?
       WHERE group_id = ? AND user_id = ?
     `).run(afterTrust, afterIntimacy, nextImpJson, nextMsJson, nextStreak, nextLastDate, gid, uid);
+    if (qualityMode && mergedUser && authCur) {
+      db.prepareCached(`UPDATE member_profiles SET familiarity = ?, familiarity_state_json = ?,
+        relationship_limits_json = ? WHERE group_id = ? AND user_id = ?`).run(
+        roundDimensionScore(authCur.familiarity), authCur.familiarity_state_json || '{}',
+        authCur.relationship_limits_json || '{}', gid, uid);
+    }
     if (mergedUser) {
       const syncedRow = db.prepareCached(`SELECT * FROM member_profiles WHERE group_id = ? AND user_id = ?`).get(gid, uid);
       if (syncedRow) syncUserAffectionRows(uid, syncedRow, gid);
@@ -721,12 +759,16 @@ export function createAffectionAndProfileMethods({
     const logSource = (affinity !== undefined || trust !== undefined || intimacy !== undefined)
       ? 'manual'
       : (clearImprint ? 'manual' : (nextLocked ? 'lock' : 'unlock'));
+    const quality = qualityMode ? qualityEntry(logSource, relationshipScores(authCur), {
+      affinity: afterScore, trust: afterTrust, intimacy: afterIntimacy, familiarity: roundDimensionScore(authCur?.familiarity),
+    }) : null;
     insertAffectionLog({
       scope,
       groupId: gid,
       userId: uid,
       nickname: target.nickname,
       source: logSource,
+      quality,
       rawDelta: delta,
       appliedDelta: delta,
       beforeScore,
@@ -735,7 +777,7 @@ export function createAffectionAndProfileMethods({
       stageLabel: stage.label,
       damped: false,
       damperNote: nextLocked ? '🔒条目已锁定' : (locked === false ? '🔓已解除锁定' : (clearImprint ? '✨已清除情绪印记' : '')),
-      reason: String(reason || (nextLocked ? '管理员锁定好感度' : '管理员手动设置')).slice(0, 120),
+      reason: qualityMode ? '控制台手动修改' : String(reason || (nextLocked ? '管理员锁定好感度' : '管理员手动设置')).slice(0, 120),
       nowMs,
     });
     writeAudit(
@@ -759,7 +801,9 @@ export function createAffectionAndProfileMethods({
       locked: nextLocked,
       note: nextNote,
       stage,
-      compositeProfile: resolveCompositeRelationshipProfile({ affinity: afterScore, trust: afterTrust, intimacy: afterIntimacy }),
+      ...(quality && { quality, familiarity: quality.after.familiarity }),
+      compositeProfile: resolveCompositeRelationshipProfile({ affinity: afterScore, trust: afterTrust, intimacy: afterIntimacy,
+        ...(quality && resolveRelationshipToneContext(authCur, nowMs)) }),
       isOwnerMerged: isMergedOwner(uid, Boolean(wcFlag)),
       isAffectionMerged: mergedUser,
     };
@@ -782,6 +826,8 @@ export function createAffectionAndProfileMethods({
     reason = '',
     source = 'llm',
     isFriendlyBanter = false,
+    eventKind = '',
+    eventId = '',
     nowMs = Date.now(),
   } = {}) {
     if (isClosed()) return { ok: false, error: 'closed' };
@@ -789,6 +835,10 @@ export function createAffectionAndProfileMethods({
     if (!affCfg.enabled) return { ok: false, skipped: true, reason: 'affection_disabled' };
     if (source !== 'manual' && !affCfg.llmEvalEnabled) {
       return { ok: false, skipped: true, reason: 'llm_eval_disabled' };
+    }
+    if (affCfg.relationshipMode === 'quality') {
+      return applyQualityDecision({ groupId, userId, nickname, delta, trustDelta, intimacyDelta,
+        source, isFriendlyBanter, eventKind, eventId, nowMs });
     }
     const target = resolveTargetMember({ groupId, userId, nickname });
     if (!target) return { ok: false, error: 'target_not_found' };
@@ -1129,6 +1179,7 @@ export function createAffectionAndProfileMethods({
     listUnconsolidatedProfiles,
     resolveTargetMember,
     insertAffectionLog,
+    recordFamiliarityLog,
     listAffectionLogs,
     setMemberAffection,
     applyAffectionDelta,

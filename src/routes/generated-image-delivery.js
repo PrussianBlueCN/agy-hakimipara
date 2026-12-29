@@ -162,6 +162,7 @@ export async function handleGeneratedImageDelivery(ctx, undelivered, req, { read
         }
       };
       beforeImageSend();
+      recovered.recordDelivery?.('processing');
     }
     qqSendStarted = true;
     const result = await ctx.sendGeneratedImageV2(canonicalKey, recovered?.file || imagePath, {
@@ -172,6 +173,7 @@ export async function handleGeneratedImageDelivery(ctx, undelivered, req, { read
       ...(beforeImageSend ? { beforeImageSend } : {}),
       ...(resendAuth ? { resendAuth } : {}),
     });
+    recovered?.recordDelivery?.('delivered');
     ctx.log(`[generated-image] 已发送生成图片 ${key}: ${path.basename(imagePath)}`);
     ctx.appendActivity(`${key} [reserved2] 发送 AI 生成图片`);
     sendJson({ ok: true, key, messageId: result.messageId, ...await finishCaption() });
@@ -183,9 +185,11 @@ export async function handleGeneratedImageDelivery(ctx, undelivered, req, { read
       ctx.botPermissions.releaseImageQuota?.({ groupId: String(id), sessionKey: canonicalKey, reservation: genReserve.reservation });
     }
     if (recover && !shouldRollbackImageQuota(error, { qqSendStarted })) {
+      recovered?.recordDelivery?.('outcome_unknown');
       sendJson({ ok: false, code: 'outcome_unknown', retryable: false, error: '补发结果未确认，请检查会话，不要重发或重画。' }, 400, { safeError: true });
       return true;
     }
+    recovered?.recordDelivery?.('stopped');
     if (error?.status === 403) {
       sendJson({ ok: false, error: error.message, ...(error.code ? { code: error.code } : {}) }, 403);
       return true;

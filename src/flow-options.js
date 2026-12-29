@@ -234,7 +234,7 @@ function referenceIds(values) {
 
 // Only standalone settings qualify. In particular, a second drawing request,
 // a scene description, or a question about a screen must stay independent.
-function codexSettingNote(message) {
+export function codexSettingNote(message) {
   const raw = String(message.videoRequestText ?? message.imageRequestPlain ?? message.plain ?? '');
   if (!raw || raw.length > 48 || /[\r\n]/.test(raw)) return null;
   const parts = raw.normalize('NFKC').toLowerCase().replace(/\s/g, '')

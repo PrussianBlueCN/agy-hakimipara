@@ -4,6 +4,7 @@ import { isExternalChatBackendMode } from '../external-chat-backend.js';
 import { canBudgetHistory, classifyTurnComplexity } from './simple-question-budget.js';
 import { selectWakeWindow, waitForWakeInputs } from './send-chain-utils.js';
 import { watchWakeMessages } from './message-intake.js';
+import { groupWakeSeq, withdrawnGroupTrigger } from './qq-wake-recall.js';
 import { qqDraftNotice, qqInputWindow } from './qq-inflight-merge.js';
 import { attachReplyTicket } from './reply-ticket.js';
 import { attachQqVideoTurn, resolveQqVideoTurn } from './qq-video-turn.js';
@@ -799,6 +800,7 @@ export function createSendChainAndPromptQueue(deps) {
     const wakeBlocked = () => {
       const curMode = typeof getCurrentMode === 'function' ? getCurrentMode() : currentMode;
       return opts.wakeReason && (curMode !== 'reserved2' || socialV2.paused || cfg.socialV2?.enabled === false
+        || withdrawnGroupTrigger(key, socialV2.conversations?.get?.(key), opts.wakeReason, opts.triggerSeq || opts.retry?.triggerSeq)
         || ((opts.wakeReason === 'proactiveCheck' || opts.wakeReason === 'ownerEventAlarm' || opts.wakeReason === 'ownerMorningAlarm')
           && (typeof proactiveTargetEnabled === 'function' && !proactiveTargetEnabled(key))
           && !(checkOwnerChat(key) && socialV2.conversations?.get?.(key)?.ownerProactive?.forceTestWake)));
@@ -828,6 +830,7 @@ export function createSendChainAndPromptQueue(deps) {
         silent: !!opts.silent,
         media: opts.media ?? [],
         wakeReason: opts.wakeReason,
+        ...(groupWakeSeq(key, opts.wakeReason, opts.triggerSeq) ? { triggerSeq: opts.triggerSeq } : {}),
         promptPreview: opts.promptPreview || '',
         ...(opts.eventId ? { eventId: opts.eventId } : {}),
         ...(opts.userText !== undefined ? { userText: opts.userText } : {}),

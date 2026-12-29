@@ -15,6 +15,7 @@ import { resolveOwnPlanHint } from './plan-status.js';
 import { resolvePeerPlanHint } from './plan-peer.js';
 import {
   formatMultiDimAffectionPrompt,
+  resolveRelationshipToneContext,
   roundAffectionScore,
   roundDimensionScore,
 } from '../affection-system.js';
@@ -40,6 +41,8 @@ export function createPromptInjectionMethods({
   db,
   isClosed = () => false,
   getAffectionConfig,
+  isMergedUser = () => false,
+  resolveQualityRow = () => null,
   getQuerySlangFn = () => null,
   resolveOwnerQq,
   resolveFirstOwnerAt,
@@ -64,29 +67,33 @@ export function createPromptInjectionMethods({
   lookupFriendRemark = null,
   lookupGroupCard = null,
 } = {}) {
-  function renderProfileHint(prof, isPrivate, uid) {
+  function renderProfileHint(prof, isPrivate, uid, scores = prof, qualityInfo) {
     const affCfg = getAffectionConfig();
+    const quality = affCfg.relationshipMode === 'quality';
+    const context = quality ? (qualityInfo ?? resolveRelationshipToneContext(scores)) : {};
     const aliases = safeParseJsonArray(prof.aliases_json, 6);
     const tags = safeParseJsonArray(prof.tags_json, 8);
     const jokes = safeParseJsonArray(prof.jokes_json, 4);
-    const affScore = roundAffectionScore(prof.affinity);
-    const affTrust = roundDimensionScore(prof.trust);
-    const affIntimacy = roundDimensionScore(prof.intimacy);
-    const affImprint = safeParseJsonObj(prof.emotion_imprint_json);
-    const affMilestones = safeParseJsonArray(prof.milestones_json, 12);
+    const affScore = roundAffectionScore(scores.affinity);
+    const affTrust = roundDimensionScore(scores.trust);
+    const affIntimacy = roundDimensionScore(scores.intimacy);
     const affLine = affCfg.enabled
       ? formatMultiDimAffectionPrompt({
         affinity: affScore,
         trust: affTrust,
         intimacy: affIntimacy,
-        locked: Boolean(prof.affinity_locked),
-        imprint: affImprint,
-        milestones: affMilestones,
-        streakDays: Number(prof.streak_days) || 0,
+        ...context,
+        locked: Boolean(scores.affinity_locked),
+        imprint: quality ? null : safeParseJsonObj(prof.emotion_imprint_json),
+        milestones: quality ? [] : safeParseJsonArray(prof.milestones_json, 12),
+        streakDays: Number(scores.streak_days) || 0,
         includeHint: affCfg.injectPromptStyle,
       })
-      : `互动好感=${affScore}`;
-    const hasMeaningfulAffection = affScore < 0 || affScore >= 10 || affTrust >= 15 || affIntimacy >= 15 || Boolean(prof.affinity_locked);
+      : (quality ? '' : `互动好感=${affScore}`);
+    const hasMeaningfulAffection = Boolean(affLine) && (
+      affScore < 0 || affScore >= 10 || affTrust >= 15 || affIntimacy >= 15 || Boolean(scores.affinity_locked)
+      || (quality && (context.familiarity >= 20 || context.recentHurt || context.recentRepair))
+    );
     if (isPrivate) {
       const nick = prof.dm_nickname || prof.nickname || uid;
       const rel = prof.dm_relation || prof.relation;
@@ -372,6 +379,9 @@ export function createPromptInjectionMethods({
       let prof = (uid && profGid)
         ? db.prepareCached(`SELECT * FROM member_profiles WHERE group_id = ? AND user_id = ?`).get(profGid, uid)
         : null;
+      // 称呼等资料可以按原规则补齐，关系分只取本会话或明确允许合并的同一份快照。
+      const quality = affCfg.relationshipMode === 'quality';
+      const localScores = prof;
       if (isPrivate && uid && (!prof || (!prof.dm_nickname && !prof.dm_relation && !prof.dm_summary))) {
         const crossProf = db.prepareCached(`
           SELECT * FROM member_profiles WHERE user_id = ?
@@ -424,26 +434,39 @@ export function createPromptInjectionMethods({
               dm_nickname: isPrivate ? (prof.dm_nickname || peerProf.dm_nickname || '') : '',
               dm_relation: isPrivate ? (prof.dm_relation || peerProf.dm_relation || '') : '',
               dm_summary: isPrivate ? (prof.dm_summary || peerProf.dm_summary || '') : '',
-              affinity: useLocked ? useLocked.affinity : Math.max(Number(prof.affinity) || 0, Number(peerProf.affinity) || 0),
-              trust: Math.max(Number(prof.trust) || 0, Number(peerProf.trust) || 0),
-              intimacy: Math.max(Number(prof.intimacy) || 0, Number(peerProf.intimacy) || 0),
-              affinity_locked: Boolean(prof.affinity_locked || peerProf.affinity_locked),
-              streak_days: Math.max(Number(prof.streak_days) || 0, Number(peerProf.streak_days) || 0),
+              ...(!quality && {
+                affinity: useLocked ? useLocked.affinity : Math.max(Number(prof.affinity) || 0, Number(peerProf.affinity) || 0),
+                trust: Math.max(Number(prof.trust) || 0, Number(peerProf.trust) || 0),
+                intimacy: Math.max(Number(prof.intimacy) || 0, Number(peerProf.intimacy) || 0),
+                affinity_locked: Boolean(prof.affinity_locked || peerProf.affinity_locked),
+                streak_days: Math.max(Number(prof.streak_days) || 0, Number(peerProf.streak_days) || 0),
+                milestones_json: (!prof.milestones_json || prof.milestones_json === '[]') ? (peerProf.milestones_json || '[]') : prof.milestones_json,
+                emotion_imprint_json: (!prof.emotion_imprint_json || prof.emotion_imprint_json === '{}') ? (peerProf.emotion_imprint_json || '{}') : prof.emotion_imprint_json,
+              }),
               tags_json: JSON.stringify([...new Set([...safeParseJsonArray(prof.tags_json, 8), ...safeParseJsonArray(peerProf.tags_json, 8)])].slice(0, 8)),
               aliases_json: JSON.stringify([...new Set([...safeParseJsonArray(prof.aliases_json, 8), ...safeParseJsonArray(peerProf.aliases_json, 8)])].slice(0, 8)),
               jokes_json: JSON.stringify([...new Set([...safeParseJsonArray(prof.jokes_json, 8), ...safeParseJsonArray(peerProf.jokes_json, 8)])].slice(0, 8)),
-              milestones_json: (!prof.milestones_json || prof.milestones_json === '[]') ? (peerProf.milestones_json || '[]') : prof.milestones_json,
-              emotion_imprint_json: (!prof.emotion_imprint_json || prof.emotion_imprint_json === '{}') ? (peerProf.emotion_imprint_json || '{}') : prof.emotion_imprint_json,
             };
           }
         }
       }
+      const scores = quality && affCfg.enabled && uid && isMergedUser(uid, isWechatScope)
+        ? resolveQualityRow(uid, profGid) || localScores
+        : localScores;
+      if (!prof && quality && scores) prof = { nickname: uid };
       if (prof) {
         // Re-read the profile before reuse, including external edits and DM overrides.
-        const hintKey = JSON.stringify([sc, uid, isPrivate, affCfg.enabled, affCfg.injectPromptStyle, prof]);
+        const effectiveScores = quality ? scores || {} : prof;
+        const context = quality ? resolveRelationshipToneContext(effectiveScores, nowMs) : null;
+        // 到期或有效道歉后刷新分寸。缓存不需要保存事件指纹和计分流水。
+        const hintKey = JSON.stringify([sc, uid, isPrivate, affCfg.enabled, affCfg.injectPromptStyle, quality ? [
+          prof.nickname, prof.aliases_json, prof.tags_json, prof.jokes_json, prof.relation, prof.summary,
+          ...(isPrivate ? [prof.dm_nickname, prof.dm_relation, prof.dm_summary] : []),
+          context, effectiveScores.affinity, effectiveScores.trust, effectiveScores.intimacy, effectiveScores.affinity_locked,
+        ] : prof]);
         let hint = profileHints.get(hintKey);
         if (hint === undefined) {
-          hint = renderProfileHint(prof, isPrivate, uid);
+          hint = renderProfileHint(prof, isPrivate, uid, effectiveScores, context);
           if (hintKey.length < 16384) {
             profileHints.set(hintKey, hint);
             if (profileHints.size > 64) profileHints.delete(profileHints.keys().next().value);

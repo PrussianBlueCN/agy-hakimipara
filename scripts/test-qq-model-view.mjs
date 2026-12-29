@@ -201,6 +201,8 @@ test('MCP validates/forwards read watermarks and wait purposes against an isolat
     await fs.mkdir(path.join(fixture, 'src', 'onebot-mcp'), { recursive: true });
     await Promise.all([
       'mcp-onebot-safe.js',
+      'relationship-event-inputs.js',
+      'platform-key.js',
       'qq-model-view.js',
       'flow-options.js',
       'sensitive.js',

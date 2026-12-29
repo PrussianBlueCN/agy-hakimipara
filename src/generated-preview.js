@@ -9,6 +9,7 @@ import { evaluateContinuationRateLimit, prepareOutboundV2Messages } from './brid
 
 const receipts = new Map();
 const authorizedTasks = new Map();
+const wakeOrigins = new WeakMap();
 const pendingCallTasks = new Map();
 let nextTaskSeq = 1;
 export const GENERATED_IMAGE_TASK_TTL_MS = 10 * 60000;
@@ -83,6 +84,7 @@ export function authorizeGeneratedImageTask({
   key,
   requesterUserId = '',
   requesterUserIds = [],
+  imageOrigins = [],
   conversationId = '',
   files = [],
   now = Date.now(),
@@ -97,6 +99,21 @@ export function authorizeGeneratedImageTask({
       .filter(Boolean),
   )];
   const safeTtl = Number(ttlMs) > 0 ? Math.round(Number(ttlMs)) : GENERATED_IMAGE_TASK_TTL_MS;
+  const list = authorizedTasks.get(normKey) || [];
+  // A new wake of the very same QQ request must not displace its unsent
+  // artifact or extend the original ten-minute recovery window.
+  let signature;
+  if (Array.isArray(imageOrigins) && imageOrigins.length && /^(group|private):/.test(normKey) && !files?.length &&
+      imageOrigins.every(([uid, id]) => reqIds.includes(uid) && /^-?[1-9]\d*$/.test(id)) &&
+      reqIds.every(uid => imageOrigins.some(([sender]) => uid === sender))) {
+    // Bind pairs, not separate sets. Reordered senders must not gain each
+    // other's privileges, nor can a replay supersede a newer request.
+    signature = JSON.stringify(imageOrigins.slice().sort());
+    const latest = reqIds.map(uid => list.findLast(t => t.requesterSet.has(uid)));
+    const last = latest[0];
+    if (last && latest.every(t => t === last) && wakeOrigins.get(last) === signature &&
+        now >= last.authorizedAt && now < last.expiresAt) return last;
+  }
   const fileSet = new Set();
   for (const f of (Array.isArray(files) ? files : [])) {
     const clean = String(f ?? '').trim();
@@ -119,7 +136,7 @@ export function authorizeGeneratedImageTask({
     ttlMs: safeTtl,
     files: fileSet,
   };
-  const list = authorizedTasks.get(normKey) || [];
+  if (signature) wakeOrigins.set(task, signature);
   list.push(task);
   authorizedTasks.set(normKey, list.slice(-16));
   return task;
@@ -245,7 +262,8 @@ export function createUndeliveredStudioImages() {
       timer.unref();
       const onRecall = () => drop(slot);
       const { watch, seq } = input;
-      pending.set(slot, { task, bytes, dir, parent, ext, expires, timer, watch, onRecall, seq, savedAt: now });
+      pending.set(slot, { task, bytes, dir, parent, ext, expires, timer, watch, onRecall, seq, savedAt: now,
+        recordDelivery: input.recordDelivery });
       total += bytes.length;
       watch?.signal?.addEventListener('abort', onRecall, { once: true });
       return true;
@@ -294,7 +312,7 @@ export function createUndeliveredStudioImages() {
         cleanup();
         return null;
       }
-      return { file, cleanup, assertCurrent: entry.watch?.assertCurrent };
+      return { file, cleanup, assertCurrent: entry.watch?.assertCurrent, recordDelivery: entry.recordDelivery };
     } catch { cleanup(); return null; }
   }
   return { keep, take, clear: input => drop(identity(input || {})?.slot) };

@@ -3,6 +3,7 @@ import { dirname as __shimDir, resolve as __shimResolve } from 'node:path';
 import { installSplitSourceTestShim as __installSplitShim } from './helpers/split-source-test-shim.mjs';
 __installSplitShim(__shimResolve(__shimDir(__shimFileUrl(import.meta.url)), '..'));
 import { assembleConsoleTemplate } from '../src/console-template-assembler.js';
+import { groupWakeSeq, rememberGroupTrigger } from '../src/bridge/qq-wake-recall.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -1159,7 +1160,7 @@ test('Astra #9: fact_check_auto rolls back cooldown on merge loss/busy replaceme
     'normalizeMessageMergeConfig', 'shouldApplyMessageMerge', 'resolveExistingWakeUpdate',
     'armPendingWakeTimerV2', 'isConversationBusyV2', 'busyReasonV2', 'cancelReplyCheckV2',
     'isTimerWakeReason', 'setupSleepTimerV2', 'scheduleReplyCheckV2', 'log', 'DEFAULT_PUNCT_FAST_WAIT_MS',
-    'qqConversationMergeEnabled',
+    'qqConversationMergeEnabled', 'groupWakeSeq', 'rememberGroupTrigger',
     `${bridgeSrc.slice(cdStart, cdEnd)}\n${bridgeSrc.slice(wkStart, wkEnd)}\nreturn { factCheckAutoCooldown, pendingFactCheckPrevCooldown, scheduleWakeV2, replayPendingWakeReasonsV2 };`,
   );
   const w = factory(
@@ -1171,7 +1172,7 @@ test('Astra #9: fact_check_auto rolls back cooldown on merge loss/busy replaceme
     () => isBusy, () => 'turn', () => {},
     (r) => ['timeout', 'replyCheck', 'proactiveCheck', 'bootstrap', 'admin'].includes(String(r)),
     () => {}, () => {}, () => {}, DEFAULT_PUNCT_FAST_WAIT_MS,
-    qqConversationMergeEnabled,
+    qqConversationMergeEnabled, groupWakeSeq, rememberGroupTrigger,
   );
 
   try {

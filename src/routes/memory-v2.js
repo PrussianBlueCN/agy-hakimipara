@@ -10,6 +10,7 @@ import {
   protectSemanticAuxKeys,
 } from '../semantic-backend.js';
 import { applyAffectionMood } from '../affection-mood.js';
+import { isQualityMode, qualityEventFields, qualityHistorySource, qualityTurnAllowed } from '../relationship-event-inputs.js';
 import path from 'node:path';
 import { normalizeAffectionConfig } from '../affection-system.js';
 import { extractPromisesFromText } from '../cat-memory-v20.js';
@@ -1294,6 +1295,11 @@ export function createMemoryV2Routes(ctx) {
 
     if (req.method === 'POST' && url.pathname === '/api/memory-v2/affection/eval') {
       const body = await readBody();
+      const quality = isQualityMode(cfg);
+      if (quality && !qualityTurnAllowed(cfg)) {
+        sendJson({ ok: false, error: '当前未启用记忆或相处质量评估' }, 409);
+        return true;
+      }
       const groupId = String(body?.groupId || '').trim();
       const userId = String(body?.userId || '').trim();
       if (!groupId || !userId) {
@@ -1334,7 +1340,14 @@ export function createMemoryV2Routes(ctx) {
         return true;
       }
       try {
+        const last = quality ? dialogueEvents.slice(-24).findLast(m => !m.isSelf && String(m.userId) === userId) : null;
+        const sourceId = quality && qualityHistorySource(sqliteMemory, groupId, userId, last);
+        if (quality && !sourceId) {
+          sendJson({ ok: false, error: '近 7 天没有启用相处质量后可核实的本人发言' }, 400);
+          return true;
+        }
         const evalOut = await semanticAux.evaluateAffectionWithLlm({
+          ...(quality ? { relationshipMode: 'quality' } : {}),
           roleName: typeof getRoleName === 'function' ? getRoleName(scope) : '哈基米',
           nickname: det?.profile?.nickname || userId,
           userId,
@@ -1344,6 +1357,11 @@ export function createMemoryV2Routes(ctx) {
           currentStage: det?.profile?.affinityStage?.label || '正常',
           dialogueEvents,
         });
+        const liveCfg = getCfg();
+        if (quality ? !qualityTurnAllowed(liveCfg) || qualityHistorySource(sqliteMemory, groupId, userId, last) !== sourceId : isQualityMode(liveCfg)) {
+          sendJson({ ok: false, error: '评估设置或原消息已变化，本轮未计分' }, 409);
+          return true;
+        }
         const applied = sqliteMemory.applyAffectionDelta({
           groupId,
           userId,
@@ -1356,12 +1374,17 @@ export function createMemoryV2Routes(ctx) {
           milestone: evalOut.milestone,
           isFriendlyBanter: evalOut.isFriendlyBanter,
           reason: evalOut.reason,
+          ...(quality ? qualityEventFields(evalOut.eventKind, sourceId) : {}),
           source: 'llm_webui',
         });
         applyAffectionMood(ctx.companionState, applied, evalOut.isFriendlyBanter);
-        sendJson({ ok: true, evaluation: evalOut, result: applied });
+        if (quality) {
+          const { quality: detail, skipped, appliedDelta, beforeScore, afterScore, trust, intimacy } = applied;
+          if (!detail) sendJson({ ok: false, error: '本轮未能确认相处质量评估结果' }, 409);
+          else sendJson({ ok: true, result: { quality: detail, skipped, appliedDelta, beforeScore, afterScore, trust, intimacy } });
+        } else sendJson({ ok: true, evaluation: evalOut, result: applied });
       } catch (err) {
-        sendJson({ ok: false, error: `AI 好感评估失败：${err?.message ?? err}` }, 502, { safeError: true });
+        sendJson({ ok: false, error: quality ? '相处质量评估暂时不可用' : `AI 好感评估失败：${err?.message ?? err}` }, 502, { safeError: true });
       }
       return true;
     }

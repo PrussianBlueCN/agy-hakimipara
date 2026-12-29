@@ -13,6 +13,7 @@ import path from 'node:path';
 import { resolveStudioRequest } from '../flow-options.js';
 import { prepareImageReferences } from './qq-inline-image.js';
 import { generateStudioImage } from '../studio-image.js';
+import { createStudioRequestLedger, duplicateStudioReply, studioOrigin } from '../studio-request-ledger.js';
 import { handleExtDeliverVoiceRoute } from './route-guards.js';
 import { getImageDimensions, mimeFromBuffer, mimeFromUrl } from '../bridge/media-pipeline.js';
 import { truncateText } from '../md-to-plain.js';
@@ -30,6 +31,7 @@ import { handleGeneratedImageDelivery, watchStudioRequest } from './generated-im
 export function createSocialV2MediaRoutes(ctx, generateImage = generateStudioImage) {
   const handleWaitAndInspectRoutes = createWaitAndInspectRoutes(ctx);
   const undelivered = createUndeliveredStudioImages();
+  const studioLedger = createStudioRequestLedger(ctx);
   let lastForcedAgentStickerSync = 0; // AI 强制刷新表情库的最小间隔保护
   return async function handleSocialV2MediaRoutes(req, res, url, { readBody, sendJson, videoSendGuard, closedAgentMedia = false }) {
     if (req.method === 'GET' && url.pathname === '/api/socialV2/sticker-image') {
@@ -281,18 +283,30 @@ export function createSocialV2MediaRoutes(ctx, generateImage = generateStudioIma
       }
       if (ctx.shouldBlockSilentReply(canonicalKey)) { sendJson({ ok: false, error: '静默模式已开启，当前不允许发送' }, 403); return true; }
       const studioCfg = ctx.refImageStore?.getStudioConfig?.({ maskSecret: false });
-      let request;
+      let request, source, claim;
       try {
+        const conversation = imageRequestConversation(ctx, canonicalKey);
+        source = studioOrigin(target, conversation, body);
+        const status = source && studioLedger.lookup(source.hash);
+        if (status) { duplicateStudioReply(status, sendJson); return true; }
         request = resolveStudioRequest(body, {
-          provider: studioCfg?.provider, promptText, kind,
-          conversation: imageRequestConversation(ctx, canonicalKey),
+          provider: studioCfg?.provider, promptText, kind, conversation,
         });
+        // Retain the legacy explicitly pinned Flow preset path, but never
+        // accept an arbitrary old chat message as a fresh drawing request.
+        if (source?.stale && !(studioCfg?.provider === 'flow' && request.boundId === source.id)) {
+          sendJson({ ok: false, code: 'invalid_image_request_message', retryable: false,
+            error: '原生图指令已不在本轮，请用新消息明确提出画图要求。' }, 400, { safeError: true });
+          return true;
+        }
       } catch (error) {
-        if (error.code !== 'invalid_image_options') throw error;
-        sendJson({ ok: false, code: error.code, retryable: false, error: error.message }, 400, { safeError: true });
+        if (!['invalid_image_options', 'invalid_image_request_message', 'image_ledger_unavailable'].includes(error.code)) throw error;
+        sendJson({ ok: false, code: error.code, retryable: false, error: error.message },
+          error.code === 'image_ledger_unavailable' ? 503 : 400, { safeError: true });
         return true;
       }
-      const imageBody = request.boundId ? { ...body, requestMessageId: request.boundId } : body;
+      const boundId = request.boundId || source?.id;
+      const imageBody = boundId ? { ...body, requestMessageId: boundId } : body;
       const finishCaption = bindImageCaption(ctx, { canonicalKey, key, kind, id, body: imageBody, agentToken: req.headers['x-agent-token'],
         st: imageRequestConversation(ctx, canonicalKey), instruction: request.instruction });
       const trace = ctx.decisionTrace || globalThis.__hakimiDecisionTrace;
@@ -326,18 +340,23 @@ export function createSocialV2MediaRoutes(ctx, generateImage = generateStudioIma
       const task = imageRequestConversation(ctx, canonicalKey)?._activeImageTask;
       const activeId = task?.expiresAt > Date.now() && task.requestMessageIds?.length === 1
         ? String(task.requestMessageIds[0]) : '';
-      const origin = { key: canonicalKey, requesterUserId: igGuardRes.callerUserId,
+      const origin = { key: canonicalKey, requesterUserId: igGuardRes.callerUserId || source?.user,
         requestMessageId: imageBody.requestMessageId || activeId, taskId: task?.taskId };
       const watch = watchStudioRequest(ctx, canonicalKey, [origin.requestMessageId, ...request.referenceMessageIds]);
       const recoveryAllowed = platform === 'qq' && ['flow', 'codex'].includes(studioCfg?.provider)
         && task?.expiresAt > Date.now() && origin.taskId && origin.requesterUserId
         && task.requestMessageIds?.some(id => String(id) === String(origin.requestMessageId))
         && task.requesterUserIds?.some(uid => String(uid) === String(origin.requesterUserId));
-      if (recoveryAllowed) undelivered.clear(origin);
       let outFile = '';
       let qqSendStarted = false;
       let backupEngine = '';
       try {
+        // No await before the atomic claim. A second process could still have
+        // won the race since lookup; release both reservations in that case.
+        if (source) {
+          claim = studioLedger.claim(source.hash);
+          if (!claim) throw Object.assign(new Error('duplicate'), { code: 'image_claim_conflict' });
+        }
         const { refBuffers, assertCurrent, beforeImageSend } = await prepareImageReferences(ctx, {
           key, canonicalKey, platform, imageBody, request, agentToken: req.headers['x-agent-token'],
           checkRequest: watch.assertCurrent,
@@ -427,6 +446,8 @@ export function createSocialV2MediaRoutes(ctx, generateImage = generateStudioIma
         }
         // Per-call override. Do not mutate the shared studio or carry Flow credentials to Codex.
         assertCurrent();
+        if (recoveryAllowed) undelivered.clear(origin);
+        claim?.start();
         const genRes = await generateImage(request.directCodex ? { provider: 'codex' } : studioCfg, {
           agyConfig: ctx.cfg?.agy, dataDir: ctx.ROOT,
           prompt: promptText, referenceImages: refBuffers,
@@ -448,10 +469,11 @@ export function createSocialV2MediaRoutes(ctx, generateImage = generateStudioIma
         const sendRes = await ctx.sendGeneratedImageV2(canonicalKey, outFile, {
           replyToMessageId: body.replyToMessageId,
           atUserId: body.atUserId,
-          requesterUserIds: igGuardRes.callerUserId ? [igGuardRes.callerUserId] : [],
+          requesterUserIds: origin.requesterUserId ? [origin.requesterUserId] : [],
           ...(recoveryAllowed ? { imageTaskId: origin.taskId } : {}),
           beforeImageSend,
         });
+        claim?.finish('delivered');
         const { engineLabel } = genRes;
         ctx.log(`[imagegen] 已通过 ${engineLabel} 生成并发送图片 ${key} (${Math.round(genRes.elapsedMs / 1000)}s, ${Math.round(genRes.bytes / 1024)}KB${appliedRefImages.length ? `, 自动命中参考图=${appliedRefImages.map((x) => x.name).join('/')}` : ''})`);
         ctx.appendActivity(`${key} [reserved2] 发送 ${engineLabel} 生成图片`);
@@ -476,9 +498,17 @@ export function createSocialV2MediaRoutes(ctx, generateImage = generateStudioIma
           sendJson({ ok: false, code: 'outcome_unknown', retryable: false, error: '图片发送结果未确认，请检查会话，不要重新生成或发送。' }, 400, { safeError: true });
           return true;
         }
+        if (error?.code === 'image_claim_conflict' && source && !claim) {
+          let status;
+          try { status = studioLedger.lookup(source.hash); } catch {}
+          duplicateStudioReply(status || 'outcome_unknown', sendJson);
+          return true;
+        }
         if (recoveryAllowed && outFile && !watch.withdrawn() && error?._notSentOverWs === true && error?.status !== 403
           && !['moderation_blocked', 'outcome_unknown', 'generation_refused', 'account_flagged', 'verification_required'].includes(error.code)
-          && undelivered.keep({ ...origin, file: outFile, watch, seq: imageRequestConversation(ctx, canonicalKey)?.lastUnreadSeq })) {
+          && undelivered.keep({ ...origin, file: outFile, watch, recordDelivery: claim?.recordDelivery,
+            seq: imageRequestConversation(ctx, canonicalKey)?.lastUnreadSeq })) {
+          claim?.finish('not_sent');
           const limited = error instanceof ImageRateLimitError;
           const note = limited ? `请等待 ${error.retryAfterSeconds} 秒。` : '';
           sendJson({ ok: false, code: limited ? 'image_rate_limit' : 'delivery_not_sent', retryable: false,
@@ -486,6 +516,9 @@ export function createSocialV2MediaRoutes(ctx, generateImage = generateStudioIma
             error: `图已生成，确认没有发出。${note}原请求者可在任务开始后 10 分钟内在本会话说「补发图片」。请勿重画或自动重发。`,
           }, limited ? 429 : 400, { safeError: true });
           return true;
+        }
+        if (error?.code !== 'outcome_unknown' && (error?.retryable === false || error?._notSentOverWs === true)) {
+          claim?.finish('stopped');
         }
         if (error instanceof ImageRateLimitError) {
           sendJson({ ok: false, code: 'image_rate_limit', retryable: false, error: error.message, retryAfterSeconds: error.retryAfterSeconds }, 429);
@@ -508,6 +541,7 @@ export function createSocialV2MediaRoutes(ctx, generateImage = generateStudioIma
         }
         sendJson({ ok: false, error: `生图发送失败：${error?.message ?? error}` }, 500, { safeError: true });
       } finally {
+        claim?.close();
         if (outFile) {
           try { fs.unlinkSync(outFile); } catch {}
         }

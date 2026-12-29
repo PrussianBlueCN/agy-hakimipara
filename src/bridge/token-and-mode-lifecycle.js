@@ -540,6 +540,7 @@ export function createTokenAndModeLifecycle({
               silent: item.silent,
               media: item.media ?? [],
               wakeReason: item.wakeReason,
+              ...(item.triggerSeq ? { triggerSeq: item.triggerSeq } : {}),
               promptPreview: item.promptPreview || '',
               ...(item.eventId ? { eventId: item.eventId } : {}),
               ...(item.userText !== undefined ? { userText: item.userText } : {}),

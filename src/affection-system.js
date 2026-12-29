@@ -72,6 +72,7 @@ export const AFFECTION_STAGES = Object.freeze([
 
 export const DEFAULT_AFFECTION_CONFIG = Object.freeze({
   enabled: true,
+  relationshipMode: 'legacy',
   llmEvalEnabled: true,
   autoBackgroundEval: false,
   injectPromptStyle: true,
@@ -112,8 +113,11 @@ export function normalizeAffectionConfig(raw = {}, existing = DEFAULT_AFFECTION_
   const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
   const prev = existing && typeof existing === 'object' ? existing : DEFAULT_AFFECTION_CONFIG;
   const pickBool = (k, def) => (src[k] !== undefined ? Boolean(src[k]) : (prev[k] !== undefined ? Boolean(prev[k]) : def));
+  const mode = Object.hasOwn(src, 'relationshipMode') ? src.relationshipMode
+    : (Object.hasOwn(prev, 'relationshipMode') ? prev.relationshipMode : 'legacy');
   return {
     enabled: pickBool('enabled', DEFAULT_AFFECTION_CONFIG.enabled),
+    relationshipMode: mode === 'quality' ? 'quality' : 'legacy',
     llmEvalEnabled: pickBool('llmEvalEnabled', DEFAULT_AFFECTION_CONFIG.llmEvalEnabled),
     autoBackgroundEval: pickBool('autoBackgroundEval', DEFAULT_AFFECTION_CONFIG.autoBackgroundEval),
     injectPromptStyle: pickBool('injectPromptStyle', DEFAULT_AFFECTION_CONFIG.injectPromptStyle),
@@ -299,13 +303,65 @@ export function roundDimensionScore(val) {
   return Object.is(rounded, -0) ? 0 : rounded;
 }
 
-/**
- * 结合好感度、信任度与亲密度判定复合关系姿态，让不同维度组合呈现差异化相处质感。
- */
-export function resolveCompositeRelationshipProfile({ affinity = 0, trust = 0, intimacy = 0 } = {}) {
+// 只使用实际生效的事件时间，不用最后发言时间推断冲突，也不把旧印象当成本轮事件。
+export function resolveRelationshipToneContext(row, nowMs = Date.now()) {
+  const context = {
+    relationshipMode: 'quality',
+    familiarity: roundDimensionScore(row?.familiarity),
+    recentHurt: false,
+    recentRepair: false,
+  };
+  let state = row?.relationship_limits_json;
+  if (typeof state === 'string') {
+    try { state = JSON.parse(state); } catch { return context; }
+  }
+  const hurt = state?.lastHurtAt;
+  const apology = state?.lastApologyAt;
+  if (Number.isFinite(hurt) && hurt > 0 && Number.isFinite(nowMs) && nowMs >= hurt && nowMs - hurt < 86_400_000) {
+    context.recentRepair = Number.isFinite(apology) && apology >= hurt && apology <= nowMs;
+    context.recentHurt = !context.recentRepair;
+  }
+  return context;
+}
+
+export function hasRecentRelationshipHurt(row, nowMs = Date.now()) {
+  return resolveRelationshipToneContext(row, nowMs).recentHurt;
+}
+
+// 分开决定说话意愿、接梗、托付和交心的尺度。熟悉、信任和过去的亲密都不抵消当下的边界。
+function qualityRelationshipProfile(aff, tru, intm, familiarity, recentHurt, recentRepair) {
+  const familiar = familiarity >= 20;
+  const guarded = aff < 20 || recentHurt || recentRepair;
+  let tone;
+  if (recentRepair && !recentHurt) {
+    tone = ['repairing', '逐步缓和', '语气可以放松些，保留边界，别主动翻旧账或勉强和好。'];
+  } else if (aff < 0) {
+    tone = ['distant', familiar ? '熟悉但疏远' : '保持距离', '简短平和，越界时可以直接说不。'];
+  } else if (recentHurt) {
+    tone = ['reserved', '暂时留点距离', '正常回应正事，先不主动打趣或用亲昵称呼，别翻旧账。'];
+  } else if (aff < 20) {
+    tone = ['neutral', familiar ? '熟悉但平淡' : '普通相处', '自然礼貌，不必热络。'];
+  } else if (aff < 40) {
+    tone = ['friendly', '相处愉快', '轻松接话，双方都乐在其中时可以互相打趣。'];
+  } else {
+    tone = ['warm', '愿意多聊', '可以主动关心和接梗，留意对方是否愿意继续。'];
+  }
+  const [key, label, warmth] = tone;
+  const recall = familiar ? '认得对方，记得有来由的老梗。' : '不假定已有默契。';
+  const reliability = tru >= 50 ? '对明确承诺可多些信赖。' : '重要承诺需核实。';
+  const openness = !guarded && intm >= 35 ? '合适时可聊共同经历，守住隐私。' : '把握分寸，不主动深聊私事。';
+  return { key, label, icon: guarded ? '🌿' : '😊', hint: warmth + recall + reliability + openness };
+}
+
+export function resolveCompositeRelationshipProfile({
+  affinity = 0, trust = 0, intimacy = 0, familiarity = 0, relationshipMode = 'legacy', recentHurt = false, recentRepair = false,
+} = {}) {
   const aff = roundAffectionScore(affinity);
   const tru = roundDimensionScore(trust);
   const intm = roundDimensionScore(intimacy);
+  if (relationshipMode === 'quality') {
+    return qualityRelationshipProfile(aff, tru, intm, roundDimensionScore(familiarity), recentHurt === true, recentRepair === true);
+  }
 
   if (aff < 0) {
     return {
@@ -442,6 +498,10 @@ export function formatMultiDimAffectionPrompt({
   affinity = 0,
   trust = 0,
   intimacy = 0,
+  familiarity = 0,
+  relationshipMode = 'legacy',
+  recentHurt = false,
+  recentRepair = false,
   locked = false,
   imprint = null,
   milestones = [],
@@ -452,8 +512,14 @@ export function formatMultiDimAffectionPrompt({
   const aff = roundAffectionScore(affinity);
   const tru = roundDimensionScore(trust);
   const intm = roundDimensionScore(intimacy);
+  const comp = resolveCompositeRelationshipProfile({
+    affinity: aff, trust: tru, intimacy: intm, familiarity, relationshipMode, recentHurt, recentRepair,
+  });
+  if (relationshipMode === 'quality') {
+    // 旧阶段会把好感直接解读成“已经混熟”。只提供当前分寸，不附上分数、评语或流水。
+    return `【相处·${comp.label}】${includeHint ? comp.hint : ''}`;
+  }
   const stage = resolveAffectionStage(aff);
-  const comp = resolveCompositeRelationshipProfile({ affinity: aff, trust: tru, intimacy: intm });
   const lockTag = locked ? '🔒' : '';
   const dimSeg = (tru > 0 || intm > 0) ? ` 信任:${tru} 亲密:${intm}` : '';
   const streakSeg = Number(streakDays) >= 3 ? ` 连伴:${streakDays}天` : '';

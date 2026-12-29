@@ -914,7 +914,32 @@ document.getElementById('affSearchInput')?.addEventListener('input', (ev) => {
 document.getElementById('affRefreshBtn')?.addEventListener('click', () => {
   void loadMemAffectionTab({ fillConfig: true });
 });
+// 评分方式单独保存，避免其他 affCfg 控件的自动保存顺带切换规则。
+document.getElementById('memAffModeSwitch')?.addEventListener('click', async function () {
+  const mode = memUiState.affData?.config?.relationshipMode;
+  if (this.disabled || (mode !== 'legacy' && mode !== 'quality')) return;
+  const next = mode === 'quality' ? 'legacy' : 'quality';
+  this.disabled = true;
+  try {
+    const r = await api('/api/memory-v2/affection/config', 'POST', { relationshipMode: next });
+    if (!r?.ok || r.config?.relationshipMode !== next) {
+      showConsoleToast('❌ ' + (r?.error || '未确认评分方式，请刷新后核对'));
+      return;
+    }
+    memUiState.affData.config = r.config;
+    syncMemAffectionMode(r.config);
+    showConsoleToast(next === 'quality' ? '已改用相处质量评分' : '已切回原有评分规则');
+    await loadMemAffectionTab();
+    if (memUiState.overview) void refreshSqliteMemoryOverview({ force: true });
+  } catch {
+    showConsoleToast('⚠️ 没收到切换结果，请刷新核对评分方式');
+    await loadMemAffectionTab();
+  } finally {
+    this.disabled = false;
+  }
+});
 document.getElementById('affCfgSaveBtn')?.addEventListener('click', async function () {
+  if (!memAffConfigLoaded || !memUiState.affData?.config) return;
   this.disabled = true;
   try {
     const body = {
@@ -926,15 +951,17 @@ document.getElementById('affCfgSaveBtn')?.addEventListener('click', async functi
       mergeAllUserAffection: Boolean(document.getElementById('affCfgMergeAllUsers')?.checked),
       moodLinkEnabled: Boolean(document.getElementById('affCfgMoodLink')?.checked),
       antiSpamDiminish: Boolean(document.getElementById('affCfgAntiSpam')?.checked),
-      decayEnabled: Boolean(document.getElementById('affCfgDecayEnabled')?.checked),
       highDamperThreshold: Number(document.getElementById('affCfgHighThreshold')?.value ?? 40),
       highDamperMultiplier: Number(document.getElementById('affCfgHighMultiplier')?.value ?? 0.5),
       negativeSpiralLimit: Number(document.getElementById('affCfgSpiralLimit')?.value ?? 2),
       dailyMaxDrop: Number(document.getElementById('affCfgDailyMaxDrop')?.value ?? 12),
-      passiveWarmupCap: Number(document.getElementById('affCfgWarmupCap')?.value ?? 24),
-      decayGraceDays: Number(document.getElementById('affCfgDecayGraceDays')?.value ?? 7),
-      decayDailyRate: Number(document.getElementById('affCfgDecayDailyRate')?.value ?? 0.35),
-      decayFloor: Number(document.getElementById('affCfgDecayFloor')?.value ?? 20),
+      ...(memUiState.affData.config.relationshipMode === 'quality' ? {} : {
+        passiveWarmupCap: Number(document.getElementById('affCfgWarmupCap')?.value ?? 24),
+        decayEnabled: Boolean(document.getElementById('affCfgDecayEnabled')?.checked),
+        decayGraceDays: Number(document.getElementById('affCfgDecayGraceDays')?.value ?? 7),
+        decayDailyRate: Number(document.getElementById('affCfgDecayDailyRate')?.value ?? 0.35),
+        decayFloor: Number(document.getElementById('affCfgDecayFloor')?.value ?? 20),
+      }),
     };
     const r = await api('/api/memory-v2/affection/config', 'POST', body);
     if (r?.ok) {

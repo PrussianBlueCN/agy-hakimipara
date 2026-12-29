@@ -104,12 +104,52 @@ export function isQqFollowupReaction(st, uid, event, incoming, now = Date.now())
   return !incoming?.atSelf && !incoming?.quoteTargetIsSelf;
 }
 
-export function recordCatchReplyParticipant(st, speakerUid, nowMs = Date.now()) {
+// A second callout can be withdrawn before it is answered. Keep only bounded,
+// in-memory counters and origin IDs so it cannot erase a prior valid window.
+const MAX_PRIOR_CALLOUTS = 32;
+const canResume = (entry, now) => entry && now >= entry.at && now - entry.at <= CATCH_REPLY_WINDOW_MS
+  && entry.rounds < CATCH_REPLY_MAX_ROUNDS && entry.otherMsgs <= CATCH_REPLY_MAX_OTHER_MSGS;
+const priorWindows = (entry, now) => Array.isArray(entry?.prior)
+  ? entry.prior.filter(p => canResume(p, now)) : [];
+
+export function catchReplySourceId(st, speakerUid) {
+  return st?._catchReplyMap?.get(String(speakerUid ?? '').trim())?.messageId || '';
+}
+
+export function retractCatchReplyParticipant(st, messageId, nowMs = Date.now()) {
+  const id = String(messageId ?? '').trim();
+  if (!id || !(st?._catchReplyMap instanceof Map)) return;
+  for (const [uid, entry] of st._catchReplyMap) {
+    if (!entry?.messageId) continue;
+    const prior = priorWindows(entry, nowMs).filter(p => p.messageId !== id);
+    if (entry.messageId !== id) {
+      entry.prior = prior;
+    } else if (prior.length) {
+      st._catchReplyMap.set(uid, { ...prior.shift(), prior });
+    } else {
+      st._catchReplyMap.delete(uid);
+    }
+  }
+}
+
+export function recordCatchReplyParticipant(st, speakerUid, nowMs = Date.now(), messageId = '') {
   const uid = String(speakerUid || '').trim();
   if (!st || !uid) return;
   if (!(st._catchReplyMap instanceof Map)) st._catchReplyMap = new Map();
+  const id = String(messageId ?? '').trim();
+  const entry = { at: nowMs, rounds: 0, otherMsgs: 0 };
+  if (id && id !== '0') {
+    const last = st._catchReplyMap.get(uid);
+    const prior = priorWindows(last, nowMs);
+    if (last?.messageId === id || prior.some(p => p.messageId === id)) return;
+    if (canResume(last, nowMs)) {
+      prior.unshift({ messageId: last.messageId, at: last.at, rounds: last.rounds, otherMsgs: last.otherMsgs });
+    }
+    entry.messageId = id;
+    entry.prior = prior.slice(0, MAX_PRIOR_CALLOUTS);
+  }
   st._catchReplyMap.delete(uid);
-  st._catchReplyMap.set(uid, { at: nowMs, rounds: 0, otherMsgs: 0 });
+  st._catchReplyMap.set(uid, entry);
   for (const [k, v] of st._catchReplyMap.entries()) {
     if (!v || (nowMs - v.at) > CATCH_REPLY_WINDOW_MS) st._catchReplyMap.delete(k);
   }
@@ -137,16 +177,19 @@ export function evaluateCatchReplyFollowup(st, speakerUid, event, effectiveSelfI
       st._catchReplyMap.delete(k);
       continue;
     }
-    if (k === uid) {
-      if (!mentionsOther && entry.rounds < CATCH_REPLY_MAX_ROUNDS && entry.otherMsgs <= CATCH_REPLY_MAX_OTHER_MSGS) {
-        entry.rounds += 1;
-        entry.otherMsgs = 0;
-        entry.at = nowMs;
-        matched = true;
+    // Charge the same intervening messages to older, still-valid windows.
+    // Retracting the latest callout must not mint another five replies.
+    if (entry.prior) entry.prior = priorWindows(entry, nowMs);
+    if (k !== uid) {
+      for (const p of entry.prior || []) p.otherMsgs += 1;
+      if (++entry.otherMsgs > CATCH_REPLY_MAX_OTHER_MSGS) st._catchReplyMap.delete(k);
+    } else if (!mentionsOther && canResume(entry, nowMs)) {
+      for (const p of [entry, ...(entry.prior || [])]) {
+        p.rounds += 1;
+        p.otherMsgs = 0;
+        p.at = nowMs;
       }
-    } else {
-      entry.otherMsgs += 1;
-      if (entry.otherMsgs > CATCH_REPLY_MAX_OTHER_MSGS) st._catchReplyMap.delete(k);
+      matched = true;
     }
   }
   return matched;

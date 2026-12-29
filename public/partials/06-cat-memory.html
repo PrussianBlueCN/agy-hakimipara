@@ -337,7 +337,7 @@
           <div class="mem-card-head" style="flex-wrap:wrap;gap:10px">
             <div>
               <strong><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19.5 12.6 12 20l-7.5-7.4A4.9 4.9 0 0 1 12 6.3a4.9 4.9 0 0 1 7.5 6.3Z"/></svg>六级好感度系统</strong>
-              <div class="meta">按上下文动态调节 6 阶关系（-20 ~ 100），内置熟人斗嘴阻尼防崩，支持手动改分与锁定。</div>
+              <div class="meta">好感分为六档（-20 至 100），支持手动改分与锁定。</div>
             </div>
             <div class="row" style="gap:8px;flex-wrap:wrap">
               <select id="affGroupFilter" aria-label="按群筛选好感度" style="max-width:170px">
@@ -349,6 +349,14 @@
           </div>
 
           <div id="affStageBar" class="mem-filter-pills" style="margin-top:10px;flex-wrap:wrap;gap:6px"></div>
+
+          <div id="memAffModePanel" class="lg-inset-box u-mt-10" hidden>
+            <div class="row" style="gap:10px;flex-wrap:wrap;align-items:center">
+              <strong id="memAffModeLabel"></strong>
+              <button type="button" class="small" id="memAffModeSwitch" aria-describedby="memAffModeHelp"></button>
+            </div>
+            <div class="meta" id="memAffModeHelp" style="margin-top:4px"></div>
+          </div>
 
           <details id="affConfigDetails" class="lg-inset-box u-mt-10" style="padding:10px 12px">
             <summary style="cursor:pointer;font-weight:600;font-size:13px"><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2.8 19.5 6v5.7c0 4.9-3.2 8.7-7.5 10.1-4.3-1.4-7.5-5.2-7.5-10.1V6L12 2.8Z"/></svg>好感阻尼与动态评估参数</summary>
@@ -383,8 +391,8 @@
 
         <div class="mem-glass-card u-mt-12">
           <div class="mem-card-head">
-            <strong><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 4h11a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Z"/><path d="M8.5 9h7M8.5 13h7M8.5 17h4.5"/></svg>最近好感度变动与阻尼防崩记录</strong>
-            <span class="meta">自动记录原始分差、阻尼削减比例、原因与锁定操作</span>
+            <strong><svg class="lg-sf-ico" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 4h11a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Z"/><path d="M8.5 9h7M8.5 13h7M8.5 17h4.5"/></svg>最近关系记录</strong>
+            <span class="meta">查看分数变化、限幅原因和锁定记录</span>
           </div>
           <div id="affRecentLogsList" class="mem-event-timeline" style="max-height:240px;margin-top:8px">
             <div class="mem-empty-hint">暂无好感度变动记录</div>

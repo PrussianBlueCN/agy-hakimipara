@@ -3,6 +3,7 @@ import { recordReplySuccess } from '../reply-completion.js';
 import { alignStreamedTailBubbles } from './reply-delivery.js';
 import { classifyGroupSendError } from '../onebot/group-send-recovery.js';
 import { applyFastAffection } from '../affection-mood.js';
+import { isQualityMode, qualityTurnAllowed, qualityTurnTarget } from '../relationship-event-inputs.js';
 import { sessionSendConfig } from '../send-limits.js';
 import { buildAssistantStickerRecord, evaluateContinuationRateLimit, hasRecentCrossChannelEcho, raceAutoVoiceWithTimeout, resolveAutoVoiceTimeoutMs } from './outbound-reply-pipeline.js';
 import { canStreamIncomingReply } from './group-member-reply-resolver.js';
@@ -692,6 +693,11 @@ export function createMuxAndNoticeRuntime({
                       const parsedTarget = parsePlatformKey(key);
                       const isGrp = parsedTarget?.kind === 'group';
                       const grpId = isGrp ? String(parsedTarget.id) : '';
+                      const quality = isQualityMode(cfg);
+                      const hasAffection = fastEnv.affectionDelta !== undefined || fastEnv.affectionTrustDelta !== undefined
+                        || fastEnv.affectionIntimacyDelta !== undefined || (quality && fastEnv.affectionEvent);
+                      const qualityTarget = hasAffection && qualityTurnAllowed(cfg) && !activeRoamTurn && fastEnv.throughSeq !== 0
+                        ? qualityTurnTarget(stFast, key, readThroughSeqV2(stFast), fastEnv.affectionTarget) : null;
                       const permCheck = streamSt?.permEvaluated
                         ? { allowed: !streamSt.abortedByPerm }
                         : (isGrp
@@ -1009,6 +1015,7 @@ export function createMuxAndNoticeRuntime({
                                   if (sentFast.length > 0 && !fastReplyFirstSentAt) {
                                     fastReplyFirstSentAt = fastSentDoneAt;
                                   }
+                                  if (quality && hasAffection && sentFast.length) stFast.lastAffectionEvalAt = nowFast;
                                   recordSentMessagesV2(key, sentFast);
                                   firstFastEmitted = true;
                                   if (sentFast.length > 0 || deferredTailLive.length > 0) {
@@ -1044,20 +1051,21 @@ export function createMuxAndNoticeRuntime({
                               }
                               if (
                                 !ownerContext?.isTargetKey?.(key)
-                                && (fastEnv.affectionDelta !== undefined || fastEnv.affectionTrustDelta !== undefined || fastEnv.affectionIntimacyDelta !== undefined)
+                                && hasAffection
                                 && typeof sqliteMemory?.applyAffectionDelta === 'function'
+                                && (quality ? qualityTarget && qualityTurnAllowed(getCfg()) : !isQualityMode(getCfg()))
                               ) {
                                 try {
-                                  const poolMsgs = [...(Array.isArray(stFast.unread) ? stFast.unread : []), ...(Array.isArray(stFast.recentMessages) ? stFast.recentMessages : [])]
+                                  const poolMsgs = quality ? [] : [...(Array.isArray(stFast.unread) ? stFast.unread : []), ...(Array.isArray(stFast.recentMessages) ? stFast.recentMessages : [])]
                                     .filter((m) => m && !m.isSelf);
                                   const wantTgt = String(fastEnv.affectionTarget || '').trim();
                                   const matchedMsg = (wantTgt
                                     ? poolMsgs.findLast((m) => String(m.userId || '') === wantTgt || String(m.sender || '').includes(wantTgt))
                                     : null) || poolMsgs.at(-1) || null;
-                                  const tgtUserId = matchedMsg?.userId ? String(matchedMsg.userId) : (!isGrp ? String(parsedTarget?.id || '') : '');
-                                  const tgtNick = String(matchedMsg?.sender || wantTgt || tgtUserId || '').trim();
+                                  const tgtUserId = qualityTarget?.userId ?? (matchedMsg?.userId ? String(matchedMsg.userId) : (!isGrp ? String(parsedTarget?.id || '') : ''));
+                                  const tgtNick = qualityTarget?.nickname ?? String(matchedMsg?.sender || wantTgt || tgtUserId || '').trim();
                                   if (tgtUserId || tgtNick) {
-                                    applyFastAffection(sqliteMemory, companionState, fastEnv, isGrp ? grpId : '', tgtUserId, tgtNick);
+                                    applyFastAffection(sqliteMemory, companionState, fastEnv, qualityTarget?.groupId ?? (isGrp ? grpId : ''), tgtUserId, tgtNick, qualityTarget?.eventId);
                                     stFast.lastAffectionEvalAt = nowFast;
                                   }
                                 } catch {}

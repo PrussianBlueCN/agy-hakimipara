@@ -1,5 +1,6 @@
 import { isHeartShareTurn } from '../bridge/owner-heart-share.js';
 import { applyAffectionMood } from '../affection-mood.js';
+import { isQualityMode, qualityEventFields, qualityTurnAllowed, qualityTurnTarget } from '../relationship-event-inputs.js';
 import { collectToolDiaryTags } from '../bridge/role-diary-turn.js';
 import { recordReplySuccess } from '../reply-completion.js';
 import { sessionSendConfig } from '../send-limits.js';
@@ -848,7 +849,10 @@ export function createSocialV2CoreRoutes(ctx) {
       const hasTrustDelta = reqTrustDelta !== undefined && Math.abs(reqTrustDelta) >= 0.05;
       const hasIntimacyDelta = reqIntimacyDelta !== undefined && Math.abs(reqIntimacyDelta) >= 0.05;
       const hasAffEvent = Boolean(String(body.affectionEmotionLabel || '').trim() || String(body.affectionMilestone || '').trim());
-      const hasInlineAffection = Boolean(hasAffDelta || hasTrustDelta || hasIntimacyDelta || hasAffEvent);
+      const quality = isQualityMode(ctx.cfg);
+      const hasInlineAffection = Boolean(hasAffDelta || hasTrustDelta || hasIntimacyDelta || hasAffEvent || (quality && body.affectionEvent));
+      const qualityTgt = hasInlineAffection && qualityTurnAllowed(ctx.cfg)
+        ? qualityTurnTarget(st, key, ctx.readThroughSeqV2?.(st), body.affectionTarget) : null;
       try {
         const useFastReturn = sendCfg.fastReturnAfterFirst !== false;
         const stickerDelayMs = Number.isFinite(Number(sendCfg.stickerGapMs))
@@ -1053,20 +1057,13 @@ export function createSocialV2CoreRoutes(ctx) {
         }
 
         let affectionApplied = null;
-        if (
-          !ctx.ownerContext?.isTargetKey?.(key)
-          && sentMessages.length > 0
-          && hasInlineAffection
+        if (!ctx.ownerContext?.isTargetKey?.(key) && sentMessages.length > 0 && hasInlineAffection
           && typeof ctx.sqliteMemory?.applyAffectionDelta === 'function'
-        ) {
+          && (quality ? qualityTurnAllowed(ctx.cfg) : !isQualityMode(ctx.cfg))) {
           try {
-            const tgt = resolveAffectionTargetFromSession(st, key, {
-              target: body.affectionTarget,
-              replyToMessageId,
-              quotedInfo,
-              atUserId,
-              visibleThroughSeq: effectiveVisibleSeq,
-              prevReadThroughSeq: preAckPrevReadSeq,
+            const tgt = quality ? qualityTgt || {} : resolveAffectionTargetFromSession(st, key, {
+              target: body.affectionTarget, replyToMessageId, quotedInfo, atUserId,
+              visibleThroughSeq: effectiveVisibleSeq, prevReadThroughSeq: preAckPrevReadSeq,
               reasonText: [body.affectionReason, body.affectionEmotionLabel, body.affectionMilestone].filter(Boolean).join(' '),
               outgoingText: messages.join(' '),
             });
@@ -1083,6 +1080,7 @@ export function createSocialV2CoreRoutes(ctx) {
                 milestone: String(body.affectionMilestone || '').trim().slice(0, 60),
                 reason: String(body.affectionReason || '对话互动好感动态评估').slice(0, 100),
                 isFriendlyBanter: Boolean(body.affectionFriendlyBanter),
+                ...(quality ? qualityEventFields(body.affectionEvent, tgt.eventId) : {}),
                 source: 'llm_turn',
               });
               st.lastAffectionEvalAt = now;
@@ -1091,6 +1089,8 @@ export function createSocialV2CoreRoutes(ctx) {
                 ctx.log(`[affection] ${key} ${affectionApplied.nickname}: 好感 ${affectionApplied.beforeScore} -> ${affectionApplied.afterScore} (${sign}${affectionApplied.appliedDelta ?? 0}), 信任=${affectionApplied.trust ?? 0}, 亲密=${affectionApplied.intimacy ?? 0}${affectionApplied.damperNote ? ` (${affectionApplied.damperNote})` : ''} [${affectionApplied.afterStage?.label}]`);
                 applyAffectionMood(ctx.companionState, affectionApplied, body.affectionFriendlyBanter);
               }
+            } else if (quality) {
+              affectionApplied = { ok: false, skipped: true, damperNote: '无法唯一确认本轮发言人与消息，未计分' };
             } else if (tgt.ambiguous) {
               const candStr = (tgt.candidateNames || []).join('、');
               ctx.log(`[affection] ${key} 本轮群聊有多位成员发言（${candStr}）且未指定 affectionTarget，已跳过好感变更防加错对象`);
@@ -1144,6 +1144,7 @@ export function createSocialV2CoreRoutes(ctx) {
                 }
               : {
                   ok: affectionApplied.ok,
+                  ...(quality ? { skipped: Boolean(affectionApplied.skipped) } : {}),
                   target: affectionApplied.nickname || affectionApplied.userId || '',
                   locked: Boolean(affectionApplied.locked),
                   appliedDelta: affectionApplied.appliedDelta ?? 0,

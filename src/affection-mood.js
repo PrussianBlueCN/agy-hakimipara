@@ -1,3 +1,5 @@
+import { qualityEventFields } from './relationship-event-inputs.js';
+
 export function applyAffectionMood(companion, result, friendly) {
   const delta = Number(result?.appliedDelta);
   if (!Number.isFinite(delta) || !delta || result?.ok === false || (delta < 0 && friendly)) return;
@@ -11,7 +13,7 @@ export function applyAffectionMood(companion, result, friendly) {
   } catch { /* A mood update must not invalidate an already committed score. */ }
 }
 
-export function applyFastAffection(sqliteMemory, companionState, fastEnv, groupId, tgtUserId, tgtNick) {
+export function applyFastAffection(sqliteMemory, companionState, fastEnv, groupId, tgtUserId, tgtNick, eventId) {
   const applied = sqliteMemory.applyAffectionDelta({
     groupId,
     userId: tgtUserId,
@@ -21,6 +23,7 @@ export function applyFastAffection(sqliteMemory, companionState, fastEnv, groupI
     intimacyDelta: fastEnv.affectionIntimacyDelta,
     reason: String(fastEnv.affectionReason || '极速单轮互动好感动态评估').slice(0, 100),
     isFriendlyBanter: Boolean(fastEnv.affectionFriendlyBanter),
+    ...(eventId ? qualityEventFields(fastEnv.affectionEvent, eventId) : {}),
     source: 'llm_turn',
   });
   applyAffectionMood(companionState, applied, fastEnv.affectionFriendlyBanter);

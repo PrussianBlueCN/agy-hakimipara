@@ -102,7 +102,7 @@ for (const key of [dm, group]) {
   test('只遵从绑定的原消息，两个工具不采纳其他人的插话、画面提示或模型自拟配文 · ' + key, async () => {
     for (const route of [generated, native]) {
       const f = fixture(key, '帮我画一只小猫，配文「三月的风。」');
-      f.state.unread.push({ messageId: '44', userId: '104', plain: '帮我画一只小狗，只发图' });
+      f.state.unread.push({ messageId: '44', userId: key === dm ? '101' : '104', plain: '帮我画一只小狗，只发图' });
       f.ctx.activeTurnReadOnlyLeases = new Map([[key, {
         imageGenUserIds: ['101', '104'], allowedCategories: ['imageGen', 'imageSend'], expiresAt: Date.now() + 60000,
       }]]);
@@ -194,7 +194,11 @@ for (const key of [dm, group]) {
     assert.equal(isImageCaptionLocked(f.state, token), false);
     assert.equal(f.texts.length, 0);
     delete f.ctx.duringGeneration;
-    assert.equal((await f.image()).captionSent, true);
+    const charges = f.charges.length;
+    assert.equal((await f.image()).requestStatus, 'delivered');
+    assert.deepEqual([f.calls.length, f.images.length, f.texts.length, f.charges.length], [1, 1, 0, charges]);
+    f.state.unread = [{ ...f.state.unread[0], messageId: '45' }];
+    assert.equal((await f.image({ requestMessageId: '45' })).captionSent, true);
     endImageCaptionTurn(before, 'old');
     assert.equal(isImageCaptionLocked(f.state, token), true);
     assert.deepEqual(f.texts, [say]);
