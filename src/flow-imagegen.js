@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
-import { flowPreset, FLOW_ASPECTS } from './flow-options.js';
+import { checkFlowBackground, flowPreset, FLOW_ASPECTS } from './flow-options.js';
 import { moderationError } from './image-moderation.js';
 import { detectRefImageMime } from './ref-image-lib.js';
 
@@ -101,9 +101,9 @@ export async function generateImageWithFlow({
   if (!text || text.length > 3000) throw new Error('请输入 1 至 3000 字的画面描述。');
   if (!outputDir) throw new Error('未指定图片输出目录。');
   const references = encodeReferences(referenceImages);
-  if (transparent) throw unavailable('不支持指定透明背景');
+  checkFlowBackground(transparent);
   const aspect = String(shape).trim().split(/\s+/)[0];
-  if (!FLOW_ASPECTS.includes(aspect)) throw unavailable('不支持该画幅');
+  if (!FLOW_ASPECTS.includes(aspect)) throw flowError('invalid_image_options', '不支持该画幅。');
   // Version the endpoint for overrides so an older bridge cannot silently use 2.1.
   const versioned = model !== undefined || resolution !== undefined;
   const preset = flowPreset({model, resolution});
@@ -116,7 +116,12 @@ export async function generateImageWithFlow({
     if (payload.code === 'invalid_preset') throw flowError('invalid_image_options', '不支持所选模型和分辨率组合。');
     if (payload.code === 'moderation_blocked') throw moderationError('Google Flow');
     if (payload.code === 'generation_refused') throw flowError('generation_refused', '拒绝生成图片，已停止，请勿重试。');
-    if (payload.code === 'account_flagged') throw flowError('account_flagged', '账号需要人工检查，已停止，请勿重试。');
+    if (payload.code === 'account_flagged' || payload.code === 'verification_required') {
+      if (payload.reason === 'review_pending') throw flowError(payload.code, '仍在等待人工检查，本次未提交。请勿重试。');
+      throw flowError(payload.code, payload.code === 'account_flagged'
+        ? '提示异常活动，已暂停。请检查官方网页，请勿重试。'
+        : '需要在官方网页完成验证，已暂停。请勿重试。');
+    }
     // A gateway 429, contradictory artifact or new error shape cannot authorize a second provider.
     if ((status === 409 || status === 503) && Object.keys(payload).every(k => ['ok','code','reason'].includes(k))) {
       if (payload.code === 'flow_unavailable' && payload.reason === 'quota') {

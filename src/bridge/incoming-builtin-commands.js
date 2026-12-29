@@ -4,7 +4,7 @@ import { parseCqCodeToSegments } from '../onebot-client.js';
 import { hasOnlyTextSegments } from './incoming-preprocess.js';
 
 const groupHeartActions = new Set(['状态', '本群开启', '开启', '暂停', '撤销', '停用', '恢复', '清空']);
-const heartActionsWithItem = new Set(['撤销', '停用', '恢复', '清空', '完成', '免打扰']);
+const heartActionsWithItem = new Set(['撤销', '停用', '恢复', '清空', '完成', '放下', '免打扰']);
 
 // OneBot forwards message_sent echoes to the chat pipeline too. Their user_id
 // can name the recipient, so never count them as that person's own words.

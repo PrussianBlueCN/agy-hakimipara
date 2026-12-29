@@ -8,12 +8,12 @@ import test from 'node:test';
 import { generateFlowFirst, generateStudioImage } from '../src/studio-image.js';
 import { generateImageWithFlow } from '../src/flow-imagegen.js';
 
-import { image } from './flow-test-fixture.mjs';
+import { image, mockFlowSocket } from './flow-test-fixture.mjs';
 const png = Buffer.from(image, 'base64');
 
 async function bridge(t, respond) {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'flow-test-'));
-  const socketPath = process.platform === 'win32' ? '\\\\.\\pipe\\' + path.basename(tmp) : path.join(tmp, 'mock.sock');
+  const socketPath = mockFlowSocket(tmp);
   const outputDir = path.join(tmp, 'out');
   const requests = [];
   const server = http.createServer(async (req, res) => {
@@ -55,13 +55,17 @@ test('Flow sends only the drawing fields and writes the returned single image pr
 });
 
 test('Flow permits fallback only for requests known not to be submitted', async t => {
-  const { generate, requests, socketPath } = await bridge(t, res => {
+  const { generate, requests, socketPath, outputDir } = await bridge(t, res => {
     res.writeHead(503);
     res.end(JSON.stringify({ ok: false, code: 'flow_unavailable' }));
   });
   const down = { code: 'flow_unavailable' };
   await assert.rejects(generate({ socketPath: socketPath + '.missing' }), down);
-  await assert.rejects(generate({ transparent: true }), down);
+  const unsupported = { code: 'invalid_image_options', retryable: false };
+  await assert.rejects(generate({ transparent: true }), unsupported);
+  await assert.rejects(generate({ shape: '17:5 landscape' }), unsupported);
+  await assert.rejects(generateFlowFirst({ prompt: 'cat', socketPath, outputDir, transparent: true, fallback: true }, generateImageWithFlow, null,
+    () => assert.fail('An unsupported flag cannot trigger a second provider')), unsupported);
   await assert.rejects(generate({ timeoutMs: 0 }), down);
   await assert.rejects(generate({ referenceImages: [png,png,png,png] }), /3 张/);
   await assert.rejects(generate({ referenceImages: [Buffer.from('bad')] }), /参考图无效/);
@@ -102,7 +106,7 @@ test('Only known quota refusals with no artifact permit a single secondary engin
 test('Flow refusals and ambiguous responses never retry, leak raw errors or trust returned paths', async t => {
   let response;
   const { generate, requests, outputDir } = await bridge(t, res => res.end(JSON.stringify(response)));
-  const cases = ['moderation_blocked', 'generation_refused', 'account_flagged', 'outcome_unknown'];
+  const cases = ['moderation_blocked', 'generation_refused', 'account_flagged', 'verification_required', 'outcome_unknown'];
   for (const code of cases) {
     response = { ok: false, code, message: 'private prompt' };
     await assert.rejects(generate(), err => err.code === code && !err.retryable && !err.message.includes('private'));
@@ -111,7 +115,7 @@ test('Flow refusals and ambiguous responses never retry, leak raw errors or trus
     response = { ok: true, image: bad };
     await assert.rejects(generate(), { code: 'outcome_unknown' });
   }
-  assert.equal(requests.length, 8);
+  assert.equal(requests.length, cases.length + 4);
   await assert.rejects(fs.stat(outputDir), { code: 'ENOENT' });
 });
 

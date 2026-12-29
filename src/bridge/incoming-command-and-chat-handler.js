@@ -587,7 +587,11 @@ export function createIncomingCommandAndChatHandler({
         && event.message.map((seg) => seg.data.text).join('').trim() === String(plainContent || '').trim();
       const iceHumanReply = kind === 'group' && incomingChannel === 'qq' && quoteTargetIsSelf && quotedMessageId
         && event.self_id != null && matchesIncomingSender(kind, id, event, prep) && !mediaList.length && !allForwardIds.length;
-      const incoming = appendSocialV2Message(key, sender, textContent, plainContent, quoteTargetIsSelf, isOwner, event.message_id ?? event.msg_id ?? null, mediaList, event.user_id ?? null, allForwardIds, receivedAt, habitEvidence, quotedMessageId, { atSelf: !!explicitAtSelfForBot, iceHumanReply: !!iceHumanReply });
+      const sentAt = kind === 'private' && incomingChannel === 'qq' && habitEvidence ? Number(event.time) * 1000 : 0;
+      const incoming = appendSocialV2Message(key, sender, textContent, plainContent, quoteTargetIsSelf, isOwner, event.message_id ?? event.msg_id ?? null, mediaList, event.user_id ?? null, allForwardIds, receivedAt, habitEvidence, quotedMessageId, {
+        atSelf: !!explicitAtSelfForBot, iceHumanReply: !!iceHumanReply,
+        ...(Number.isSafeInteger(sentAt) && sentAt > 0 ? { sentAt } : {}),
+      });
       if (incoming && typeof incoming === 'object' && qqVideo) {
         Object.defineProperty(incoming, 'videoRequestText', { value: qqVideo.text });
         Object.defineProperty(incoming, 'videoRequestTargets', { value: qqVideo.targets });

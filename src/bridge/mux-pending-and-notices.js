@@ -315,6 +315,11 @@ export function createMuxPendingAndNoticeHelpers({
     const canonical = canonicalV2Key(key);
     const messageId = event?.message_id != null ? String(event.message_id) : '';
     if (!canonical || !messageId) return false;
+    // The in-memory chat may already have rolled over. Retire a matching
+    // owner clue independently of the usual visual placeholder below.
+    if (type === 'friend_recall' && channel === 'qq' && groupId == null) {
+      sqliteMemory?.growth?.retractWishClue?.(canonical, messageId);
+    }
     const st = getSocialV2().conversations.get(canonical);
     if (!st) return false;
 

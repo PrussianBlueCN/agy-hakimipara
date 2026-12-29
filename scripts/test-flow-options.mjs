@@ -6,7 +6,7 @@ import path from 'node:path';
 import os from 'node:os';
 import fs from 'node:fs/promises';
 import { once } from 'node:events';
-import { image } from './flow-test-fixture.mjs';
+import { image, mockFlowSocket } from './flow-test-fixture.mjs';
 import { flowPreset, requestChoices, requestText, qqFlowOptions } from '../src/flow-options.js';
 import { generateFlowFirst } from '../src/studio-image.js';
 import { createSocialV2MediaRoutes } from '../src/routes/social-v2-media.js';
@@ -82,11 +82,9 @@ test('An explicit model blocks fallback by default. An allowed Flow fallback cal
   assert.deepEqual(calls.splice(0),['flow','codex']);
 });
 
-test('QQ route binds the source, checks permissions before generation and forwards only allowed drawing fields', {
-  skip:process.platform === 'win32',
-},async t=>{
+test('QQ route binds the source, checks permissions before generation and forwards only allowed drawing fields',async t=>{
   const root=await fs.mkdtemp(path.join(os.tmpdir(),'nb-qq-'));
-  const socket=path.join(root,'b.sock');
+  const socket=mockFlowSocket(root);
   const calls=[], sent=[];
   let response={ok:true,image,model:'nb3',resolution:'2K',width:2336,height:1752};
   const server=http.createServer(async(req,res)=>{

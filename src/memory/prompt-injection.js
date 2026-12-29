@@ -479,7 +479,7 @@ export function createPromptInjectionMethods({
       && uid === exactSpeakerId(speakerId) && uid === exactSpeakerId(roleBondSpeakerId)
       && (session.kind === 'private' ? session.id === uid : triggerSpeaker !== undefined)
       ? { userId: uid, text: claimTurn.text } : null;
-    let pendingHint = '', conflictHint = '', planHint = '';
+    let pendingHint = '', conflictHint = '', planHint = '', peerOwner = '';
     let needsVerification = false;
     if (personalTurn && (canVerify || canFollowUp)) {
       try {
@@ -512,6 +512,7 @@ export function createPromptInjectionMethods({
         const input = {
           db, currentScope: sc, isPrivateSession: isPrivate, currentTurn: personalTurn, nowMs,
           expandQqCompatibleScopes, localFacts: facts.filter(f => visible.has(f.id)), precomputedFacts,
+          onPeerPlan(uid) { peerOwner = exactSpeakerId(uid); },
         };
         // 先核对原群的公开计划。未点名也可匹配，但归属有歧义时不能改问发言人自己的同名计划。
         const peerHint = isPrivate ? null : resolvePeerPlanHint(input);
@@ -541,8 +542,13 @@ export function createPromptInjectionMethods({
         String(query || '').slice(0, 120), lines.filter((line) => finalText.includes(line)).length,
         finalText.slice(0, 240), nowMs]);
     };
-    if (delivery) delivery.confirmMemory = confirm;
-    else confirm(finalText);
+    if (delivery) {
+      // 仅给同一轮的发送逻辑使用。预热或裁剪掉提示时不限制点名，查询本身不消耗回访冷却。
+      confirm.peerForPrompt = prompt => peerOwner && planHint && !isClosed()
+        && finalText.includes(planHint) && typeof prompt === 'string' && prompt.includes(finalText)
+        ? peerOwner : '';
+      delivery.confirmMemory = confirm;
+    } else confirm(finalText);
     return finalText;
   }
 

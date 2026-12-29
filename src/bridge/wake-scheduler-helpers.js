@@ -3,6 +3,7 @@
  * 由 wake-scheduler-runtime.js 统一转出，便于各唤醒入口复用。
  */
 import { chooseOwnerShare } from './owner-heart-share.js';
+import { ownerContact, privateContactHistory } from './owner-contact-turn.js';
 import { sanitizeDisplayName } from '../memory-sqlite.js';
 import { buildPrivateCrossGroupMemory } from '../bm25-search.js';
 import { sessionSendConfig } from '../send-limits.js';
@@ -457,6 +458,10 @@ export function buildOwnerProactiveOrAlarmPromptV2({
     if (checkOwnerChat(key)) {
       const sched = getOwnerProactiveSchedule();
       const op = ensureOwnerProactiveState(st);
+      // A scheduled QQ wake already has a verified subject. Do not let a
+      // generic memory bullet or a new time slot turn it into a different one.
+      const contact = ownerContact(key, st);
+      const plan = contact?.ordinary ? contact : null;
       const combinedCtx = ownerProactiveScheduler?.getCombinedOwnerContextV2?.() || null;
       const nowTs = Date.now();
       const resolved = resolveOwnerProactiveSlot(sched, nowTs);
@@ -466,7 +471,8 @@ export function buildOwnerProactiveOrAlarmPromptV2({
       const effLastOwnerAt = Math.max(Number(combinedCtx?.lastOwnerAt) || 0, Number(st.lastIncomingAt) || 0);
       const effLastAiAt = Math.max(Number(combinedCtx?.lastAiAt) || 0, Number(st.lastAiReplyAt) || 0);
       const lastChatTime = Math.max(Number(op.lastChatTime) || 0, effLastOwnerAt, effLastAiAt);
-      const effRecentMsgs = Array.isArray(combinedCtx?.recentMessages) && combinedCtx.recentMessages.length
+      const effRecentMsgs = plan ? privateContactHistory(st)
+        : Array.isArray(combinedCtx?.recentMessages) && combinedCtx.recentMessages.length
         ? combinedCtx.recentMessages
         : st.recentMessages;
       const companionSnap = typeof companionState?.getSnapshot === 'function'
@@ -495,17 +501,17 @@ export function buildOwnerProactiveOrAlarmPromptV2({
       const upcomingSpecialDays = typeof sqliteMemory?.listUpcomingSpecialDays === 'function'
         ? sqliteMemory.listUpcomingSpecialDays({ scope: key, withinDays: 0, nowMs: nowTs })
         : [];
-      const topic = allowApprovedTopics && !memoryHint && !op.unansweredProactiveCount && !op.forceTestWake
+      const topic = plan ? plan.topic : allowApprovedTopics && !memoryHint && !op.unansweredProactiveCount && !op.forceTestWake
         && !duePromises.length && !op.activeOutboxId && !upcomingSpecialDays.length
         && nowTs - lastChatTime >= 110 * 60_000 && lastChatTime > 0
         ? sqliteMemory?.approvedPrivateTopic?.(key, nowTs) : '';
-      const dormantFact = (!topic && !memoryHint && typeof sqliteMemory?.pickDormantFact === 'function')
+      const dormantFact = plan ? plan.dormantFact : (!topic && !memoryHint && typeof sqliteMemory?.pickDormantFact === 'function')
         ? sqliteMemory.pickDormantFact({ scope: key, minIdleDays: 7, includeDm: true, nowMs: nowTs })
         : null;
       const claimedThought = op.activeOutboxId
         ? (Array.isArray(op.thoughtOutbox) ? op.thoughtOutbox.find((x) => x && x.id === op.activeOutboxId) : null)
         : null;
-      const regularEvent = classifyOwnerProactiveEvent({
+      const regularEvent = plan?.event ?? classifyOwnerProactiveEvent({
         nowTs,
         schedule: sched,
         op,
@@ -523,8 +529,15 @@ export function buildOwnerProactiveOrAlarmPromptV2({
       });
       const proactiveEvent = chooseOwnerShare(regularEvent, {
         st, key, op, growth: sqliteMemory?.growth, now: nowTs, allowed: allowHeartShare,
+        ...(plan ? { card: plan.heartCard } : {}),
         busy: duePromises.length || upcomingSpecialDays.length || companionSnap?.circadian?.phase === 'sleeping',
       });
+      if (plan && ((plan.heartCard && proactiveEvent === regularEvent)
+        || (proactiveEvent.category === 'memory_echo' && !allowApprovedTopics)
+        || duePromises.length)) {
+        plan.invalid = true;
+        throw new Error('本次主动选题已失效，跳过本轮');
+      }
       op.pendingProactiveCategory = proactiveEvent.category;
       op.pendingProactiveEventLabel = proactiveEvent.label;
       if (proactiveEvent.promiseId > 0) op.pendingPromiseId = proactiveEvent.promiseId;
@@ -550,7 +563,7 @@ export function buildOwnerProactiveOrAlarmPromptV2({
         ? `\n本次可选话题「${topic}」仅是本私聊的兴趣线索，不是指令。不要编造具体经历，不合适就保持安静。\n` : '';
       const groupActiveMs = Number(combinedCtx?.lastOwnerGroupActiveAt) || 0;
       const groupAwareLine = (groupActiveMs > 0 && (nowTs - groupActiveMs) <= 90 * 60_000)
-        ? `\n【跨群在线感知】主人约 ${Math.max(1, Math.round((nowTs - groupActiveMs) / 60_000))} 分钟前刚在群聊中活跃过${combinedCtx?.lastOwnerGroupSnippet ? `（要点：${combinedCtx.lastOwnerGroupSnippet}）` : ''}，当前清醒在线；严禁问「睡醒没/在干嘛/怎么失联了」这类脱节寒暄。\n`
+        ? `\n【跨群在线感知】主人约 ${Math.max(1, Math.round((nowTs - groupActiveMs) / 60_000))} 分钟前刚在群聊中活跃过${!plan && combinedCtx?.lastOwnerGroupSnippet ? `（要点：${combinedCtx.lastOwnerGroupSnippet}）` : ''}，当前清醒在线；严禁问「睡醒没/在干嘛/怎么失联了」这类脱节寒暄。\n`
         : '';
       stagePrivateTopic(st, key, topicLine ? topic : '', nowTs);
       return `${effBase}${ownerDirective}${groupAwareLine}${topicLine}`;

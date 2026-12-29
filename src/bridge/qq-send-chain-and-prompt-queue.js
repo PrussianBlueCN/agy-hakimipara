@@ -7,6 +7,7 @@ import { watchWakeMessages } from './message-intake.js';
 import { qqDraftNotice, qqInputWindow } from './qq-inflight-merge.js';
 import { attachReplyTicket } from './reply-ticket.js';
 import { attachQqVideoTurn, resolveQqVideoTurn } from './qq-video-turn.js';
+import { attachPlanMentionTurn } from './qq-plan-mention.js';
 import { attachRoleDiaryTurn, resolveRoleDiarySpeaker } from './role-diary-turn.js';
 import { passesMemoryQueryGate } from '../bm25-search.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -1367,8 +1368,11 @@ export function createSendChainAndPromptQueue(deps) {
     if (opts.farewell) social.exitingSessions.add(sessionId);
     const snapshotIntactInPrompt = Boolean(wakeSnapshot && auditSections?.snapshot
       && finalPromptWithSlang.endsWith(auditSections.snapshot));
+    let cancelPlanMention;
     if (snapshotIntactInPrompt && !opts.silent && !opts.lookupContinuation && wakeState.agentToken === wakeToken) {
       attachQqVideoTurn(wakeTiming, qqVideoTurn, sessionId);
+      const ownerId = !dietMeta.sqliteSkipped && dietMeta.confirmMemory?.peerForPrompt?.(finalPromptWithSlang);
+      if (ownerId) cancelPlanMention = attachPlanMentionTurn(wakeTiming, { key, sessionId, st: wakeState, ownerId });
       if (draftWindow && !qqVideoTurn?.send && !qqVideoTurn?.watch) draftWindow.attach(wakeTiming, recallSignal);
     }
     if (opts.qqPokeTurn && wakeTiming && !opts.silent && !opts.lookupContinuation) {
@@ -1414,11 +1418,13 @@ export function createSendChainAndPromptQueue(deps) {
         ...(livePromptPreview ? { promptPreview: livePromptPreview } : {}),
       });
     } catch (error) {
+      cancelPlanMention?.();
       if (opts.farewell) social.exitingSessions.delete(sessionId);
       if (providerActive && !opts.isProviderContinuation) ownerContext?.clearActiveTurn?.(key);
       throw error;
     }
     if (!accepted.result.ok) {
+      cancelPlanMention?.();
       if (opts.farewell) social.exitingSessions.delete(sessionId);
       if (providerActive && !opts.isProviderContinuation) ownerContext?.clearActiveTurn?.(key);
       const errText = `${accepted.result.error.code}: ${accepted.result.error.message}`;

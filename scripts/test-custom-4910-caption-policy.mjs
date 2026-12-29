@@ -70,6 +70,7 @@ function fixture(key, instruction = '画一只小猫') {
     },
     sendGeneratedImageV2: async (target, _, opts) => {
       images.push({ target, opts });
+      if (ctx.afterImage) await ctx.afterImage();
       return { messageId: 'pic' };
     },
     sendMessagesV2: async (_, lines) => { texts.push(...lines); return [...lines]; },
@@ -116,7 +117,16 @@ for (const key of [dm, group]) {
     }
   });
 
-  test('配文敏感、含系统标记、越限或投递失败均不重画、不退图片额度 · ' + key, async () => {
+  test('出图前已撤回时图文都停止，释放本地发送额度 · ' + key, async () => {
+    const f = fixture(key);
+    f.ctx.duringGeneration = async () => { f.state.unread[0].recalled = true; };
+    const reply = await f.image();
+    assert.deepEqual([reply.ok, reply.code, reply.retryable], [false, 'image_request_recalled', false]);
+    assert.deepEqual([f.calls.length, f.images.length, f.texts.length, f.state.sendTimes.length], [1, 0, 0, 0]);
+    assert.ok(f.charges.includes('rollback'));
+  });
+
+  test('图片已发后撤回或配文敏感、含系统标记、越限、投递失败均不重画、不退图片额度 · ' + key, async () => {
     for (const patch of [
       { caption: 'token=abc123456789' }, { caption: 'fakeSessionSecret' }, { caption: 'C:\\Users\\Demo\\test.txt' },
       { caption: '<cat-reply>文字</cat-reply>' }, { caption: '[sleep]' }, { caption: '一句。两句。' },
@@ -130,7 +140,7 @@ for (const key of [dm, group]) {
         f.state.sendTimes.push(Date.now());
       }
       if (patch.fail) f.ctx.sendMessagesV2 = async () => { throw new Error('mock transport'); };
-      if (patch.recalled) f.ctx.duringGeneration = async () => { f.state.unread[0].recalled = true; };
+      if (patch.recalled) f.ctx.afterImage = async () => { f.state.unread[0].recalled = true; };
       const reply = await f.image(patch.caption ? { caption: patch.caption } : {});
       assert.deepEqual([reply.ok, reply.captionSuppressed, reply.captionSent], [true, true, undefined], JSON.stringify(patch));
       assert.deepEqual([f.images.length, f.calls.length, f.texts.length], [1, 1, 0]);

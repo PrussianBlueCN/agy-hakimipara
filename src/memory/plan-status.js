@@ -67,8 +67,20 @@ function closedFor(topic, text, sameKey = false) {
       && topic.matches(pieces[i - 1]))));
 }
 
+const reschedule = /(?:改期|延期|推迟|延后)(?:了|到|至)|提前(?:到|至)/u;
+
+// 只接受本人对同一件事的明确改期。它可以延后询问，不能解除更早的取消。
+function isRescheduled(topic, text) {
+  if (!reschedule.test(text) || !isPersonalPlanText(text)) return false;
+  const line = text.normalize('NFKC').trim();
+  return /^(?:我(?!们)|本人|俺)/u.test(line)
+    && !/[,;、\n?]|[。!].|[吗嘛呢吧]|是否|能否|如果|假如|要是|假设|考虑|打算|准备|建议|觉得|想把|不|没|未/u.test(line)
+    && topic.matches(line);
+}
+
 function isRestart(topic, text) {
   return /^(?:我|本人|俺).*(?:重新|恢复|重启|又准备|又打算)/u.test(text)
+    && !reschedule.test(text)
     && isPersonalPlanText(text) && classifyPlanTimeline(text).phase === 'future_plan'
     && topic.matches(text);
 }
@@ -77,6 +89,7 @@ function isRestart(topic, text) {
 // scopes 是计划来源的兼容键。fact_key 在不同群可能重名，跨群必须按实际话题核实。
 export function hasLaterPlanOutcome(db, scopes, fact, nowMs) {
   const topic = preparePlanTopic(fact.content);
+  const cutoff = nowMs - DEFAULT_PLAN_AGE_DAYS * 86_400_000;
   const marks = scopes.map(() => '?').join(',');
   const disputed = db.prepareCached(`SELECT 1 FROM memory_conflicts INDEXED BY idx_conflicts_pending_owner
     WHERE scope IN (${marks}) AND owner_uid=? AND status='pending'
@@ -96,23 +109,24 @@ export function hasLaterPlanOutcome(db, scopes, fact, nowMs) {
   for (const row of messages.iterate(...(group ? [] : scopes), fact.owner_uid, since, nowMs)) {
     if (!topic.possible(row.text)) continue;
     const text = row.text.replace(/^[@＠][^\s]+\s+/u, '');
+    if (row.created_at > cutoff && isRescheduled(topic, text)) return true;
     if (isRestart(topic, text)) {
-      if (nowMs - row.created_at < DEFAULT_PLAN_AGE_DAYS * 86_400_000) return true;
+      if (row.created_at > cutoff) return true;
       since = row.created_at;
       break;
     }
     if (closedFor(topic, text)) return true;
   }
   // 后来的结论即使不在普通检索前几名也有效。原始消息过期时，保留的重新安排也会阻止过早追问。
-  const later = db.prepareCached(`SELECT scope, content, fact_key, quote, created_at FROM memory_facts
+  const later = db.prepareCached(`SELECT scope, content, fact_key, quote, updated_at FROM memory_facts
     ${facts} AND owner_uid=? AND id<>? AND updated_at>=? AND updated_at<=?`);
   const args = group ? [] : [...scopes, fact.visibility];
   for (const row of later.iterate(...args, fact.owner_uid, fact.id, since, nowMs)) {
     const sameKey = scopes.includes(row.scope) && fact.fact_key && row.fact_key === fact.fact_key;
     if (!sameKey && !topic.possible(row.content) && !topic.possible(row.quote)) continue;
     if (row.quote && !isPersonalPlanText(row.quote)) continue;
-    if (nowMs - row.created_at < DEFAULT_PLAN_AGE_DAYS * 86_400_000
-      && (isRestart(topic, row.content) || isRestart(topic, row.quote))) return true;
+    if (row.updated_at > cutoff && [row.content, row.quote].some(text =>
+      isRestart(topic, text) || isRescheduled(topic, text))) return true;
     if (closedFor(topic, row.content, sameKey) || closedFor(topic, row.quote)) return true;
   }
   return false;

@@ -87,8 +87,12 @@ export function preparePlanTopic(planText) {
     if (multipleTrips(plan, trip)) return none;
     const place = travelPlace(trip ? plan.slice(0, trip.index) : implicit[1]);
     if (!place) return none;
-    return matcher(text => text.normalize('NFKC').includes(place),
-      clauses => !multipleTrips(clauses.join('，')) && clauses.some(clause => refersToTrip(clause, place)));
+    // 只给同群联想复用已核对的目的地。本人重提、跨群和结案仍要求完整行程匹配。
+    return {
+      ...matcher(text => text.normalize('NFKC').includes(place),
+        clauses => !multipleTrips(clauses.join('，')) && clauses.some(clause => refersToTrip(clause, place))),
+      destination: place,
+    };
   }
 
   // 其余话题要求同一分句重提全部具体词。这里保留分词结果，避免用字符串子串代替分词。

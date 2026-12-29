@@ -1,6 +1,8 @@
 // Only the private growth record owns this journal. It has no timer, sender,
 // promise IDs or due dates. Both proposals and receipts are bound to one wish.
+import { createHash } from 'node:crypto';
 import { normalizeSensitiveText, SENSITIVE_RE } from '../sensitive.js';
+import { isSafeDreamText, mentionsDream } from './heart-wish-text.js';
 
 const DAY = 86_400_000;
 const day = t => Math.floor((t + 8 * 3600_000) / DAY);
@@ -8,9 +10,13 @@ const time = t => Number.isSafeInteger(t) && t >= 0 && t < 8.64e15;
 const dict = x => x !== null && typeof x === 'object' && !Array.isArray(x);
 const validId = id => typeof id === 'string' && /^W[1-9]\d{0,14}$/.test(id);
 const maxEntries = 64;
+const maxSeq = 999_999_999_999_999;
+const hasSpace = (b, n) => b.seq <= maxSeq - n && b.items.length + n <= maxEntries;
+const dreamOrigin = 'helium-low';
+const historySize = 16;
 
-// A closed vocabulary prevents free-form messages, links, commands and
-// private names from becoming prompts. A category alone is not a receipt.
+// Old self entries and shared plans must still match the closed vocabulary.
+// Only new first-person wishes use the separate text validator.
 const selfIdeas = new Map([
   ['摄影', ['做一本光影相册', /摄影|相机|拍照|镜头|拍月亮|拍日出|拍猫/, /光影.{0,4}相册/]],
   ['音乐', ['编一首雨声小曲', /音乐|听歌|钢琴|吉他|旋律|唱歌/, /雨声.{0,5}(?:歌|曲|旋律|前奏)/]],
@@ -24,6 +30,7 @@ const selfIdeas = new Map([
   ['动画', ['画一段动画分镜', /动画|动漫|番剧|追番|看番|新番|补番|二次元/, /动画.{0,4}分镜/]],
   ['电影', ['设计一张电影海报', /电影|影院|影评|看大片/, /电影.{0,4}海报/]],
 ]);
+const dreamTopic = topic => selfIdeas.has(topic) || topic === '日常';
 
 // Match the entire activity in a direct invitation, and the concrete
 // subject in a later message, allowing a different order and aspect.
@@ -57,9 +64,11 @@ for (const title of ['星际穿越', '盗梦空间', '流浪地球', '流浪地�
 const shared = new Map(activities.map(([topic, text, pattern, mention]) => [text, { topic, pattern, mention }]));
 
 export function isSafeWish(w) {
-  if (!dict(w) || !validId(w.id) || !selfIdeas.has(w.topic) || !time(w.createdAt)
+  if (!dict(w) || !validId(w.id) || !time(w.createdAt)
     || !time(w.remindedAt) || !time(w.engagedAt) || w.createdAt === 0
     || (w.remindedAt && w.remindedAt < w.createdAt) || (w.engagedAt && (!w.remindedAt || w.engagedAt < w.createdAt))) return false;
+  if (w.origin === dreamOrigin) return w.source === 'self' && dreamTopic(w.topic) && isSafeDreamText(w.text);
+  if (w.origin !== undefined || !selfIdeas.has(w.topic)) return false;
   if (w.source === 'self') return w.text === selfIdeas.get(w.topic)[0];
   return w.source === 'shared' && shared.get(w.text)?.topic === w.topic;
 }
@@ -72,6 +81,7 @@ export function isWishReady(w, nowMs) {
 
 export function wishMentioned(w, text) {
   if (!isSafeWish(w) || typeof text !== 'string' || text.length > 2000) return false;
+  if (w.origin === dreamOrigin) return mentionsDream(w.text, text);
   const clauses = normalizeSensitiveText(text).replace(/\s/g, '').split(/[,。!？?;]/);
   return clauses.some(line => mentionsActivity(w, line));
 }
@@ -103,7 +113,7 @@ export function isWishData(h) {
   if (!dict(h)) return false;
   if (!Object.hasOwn(h, 'wishBook')) return true;
   const b = h.wishBook;
-  if (!dict(b) || !Number.isSafeInteger(b.seq) || b.seq < 0 || b.seq > 999999999999999
+  if (!dict(b) || !Number.isSafeInteger(b.seq) || b.seq < 0 || b.seq > maxSeq
     || !Array.isArray(b.items) || b.items.length > maxEntries || !Array.isArray(b.imagined)
     || new Set(b.imagined).size !== b.imagined.length || !b.imagined.every(k => selfIdeas.has(k))
     || !dict(b.seen) || !Object.entries(b.seen).every(([k, t]) => selfIdeas.has(k) && time(t))
@@ -112,7 +122,8 @@ export function isWishData(h) {
   for (const w of b.items) {
     if (!dict(w) || !validId(w.id) || ids.has(w.id) || Number(w.id.slice(1)) > b.seq || !h.wishes.includes(w.topic)) return false;
     if (w.source === 'legacy') {
-      if (!selfIdeas.has(w.topic) || w.text !== w.topic || !time(w.createdAt) || !time(w.remindedAt) || w.engagedAt !== 0) return false;
+      if (w.origin !== undefined || !selfIdeas.has(w.topic) || w.text !== w.topic || !time(w.createdAt)
+        || !time(w.remindedAt) || w.engagedAt !== 0) return false;
     } else if (!isSafeWish(w)) return false;
     if (labels.has(w.text)) return false;
     labels.add(w.text);
@@ -140,6 +151,11 @@ function ensure(h) {
 }
 
 function sync(h, topic) {
+  if (Array.isArray(h.wishSources)) {
+    h.wishSources = h.wishSources.filter(r => h.wishBook?.items.some(w =>
+      w.origin === dreamOrigin && w.id === r?.wishId && w.createdAt === r.createdAt));
+    if (!h.wishSources.length) delete h.wishSources;
+  }
   const rows = h.wishBook?.items.filter(w => w.topic === topic) || [];
   if (!rows.length) {
     h.wishes = h.wishes.filter(k => k !== topic);
@@ -156,7 +172,7 @@ function sync(h, topic) {
 function insert(h, source, topic, text, now) {
   const b = ensure(h);
   const sibling = h.wishes.includes(topic) && !b.items.some(w => w.topic === topic);
-  if (b.seq > 999999999999997 || b.items.length + (sibling ? 2 : 1) > maxEntries) return null;
+  if (!hasSpace(b, sibling ? 2 : 1)) return null;
   if (sibling) {
     b.items.push({ ...asLegacy(h, topic), id: 'W' + ++b.seq });
   }
@@ -164,6 +180,47 @@ function insert(h, source, topic, text, now) {
   b.items.push(row);
   sync(h, topic);
   return row;
+}
+
+// Pure preflight. The owning growth row supplies enabled/blocked when they
+// are stored outside the journal. An old imagined label covers one template
+// only, not every future wish in the same category.
+export function canAddDream(h, topic, nowMs) {
+  if (!dreamTopic(topic) || !time(nowMs) || !nowMs || !isWishData(h)
+    || (h.enabled !== undefined && h.enabled !== true) || (h.wishMeta != null && !dict(h.wishMeta))
+    || !Array.isArray(h.wishes) || h.wishes.some(k => typeof k !== 'string' || k === topic)
+    || (h.blocked !== undefined && (!Array.isArray(h.blocked) || h.blocked.includes(topic)))) return false;
+  const b = h.wishBook;
+  if (!b) return true;
+  const self = b.items.filter(w => w.source === 'self');
+  return hasSpace(b, 1) && self.length < 3
+    && (!b.lastSelfAt || nowMs - b.lastSelfAt >= 7 * DAY)
+    && self.every(w => nowMs - w.createdAt >= 7 * DAY);
+}
+
+// Closed entries leave no sentence or category in the duplicate history.
+// A damaged optional history must never make the journal unreadable.
+const body = text => normalizeSensitiveText(text).replace(/[\p{P}\s]/gu, '').replace(/^我想/, '');
+function recentHashes(b) {
+  return Array.isArray(b?.dreamHashes) ? b.dreamHashes.slice(-historySize)
+    .filter(x => typeof x === 'string' && /^[a-f0-9]{32}$/.test(x)) : [];
+}
+
+export function addDream(h, idea, nowMs) {
+  if (!dict(idea) || !canAddDream(h, idea.topic, nowMs) || !isSafeDreamText(idea.text)) return null;
+  const { topic, text } = idea;
+  const value = body(text);
+  const hash = createHash('sha256').update(value).digest('hex').slice(0, 32);
+  const b = h.wishBook;
+  const hashes = recentHashes(b);
+  if (hashes.includes(hash) || b?.items.some(w => body(w.text) === value)
+    || b?.imagined.some(k => body(selfIdeas.get(k)[0]) === value)) return null;
+  const row = insert(h, 'self', topic, text, nowMs);
+  if (!row) return null;
+  row.origin = dreamOrigin;
+  h.wishBook.lastSelfAt = nowMs;
+  h.wishBook.dreamHashes = [...hashes, hash].slice(-historySize);
+  return { ...row };
 }
 
 export function completeWish(h, item) {
@@ -242,9 +299,8 @@ function newIdea(h, line, now, interests, disabled, allowSelf) {
   const crossDay = recent && day(now) > day(recent) && day(now) - day(recent) < 30;
   if (['游戏', '动画', '电影'].includes(topic) && (!recent || day(now) > day(recent))) ensure(h).seen[topic] = now;
   const b = h.wishBook;
-  if (allowSelf !== true || !(interests.includes(topic) || crossDay) || h.wishes.includes(topic)
-    || b?.imagined.includes(topic) || (b?.lastSelfAt && now - b.lastSelfAt < 7 * DAY)
-    || b?.items.filter(w => w.source === 'self').length >= 3) return;
+  if (allowSelf !== true || !(interests.includes(topic) || crossDay)
+    || b?.imagined.includes(topic) || !canAddDream(h, topic, now)) return;
   if (insert(h, 'self', topic, phrase, now)) {
     h.wishBook.lastSelfAt = now;
     h.wishBook.imagined.push(topic);
@@ -263,6 +319,10 @@ export function observeWishes(h, { text, nowMs: t, interests = [], blocked = [],
   const matching = h.wishBook?.items.filter(w => !disabled.has(w.topic) && wishMentioned(w, line)) || [];
   const one = matching.length === 1 && matching[0];
   if (cancelled.test(line) || finished.test(line)) {
+    // Completing a related activity (e.g. taking a photo) says nothing
+    // about a more specific imagined scene. Require an explicit reference.
+    if (one?.origin === dreamOrigin && (!(cancelled.test(line) || /完成|搞定|实现了/.test(line))
+      || !(/心愿|愿望|想法/.test(line) || body(line).includes(body(one.text))))) return null;
     if (one && t >= one.createdAt && t >= one.remindedAt && t >= one.engagedAt && owned.test(line)
       && !mixed.test(line) && (cancelled.test(line) || !negative.test(line))) completeWish(h, one.id);
     return null;

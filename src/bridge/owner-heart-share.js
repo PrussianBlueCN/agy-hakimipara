@@ -26,13 +26,25 @@ export function finishHeartShare(st, replied) {
   else cancelHeartShare(st);
 }
 
-export function chooseOwnerShare(event, { st, key, op, growth, allowed, now, busy = false }) {
-  cancelHeartShare(st);
+function canOffer(event, { st, key, op, growth, allowed, busy = false }) {
   if (!allowed || !growth?.unified || !ordinary.has(event?.category) || busy || event.recommendSilence
     || op.pendingProactiveTurn !== true || op.forceTestWake || op.isSleeping || op.unansweredProactiveCount
     || op.activeOutboxId || op.pendingPromiseId || op.pendingAlarmId || op.pendingSpecialDayGreetTag
-    || st.unread?.length || !/^(?:qq:|wechat:)?private:\d+$/.test(key)) return event;
-  const card = growth.offerShare?.(key, now);
+    || st.unread?.length || !/^(?:qq:|wechat:)?private:\d+$/.test(key)) return false;
+  return true;
+}
+
+// A scheduler preview must not cancel, create or acknowledge a delivery.
+export function previewOwnerShare(event, opts) {
+  return canOffer(event, opts) ? opts.growth.offerShare?.(opts.key, opts.now) : null;
+}
+
+export function chooseOwnerShare(event, opts) {
+  const { st, key, op, growth, now } = opts;
+  cancelHeartShare(st);
+  // If scheduled, use the exact same card (including an explicit null).
+  const card = Object.hasOwn(opts, 'card')
+    ? canOffer(event, opts) && opts.card : previewOwnerShare(event, opts);
   if (!card?.prompt) return event;
   pending.set(st, {
     key, op, card, growth, at: now, incoming: st.lastIncomingAt, wake: st.wakeConfig?.lastWakeAt,

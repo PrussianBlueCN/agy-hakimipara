@@ -5,13 +5,13 @@ import { classifyPlanTimeline, DEFAULT_PLAN_AGE_DAYS, isPlanClosed } from '../sr
 function expectPhase(phase, cases) {
   for (const text of cases) {
     assert.deepEqual(classifyPlanTimeline(text), {
-      phase, followUpAfterDays: phase === 'future_plan' ? 7 : 0,
+      phase, followUpAfterDays: phase === 'future_plan' ? 1 : 0,
     }, text);
   }
 }
 
 test('具体安排与备考保留为未来计划，单独的兴趣和普通名词不触发', () => {
-  assert.equal(DEFAULT_PLAN_AGE_DAYS, 7);
+  assert.equal(DEFAULT_PLAN_AGE_DAYS, 1);
   expectPhase('future_plan', [
     '下个月准备去杭州旅行', '最近准备考研冲刺', '主人计划年底参加考研',
     '群友打算下个月去川西自驾旅行', '我下周去面试', '小齐准备搬家',

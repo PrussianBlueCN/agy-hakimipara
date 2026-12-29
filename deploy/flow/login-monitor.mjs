@@ -1,6 +1,7 @@
 // A false signed_in also occurs during startup, a network failure or a parked page.
 // Only a verified login surface or a consistently missing profile warrants a DM.
 import { setTimeout as sleep } from 'node:timers/promises';
+import { refusal } from './refusal.mjs';
 
 const NORMAL = 2 * 60 * 60_000;
 const UNCERTAIN = 10 * 60_000;
@@ -27,7 +28,7 @@ export function sessionEvidence(flow) {
 
 // The app polls the local socket. A cached result never launches a browser.
 // The bridge serializes these probes against real requests and profile renewal.
-export function createLoginMonitor(browser, { now = Date.now, wait = sleep } = {}) {
+export function createLoginMonitor(browser, { now = Date.now, wait = sleep, onReview } = {}) {
   let state = 'unknown', lastActiveAt = 0, next = 0, pending;
   const snapshot = () => ({ state, lastActiveAt });
   function record(value) {
@@ -49,9 +50,20 @@ export function createLoginMonitor(browser, { now = Date.now, wait = sleep } = {
     }
   }
   async function probe() {
+    let reviewCode;
+    async function blocked(...errors) {
+      const issue=refusal(...errors);
+      if (!issue) return false;
+      if (['account_flagged','verification_required'].includes(issue.code)) {
+        reviewCode=issue.code;
+        await onReview?.(reviewCode);
+      }
+      return true;
+    }
     try {
       const client = await browser.acquire();
       const first = await client.tool('flow_status', {}, 24000);
+      if (await blocked(first.error,first.flow?.error)) return record('unknown');
       const signal = sessionEvidence(first.flow);
       if (signal === 'active') return record('active');
       if (signal === 'unknown' || first.jobs?.some(j => ['queued','running'].includes(j.status))) {
@@ -60,17 +72,20 @@ export function createLoginMonitor(browser, { now = Date.now, wait = sleep } = {
       await wait(2000);
       if (signal === 'missing') {
         const check = await client.tool('flow_login', {action:'status'}, 12000);
+        if (await blocked(check.error)) return record('unknown');
         return record(check.ok === true && check.pageReady === false && check.signedIn === false &&
           check.cookiesSaved === false && !check.windowVisible && !check.url ? 'expired' : 'unknown');
       }
       const second = await client.tool('flow_status', {}, 16000);
+      if (await blocked(second.error,second.flow?.error)) return record('unknown');
       const confirmed = sessionEvidence(second.flow);
       record(confirmed === 'login' ? 'expired' : confirmed === 'active' ? 'active' : 'unknown');
-    } catch {
+    } catch (error) {
+      await blocked(error);
       record('unknown');
     } finally {
       // No generation or upload was requested. Normal safe parking still applies.
-      browser.release({code:'status_checked'});
+      browser.release({code:reviewCode || 'status_checked'});
     }
   }
   return {

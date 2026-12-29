@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { createGrowthStore, canonicalScope } from './growth-store.js';
 import { createHeartArchive } from './heart-archive.js';
+import { createWishDrafts, discardWishClues } from './heart-wish-drafts.js';
 import { createGroupIceStore } from './group-ice-store.js';
 import { pickHeartShare, confirmHeartShare, canFinishShare } from './heart-sharing.js';
 import { createPersonalityGrowth, groupScope } from './personality-growth.js';
@@ -9,7 +10,7 @@ import { heartAfterReply, heartCommand, heartView, heartWake, observeHeart, sync
 
 const settingsKey = 'unified-heart-config-v1';
 const profileId = scope => createHash('sha256').update(canonicalScope(scope)).digest('hex').slice(0, 24);
-const privateActions = new Set(['状态', '日记', '梦境', '心愿', '成长', '完成', '平复']);
+const privateActions = new Set(['状态', '日记', '梦境', '心愿', '成长', '完成', '放下', '平复']);
 const unavailable = '这份成长档案暂时无法安全读取或写入，已保留原档。请检查备份或同名档案。';
 const noAccess = '仅支持当前主人私聊或已授权群聊。';
 
@@ -34,6 +35,8 @@ export function createUnifiedHeart(options) {
   const mine = scope => typeof scope === 'string' && owners().includes(canonicalScope(scope));
   const ice = createGroupIceStore({ db, isClosed });
   const store = createGrowthStore(db, { archive, owners, ice });
+  const drafts = createWishDrafts({ ...options, store, config });
+  const shareConfig = (scope, s) => ({ ...config(s), dynamicWishes: drafts.dynamic(scope) });
   const knownErrors = new Set();
   function report(error) {
     const kind = error?.code === 'HEART_ARCHIVE_CONFLICT' ? '同名或版本冲突' : '无法安全读取或写入';
@@ -74,6 +77,15 @@ export function createUnifiedHeart(options) {
       db.prepareCached('INSERT INTO memory_kv_meta(meta_key,meta_value,updated_at) VALUES(?,?,?) '
         + 'ON CONFLICT(meta_key) DO UPDATE SET meta_value=excluded.meta_value, updated_at=excluded.updated_at')
         .run(settingsKey, JSON.stringify(cfg), Date.now());
+      if (cfg.enabled === false) {
+        drafts.cancel();
+        for (const key of owners().filter(drafts.dynamic)) {
+          const profile = store.read(key);
+          if (!profile?.heart?.wishDraft?.refs?.length) continue;
+          discardWishClues(profile);
+          store.save(key, profile);
+        }
+      }
     }
     revision++;
     return { ...cfg, share: s?.heart?.shareOptIn === true };
@@ -83,7 +95,7 @@ export function createUnifiedHeart(options) {
     if (!mine(scope)) return null;
     const s = store.read(scope, now);
     if (!s?.enabled || s.heart?.shareOptIn !== true) return null;
-    const card = pickHeartShare(s, config(s), now);
+    const card = pickHeartShare(s, shareConfig(scope, s), now);
     if (!card) return null;
     issued.set(card, { scope, revision, at: now });
     return Object.freeze(card);
@@ -94,7 +106,7 @@ export function createUnifiedHeart(options) {
       || now < ticket.at || now - ticket.at >= 600_000) return false;
     const s = store.read(scope, now);
     if (!s?.enabled || s.heart?.shareOptIn !== true) return false;
-    const current = pickHeartShare(s, config(s), now);
+    const current = pickHeartShare(s, shareConfig(scope, s), now);
     return !!current && ['source', 'id', 'topic', 'text'].every(k => current[k] === card[k]);
   }
   function acknowledgeShare(scope, card, messages, now = Date.now()) {
@@ -110,11 +122,23 @@ export function createUnifiedHeart(options) {
     if (!ticket?.delivered || ticket.scope !== scope || ticket.revision !== revision || !mine(scope)
       || now < ticket.at || now - ticket.at >= 600_000) return false;
     const s = store.read(scope, now);
-    return s?.enabled === true && canFinishShare(s, config(s), card, now);
+    return s?.enabled === true && canFinishShare(s, shareConfig(scope, s), card, now);
   }
   const base = createPersonalityGrowth({
     ...options, store,
-    heart: { observe: (s, text, t) => observeHeart(s, text, t, config()), sync: syncHeart, report },
+    heart: {
+      beforeInput: drafts.beforeInput,
+      observe(s, text, t, scope, event) {
+        observeHeart(s, text, t, shareConfig(scope, s));
+        try { drafts.observe(s, scope, text, t, event); }
+        catch { log?.('[memory] 已跳过心愿线索，保留正常成长。'); }
+      },
+      sync(s, action, item, t) {
+        if (['暂停', '断开', '撤销', '停用', '恢复'].includes(action)) discardWishClues(s);
+        return syncHeart(s, action, item, t);
+      },
+      report,
+    },
   });
 
   function command(scope, action = '', item = '', t = Date.now()) {
@@ -131,14 +155,18 @@ export function createUnifiedHeart(options) {
       return '已允许本私聊分享灵感和心愿，仅在主人主动搭话开启后生效，24 小时内最多一次。'
         + (cfg.proactiveMuted || !cfg.hints ? '当前全局静音或相处提示已关闭，请在控制台检查。' : '');
     }
-    if (['暂停', '断开', '清空', '撤销', '停用', '完成'].includes(action)) revision++;
+    if (['暂停', '断开', '清空', '撤销', '停用', '完成', '放下'].includes(action)) {
+      revision++;
+      drafts.cancel(scope);
+    }
     if (!action) action = '状态';
     if (!privateActions.has(action)) return base.command(scope, action, item, t);
     const s = store.read(scope, t);
     if (!s) return '尚未开启。发送 /心 开启 可在本私聊积累成长。';
     const message = heartCommand(s, action, item, t, config());
     if (!message) return '没有找到对应的心愿。';
-    if (action === '平复' || (action === '完成' && message.startsWith('已完成'))) {
+    if (action === '平复' || (['完成', '放下'].includes(action) && message.startsWith('已' + action))) {
+      if (action !== '平复') discardWishClues(s);
       store.save(scope, s);
       writeAudit('growth_change', 'growth', scope, '', action, t);
     }
@@ -239,11 +267,19 @@ export function createUnifiedHeart(options) {
     isSessionEnabled: safe(scope => mine(scope) && store.read(scope)?.enabled === true, false),
     onBeforeWake: safe(onBeforeWake, () => ({ active: false, extraPrompt: '' })),
     onAfterReply: safe(onAfterReply, false),
+    retractWishClue: safe(drafts.retract, false),
     offerShare: safe(offerShare, null), validateShare: safe(validateShare, false),
     acknowledgeShare: safe(acknowledgeShare, false), canContinueShare: safe(canContinueShare, false),
     getUiSnapshot: safe(getUiSnapshot, () => ({ ok: false, error: unavailable })),
     performUiAction: safe(performUiAction, () => ({ ok: false, changed: false, error: unavailable })),
     updateConfig,
   };
-  return { growth, purgePrivateHeart: store.purgePrivateHeart };
+  return {
+    growth,
+    purgePrivateHeart(scope) {
+      drafts.cancel(scope);
+      store.purgePrivateHeart(scope);
+    },
+    closeWishDrafts: () => drafts.cancel(),
+  };
 }

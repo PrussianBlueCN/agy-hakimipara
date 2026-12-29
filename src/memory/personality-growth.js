@@ -22,7 +22,14 @@ const habits = {
 export const groupScope = scope => /^(?:(?:qq|wechat):)?group:[1-9]\d{0,23}$/.test(scope);
 const rules = { ...topics, ...habits };
 const names = Object.keys(rules);
-const privateWishTopics = ['游戏', '动画', '电影'];
+const privateWishTopics = ['游戏', '动画', '电影', '日常'];
+
+// A broad interest can be disabled even when the concrete objects would
+// independently be classed as 日常 by the private wish vocabulary.
+export function mentionsBlockedInterest(text, blocked) {
+  return blocked.some(k => Object.hasOwn(topics, k) ? text.includes(k) || topics[k].test(text)
+    : privateWishTopics.includes(k) && text.includes(k));
+}
 
 // Backwards-compatible ranking of already approved interest tags only. Never
 // surface the text of a wish, a private idea or an unverified legacy entry.
@@ -77,7 +84,7 @@ export function createPersonalityGrowth({
     if (s.heart) heart?.sync(s, '停用', key, t);
     change(s, t, '停用 ' + key);
   }
-  function observe(scope, uid, text, t = Date.now()) {
+  function observe(scope, uid, text, t = Date.now(), event) {
     if (
       (groupScope(scope) ? !/^[1-9]\d{0,23}$/.test(uid) : String(uid) !== uidFor(scope)) ||
       !uid ||
@@ -91,6 +98,7 @@ export function createPersonalityGrowth({
     if (s.last?.at > t) return;
     const group = groupScope(scope);
     const prior = s.last;
+    if (!group) heart?.beforeInput?.(s, scope, text);
     s.last = { at: t, topics: [], cues: [], wish: false, goodnight: false };
     if (/今天不想聊|现在不想聊|暂时不想聊|先别聊|先忙一会|等会再聊|有点冷场/.test(text)) {
       s.quietUntil = t + 7200000;
@@ -143,7 +151,7 @@ export function createPersonalityGrowth({
         if (dates.length === (Object.hasOwn(topics, k) ? 2 : 3))
           change(s, t, k + ' · ' + dates.length + (group ? ' 天群内互动' : ' 天本人互动'));
       }
-      if (!group) heart?.observe(s, text, t);
+      if (!group) heart?.observe(s, text, t, scope, event);
     }
     save(scope, s);
   }
@@ -217,7 +225,8 @@ export function createPersonalityGrowth({
       s.linked = false;
       s.last = null;
     } else if (action === '撤销' && (extraInterest || (names.includes(key)
-      && (s.evidence[key]?.length || (!group && s.heart?.wishes.includes(key)))))) {
+      && (s.evidence[key]?.length || (!group && (s.heart?.wishes.includes(key)
+        || s.heart?.wishDraft?.refs?.length && Object.hasOwn(topics, key))))))) {
       delete s.evidence[key];
       if (s.pending?.key === key) delete s.pending;
       if (s.last) {

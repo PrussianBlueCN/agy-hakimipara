@@ -11,6 +11,8 @@ import { imagePreset, prepareImage } from './image-settings.mjs';
 import { createLoginMonitor } from './login-monitor.mjs';
 import { browserSession } from './browser-session.mjs';
 import { dimensions, matchesSize } from './dimensions.mjs';
+import { refusal } from './refusal.mjs';
+import { createReviewHold } from './review-hold.mjs';
 
 const MB = 1024 * 1024;
 const defaultModel = imagePreset().name;
@@ -30,13 +32,6 @@ function diagnostic(error) {
   if (typeof error==='string') return error;
   return [error?.code,error?.message,error?.reason,error?.status,error?.type]
     .filter(x=>typeof x==='string' || typeof x==='number').join(' ');
-}
-
-function refusal(...errors) {
-  const s = errors.map(diagnostic).join(' ');
-  if (/account[_ ](?:flagged|restricted|suspended)|unusual[_ ]activity|captcha|异常活动|账号受限/i.test(s)) return fail('account_flagged');
-  if (/moderation_blocked|\bsafety\b|safety_(?:filter|violation)|image_safety|responsible_ai_violation|unsafe_(?:image|prompt|generation)|violat.{0,25}polic|policy violation|content[_ ]policy|prohibited[_ ]content|安全审核|违反.*政策/i.test(s)) return fail('moderation_blocked');
-  if (/generation_refused/i.test(s)) return fail('generation_refused');
 }
 
 function hasOutput(job) {
@@ -346,12 +341,17 @@ export async function runImage({tool,root=home,project,connected=()=>true,prepar
   }
 }
 
-async function serve() {
-  const project=(await fs.readFile(path.join(home,'hakimi-project'),'utf8')).trim();
-  if (!/^[\w-]{4,100}$/.test(project)) throw Error('Invalid dedicated project');
-  let busy=false, paused=false;
-  const browser = browserSession(connect);
-  const login = createLoginMonitor(browser);
+export function createFlowServer({project,root=home,open=connect,prepare=prepareImage}) {
+  if (typeof project!=='string' || !/^[\w-]{4,100}$/.test(project)) throw Error('Invalid dedicated project');
+  let busy=false;
+  const review = createReviewHold(root);
+  const browser = browserSession(open);
+  const paused = () => ({ok:false,code:review.code,reason:'review_pending'});
+  async function retain(code) {
+    if (code!=='account_flagged' && code!=='verification_required') return;
+    if (!await review.hold(code)) console.error('Flow review hold not persisted. Keep the bridge offline.');
+  }
+  const login = createLoginMonitor(browser,{onReview:retain});
   const server=http.createServer(async(req,res)=>{
     const reply = body => {
       if (res.destroyed) return;
@@ -359,18 +359,20 @@ async function serve() {
       res.end(JSON.stringify(body));
     };
     if(req.url==='/health' && req.method==='GET') return reply({
-      ok:true,busy:busy || !!login.pending,paused,model:defaultModel,version:2,
-      browser:browser.state,loginRequired:login.loginRequired,
+      ok:true,busy:busy || !!login.pending,paused:review.paused,model:defaultModel,version:2,
+      browser:browser.state,loginRequired:!review.paused && login.loginRequired,
     });
     if(req.method!=='POST' || !['/image','/image/v2','/session/check'].includes(req.url)) return reply(fail('invalid_request'));
-    if(paused) return reply(fail('account_flagged'));
+    if(review.paused) return reply(paused());
     const renewing = statSync('/run/hakimi-flow-renewing',{throwIfNoEntry:false});
     if(busy || (renewing && Date.now()-renewing.mtimeMs < 30000)) return reply(unavailable());
     if (req.url === '/session/check') {
       if (browser.state === 'verification_needed' || browser.state === 'closing' ||
           req.headers['transfer-encoding'] || Number(req.headers['content-length'] || 0) !== 0) return reply(unavailable());
-      try { return reply({ok:true,...await login.check()}); }
-      catch { return reply(unavailable()); }
+      try {
+        const state=await login.check();
+        return reply(review.paused ? paused() : {ok:true,...state});
+      } catch { return reply(review.paused ? paused() : unavailable()); }
     }
     busy=true;
     const start=Date.now();
@@ -387,11 +389,12 @@ async function serve() {
       // An overlapping read-only check must not force a fallback or share Chrome concurrently.
       if (login.pending) await login.pending;
       if (res.destroyed) return;
+      if (review.paused) return reply(paused());
       const mcp = await browser.acquire();
       let result;
       try {
-        result = await runImage({project,tool:mcp.tool,connected:()=>!res.destroyed,sessionState:login.observe},input);
-        if (result.code==='account_flagged') paused=true;
+        result = await runImage({root,project,prepare,tool:mcp.tool,connected:()=>!res.destroyed,sessionState:login.observe},input);
+        await retain(result.code);
         console.log('Flow',result.ok?'ok':result.code,Date.now()-start,'ms');
         reply(result);
       } finally { browser.release(result); }
@@ -401,8 +404,15 @@ async function serve() {
   server.requestTimeout=10000;
   server.headersTimeout=5000;
   server.maxConnections=5;
+  server.once('close',()=>browser.stop());
+  return server;
+}
+
+async function serve() {
   if(process.env.LISTEN_FDS!=='1' || +process.env.LISTEN_PID!==process.pid) throw Error('Requires systemd Unix socket');
+  const project=(await fs.readFile(path.join(home,'hakimi-project'),'utf8')).trim();
+  const server=createFlowServer({project});
   server.listen({fd:3});
-  process.on('SIGTERM',()=>{server.close();browser.stop();});
+  process.on('SIGTERM',()=>server.close());
 }
 if (process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href) await serve();

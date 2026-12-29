@@ -10,6 +10,7 @@
  */
 
 import { resolveCircadianPhase } from './companion-state.js';
+import { normalizeContactTimes } from './owner-contact-policy.js';
 import {
   getActiveTransientUserState,
   normalizeReceptivityHistory,
@@ -399,6 +400,7 @@ export function normalizeOwnerProactiveState(raw = {}) {
         ts: Number(e.ts) || 0,
       })),
     receptivityHistory: normalizeReceptivityHistory(src.receptivityHistory),
+    ordinaryContactTimes: normalizeContactTimes(src),
     thoughtOutbox: normalizeThoughtOutbox(src.thoughtOutbox),
     activeOutboxId: '',
     pendingPromiseId: 0,
@@ -510,6 +512,7 @@ export function classifyOwnerProactiveEvent({
   lastChatTime = 0,
   lastOwnerAt = 0,
   recentMessages = [],
+  busyMessages = null,
   circadian = null,
   companionSnapshot = null,
   dailyScheduleSlot = null,
@@ -520,6 +523,7 @@ export function classifyOwnerProactiveEvent({
   claimedThought = null,
   dormantFact = null,
   transientUserState = null,
+  concreteOnly = false,
 } = {}) {
   const bjNow = getBeijingTimeParts(nowTs);
   const effLastChat = Math.max(Number(lastChatTime) || 0, Number(lastOwnerAt) || 0);
@@ -569,14 +573,20 @@ export function classifyOwnerProactiveEvent({
   const unanswered = Math.max(0, Number(op?.unansweredProactiveCount) || 0);
 
   // 1) 忙碌免打扰静默护栏：主人刚明确表示去洗澡(<50m)或开会/上课/开车/赶工(<125m)，且尚未回报结束
-  if (lastOwnerText && !BUSY_RESOLVED_RE.test(lastOwnerText)) {
-    const shortBusyHit = SHORT_BUSY_RE.exec(lastOwnerText);
-    const focusBusyHit = FOCUS_BUSY_RE.exec(lastOwnerText);
-    if (shortBusyHit && ownerElapsedMin < 50) {
+  // 跨会话的近况只用于免打扰，不拿来给本私聊选话题。
+  const busyMsg = Array.isArray(busyMessages)
+    ? busyMessages.findLast(m => m && !m.isSelf && !m.recalled && String(m.plain || m.text || '').trim()) : null;
+  const busyText = busyMsg ? String(busyMsg.plain || busyMsg.text).replace(/\s+/g, ' ').trim() : lastOwnerText;
+  const busyTime = Number(busyMsg?.time || busyMsg?.at || 0);
+  const busyMinutes = busyTime > 0 ? Math.max(0, (nowTs - busyTime) / 60_000) : ownerElapsedMin;
+  if (busyText && !BUSY_RESOLVED_RE.test(busyText)) {
+    const shortBusyHit = SHORT_BUSY_RE.exec(busyText);
+    const focusBusyHit = FOCUS_BUSY_RE.exec(busyText);
+    if (shortBusyHit && busyMinutes < 50) {
       return {
         category: 'busy_guard',
         label: OWNER_PROACTIVE_EVENT_CATEGORIES.busy_guard.label,
-        summary: `主人约 ${Math.max(1, Math.round(ownerElapsedMin))} 分钟前提到「${shortBusyHit[0]}」，大概率还没忙完`,
+        summary: `主人约 ${Math.max(1, Math.round(busyMinutes))} 分钟前提到「${shortBusyHit[0]}」，大概率还没忙完`,
         recommendSilence: true,
         silenceReason: `主人刚去「${shortBusyHit[0]}」不久，建议本轮安静陪伴不打扰`,
         angleGuide: '优先直接调用 qq_mark_read 保持安静陪伴；仅在确认时间已足够充裕且有紧急提醒时才轻声问一句。',
@@ -584,11 +594,11 @@ export function classifyOwnerProactiveEvent({
         circadian: circ,
       };
     }
-    if (focusBusyHit && ownerElapsedMin < 125) {
+    if (focusBusyHit && busyMinutes < 125) {
       return {
         category: 'busy_guard',
         label: OWNER_PROACTIVE_EVENT_CATEGORIES.busy_guard.label,
-        summary: `主人约 ${Math.max(1, Math.round(ownerElapsedMin))} 分钟前提到「${focusBusyHit[0]}」，可能仍在专注中`,
+        summary: `主人约 ${Math.max(1, Math.round(busyMinutes))} 分钟前提到「${focusBusyHit[0]}」，可能仍在专注中`,
         recommendSilence: true,
         silenceReason: `主人正在「${focusBusyHit[0]}」专注时段内，建议优先调用 qq_mark_read 不打断`,
         angleGuide: '请优先调用 qq_mark_read 安静陪伴，不要在主人开会/上课/开车/赶工中途发消息打断。',
@@ -645,7 +655,9 @@ export function classifyOwnerProactiveEvent({
       circadian: circ,
     });
   }
-  const pushCandidate = (catKey, baseScore, summary, angleGuide, secondaryGuide) => {
+  const pushCandidate = (catKey, baseScore, summary, angleGuide, secondaryGuide, extra) => {
+    // 不能仅凭饭点或作息覆盖实际话题。
+    if (concreteOnly && catKey === 'circadian_care') return;
     let score = baseScore;
     if (catKey === lastCat) score -= 20;
     else if (catKey === prevCat) score -= 8;
@@ -659,6 +671,7 @@ export function classifyOwnerProactiveEvent({
       angleGuide,
       secondaryGuide,
       circadian: circ,
+      ...extra,
     });
   };
 
@@ -753,8 +766,9 @@ export function classifyOwnerProactiveEvent({
       `你刚刚有真实冲浪/听歌动态「${realAct}」，非常适合随手分享给主人`,
       `像看到有意思的内容随手发给熟人一样，按自身角色口吻用 1~2 句话跟主人分享或点评你刚看的「${realAct}」，不用硬逼他回答问题。`,
       '带上符合自身人设的真实小反应，绝不报流水账。',
+      concreteOnly ? { realActivity: true } : undefined,
     );
-  } else if (dailyAct) {
+  } else if (!concreteOnly && dailyAct) {
     const sceneSuffix = dailyScene ? `（在${dailyScene}）` : '';
     pushCandidate(
       'life_share',
@@ -791,7 +805,7 @@ export function classifyOwnerProactiveEvent({
   }
 
   // 6) 久别想念与粘人撒娇 (long_absence_miss —— 留给真正隔了挺久或晚间高好感时段，好钢用在刀刃上)
-  if (elapsedMin >= 210 || (bjNow.hour >= 20 && elapsedMin >= 90)) {
+  if (!concreteOnly && (elapsedMin >= 210 || (bjNow.hour >= 20 && elapsedMin >= 90))) {
     pushCandidate(
       'long_absence_miss',
       elapsedMin >= 360 ? 86 : 76,
@@ -801,6 +815,7 @@ export function classifyOwnerProactiveEvent({
     );
   }
 
+  // 保留原兜底分类给心愿选择器，没选到心愿的兜底由 evaluateOwnerContact 在唤醒前拦下。
   if (candidates.length === 0) {
     pushCandidate(
       'long_absence_miss',

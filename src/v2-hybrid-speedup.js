@@ -1488,7 +1488,7 @@ export function buildLocalVideoTurnPromptLine({
 }
 
 const FLOW_DRAW_INTENT_RE = /(?<![动插漫])画(?!质|面|风)|图|绘|壁纸|来一张|生成一?[张幅]|海报/i;
-const IMAGE_GEN_INTENT_RE = /(?<![动插漫])画(?:一?[张幅个套篇部组下点]\s*(?:(?:四格|多格|条漫|连环画)?(?:漫画|插画)|四格|条漫|图|画|表情包?|海报|梗图)?|图|画(?!面|风|质)|你|自己|本人|自画像|头像|猫猫|小猫|猫咪|哈基米|基米|立绘|壁纸|表情|(?:四格|多格|条漫|连环画)?(?:漫画|插画)|四格|条漫|海报|梗图)|绘制(?:一?[张幅个套篇部组]\s*)?(?:图|图片|画|(?:四格|多格|条漫|连环画)?(?:漫画|插画)|四格|海报|立绘|头像|表情包?)|(?:把|将)[^\n]{1,40}?(?:画成|绘成|做成(?:表情包|梗图|四格|漫画|海报))|(?:把|给)(?:你自己|自己|你|本人|猫猫|哈基米|基米)画|给我画(?:一?[张幅个套篇部组下点]|图|画|你|自己|头像|自拍|照片|猫|哈基米|四格|漫画|插画)|生(?:图|成一?[张幅个套]?(?:图|图片|画|四格|漫画|插画)|一?[张幅个](?:图|画))|(?:来|发|拍|整|搞|出)一?[张幅个套](?:图|画|照|照片|自拍|写真|立绘|合照|四格|漫画|插画)|改图|二创|重绘|换装|自拍|自画像|看看你|发张照|发个照|拍张照|拍个照|穿搭|照片|写真|codex|generate_image/i;
+const IMAGE_GEN_INTENT_RE = /(?<![动插漫])画(?:一?[张幅个套篇部组下点]\s*(?:(?:四格|多格|条漫|连环画)?(?:漫画|插画)|四格|条漫|图|画|表情包?|海报|梗图)?|图|画(?!面|风|质)|你|自己|本人|自画像|头像|猫猫|小猫|猫咪|哈基米|基米|立绘|壁纸|表情|(?:四格|多格|条漫|连环画)?(?:漫画|插画)|四格|条漫|海报|梗图)|绘制(?:一?[张幅个套篇部组]\s*)?(?:图|图片|画|(?:四格|多格|条漫|连环画)?(?:漫画|插画)|四格|海报|立绘|头像|表情包?)|(?:把|将)[^\n]{1,40}?(?:画成|绘成|做成(?:表情包|梗图|四格|漫画|海报))|(?:把|给)(?:你自己|自己|你|本人|猫猫|哈基米|基米)画|给我画(?:一?[张幅个套篇部组下点]|图|画|你|自己|头像|自拍|照片|猫|哈基米|四格|漫画|插画)|生(?:图|成一?[张幅个套]?(?:图|图片|画|四格|漫画|插画)|一?[张幅个](?:图|画))|(?:来|发|拍|整|搞|出)一?[张幅个套](?:图|画|照|照片|自拍|写真|立绘|合照|四格|漫画|插画)|改图|二创|重绘|换装|自拍|自画像|看看你|发张照|发个照|拍张照|拍个照|穿搭|照片|写真|generate_image/i;
 const IMAGE_DELIVERY_INTENT_RE = /(?:请|帮我|麻烦|快|赶紧)?(?:发|补发|重发|发一下|发出来)(?:刚才|刚刚|上面|之前|那张)?(?:生成|画好?|做好?)?的?(?:图|图片|成图|画)|(?:把|将)(?:刚才|刚刚|上面|之前)(?:生成|画好?|做好?|那张)?的?(?:图|图片|成图|画|四格|漫画|插画)发(?:出来|一下|来看看|群里|过来)?|(?:刚才|刚刚)(?:生成|画好?|画)的(?:图|图片|画|漫画)呢/i;
 export const COMPOSE_MUSIC_INTENT_RE = /(?:编曲|作曲|写(?:一)?首(?:曲|歌|BGM|旋律|钢琴|音乐)|编(?:一)?首|弹(?:一)?首|作(?:一)?首(?:曲|歌)|配乐|伴奏|八音盒|和弦|\bmidi\b|\blofi\b|hakimi_score|fluidsynth)/i;
 const TRPG_INTENT_RE = /(?:^|\s)[.。](?:r[a-z0-9]*|sc|st|en|ti|li|pc|sn|ds|ss|ww|dx|rsr|draw|log|init|find|team|buff|cast|longrest|shortrest|set(?:coc|copy)?|长休|短休|法术位|施法)\b|骰子|骰娘|跑团|检定|暗骰|先攻|人物卡|角色卡|车卡|牌堆|抽牌|法术位|\b(?:COC|DND|KP|DM|SAN|d20|d100)\b|投个骰/i;
@@ -1520,10 +1520,19 @@ export function requestsSelfImage(message, wakeReason) {
     || /^(?:给我)?(?:发|晒|展示)(?:一?下|出来|给我)?(?:看看|看一?下)?$/.test(after);
 }
 
+export function isStudioResendRequest(text) {
+  return /^(?:麻烦|请|帮我)?(?:补发|重发)(?:一下)?(?:刚才|刚刚)?(?:那张)?(?:生成|画好?)?的?(?:图片|图|成图)(?:吧|一下)?[。！!～~]?$/.test(String(text ?? '').replace(/\s+/g, ''));
+}
+
 function hasDrawIntent(text, selfNames) {
+  if (isStudioResendRequest(text)) return false;
   if (IMAGE_GEN_INTENT_RE.test(text) || hasDynamicRoleDrawIntent(text, selfNames)) return true;
   if (!text || IMAGE_DELIVERY_INTENT_RE.test(text)) return false;
   if (isCodexDrawRequest(text)) return true;
+  // Short requests such as “画只猫” or “只用 Flow 画只猫” have no version or image noun.
+  const short = text.normalize('NFKC').replace(/\s/g, '');
+  if (/(?:^|[,。!?;])(?:请|麻烦|帮我|给我|这次|先|只|仅|优先|必须|就|直接|还是|使用|用|走|让|选|调用){0,5}(?:(?:google)?flow)?(?:帮我|给我|来|重新|再)?画(?:一?[只条朵幅张个匹辆棵]|风景)/i.test(short)) return true;
+  if (/(?:用|走|选|让|指定)(?:google)?flow(?:直接|帮我|给我)?出图(?:$|[,。!?;])/i.test(short)) return true;
   if (!/[123１２３]|高清/.test(text)) return false;
   // Reuse the call parser for full-width names, short model choices and quoted/negated options.
   // A bare version number or a discussion of 2K video quality is not a drawing request.
@@ -1577,7 +1586,7 @@ export function sniffWakePromptIntents({
       const plainOrText = String(m.plain || m.text || '');
       currentToolParts.push(plainOrText);
       // Keep an empty plain body empty. The rendered text may be another user's quoted image request.
-      const request = m.recalled ? '' : String(m.plain ?? m.text ?? '');
+      const request = m.recalled ? '' : String(m.imageRequestPlain ?? m.plain ?? m.text ?? '');
       imageRequestParts.push(request);
       const uid = String(m.userId ?? m.senderId ?? '').trim();
       const inlineEdit = Object.hasOwn(m, 'videoRequestText') ? qqInlineImageIntent(m) : null;
@@ -1586,7 +1595,7 @@ export function sniffWakePromptIntents({
         if (m.messageId != null) imageRequestIds.push(String(m.messageId));
         if (uid && !imageGenUserIds.includes(uid)) imageGenUserIds.push(uid);
       }
-      if (uid && IMAGE_DELIVERY_INTENT_RE.test(request) && !imageDeliveryUserIds.includes(uid)) {
+      if (uid && (IMAGE_DELIVERY_INTENT_RE.test(request) || isStudioResendRequest(request)) && !imageDeliveryUserIds.includes(uid)) {
         imageDeliveryUserIds.push(uid);
       }
     }
@@ -1611,7 +1620,8 @@ export function sniffWakePromptIntents({
   }));
   const needsVideoExtract = SOCIAL_EXTERNAL_VIDEO_URL_RE.test(corpus) || VIDEO_EXTRACT_VERB_RE.test(corpus);
   const needsImageGen = isBootstrap || (imageRequestParts.length ? currentDrawIntent : hasDrawIntent(imageIntentCorpus, selfNames));
-  const needsImageDelivery = isBootstrap || IMAGE_DELIVERY_INTENT_RE.test(imageIntentCorpus);
+  const needsImageDelivery = isBootstrap || imageDeliveryUserIds.length > 0 || IMAGE_DELIVERY_INTENT_RE.test(imageIntentCorpus)
+    || isStudioResendRequest(imageIntentCorpus);
   const needsCompose = COMPOSE_MUSIC_INTENT_RE.test(corpus);
   const { needsSongTools, needsReminder, needsOwnerControl } = sniffOptionalChatToolIntents(
     currentToolParts.join('\n') || (recentToolParts.length === 0 ? contextQuery : ''),

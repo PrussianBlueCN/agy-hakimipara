@@ -1,5 +1,6 @@
 import path from 'node:path';
 import fs from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { sniffImage } from './media-normalize.js';
 import { requestText } from './flow-options.js';
 import { sessionSendConfig } from './send-limits.js';
@@ -157,6 +158,9 @@ export function bindGeneratedArtifactToTask(file, key, {
     receipts.set(realFile, {
       key: normKey,
       at: now,
+      bound: true,
+      dev: stat.dev,
+      ctime: stat.ctimeMs,
       ino: stat.ino,
       mtime: stat.mtimeMs,
       size: stat.size,
@@ -166,6 +170,134 @@ export function bindGeneratedArtifactToTask(file, key, {
     if (receipts.size > 128) receipts.delete(receipts.keys().next().value);
   }
   return targetTask;
+}
+
+// A failed studio send may be recovered only by a later, explicit request from
+// the same QQ user. The route decides whether the original was definitely unsent.
+export function createUndeliveredStudioImages() {
+  const pending = new Map();
+  const messageIds = new WeakMap();
+  const maxBytes = 32 * 1024 * 1024;
+  let total = 0;
+
+  function identity({ key, requesterUserId, requestMessageId }) {
+    const session = normalizeGeneratedTaskSessionKey(key);
+    const uid = String(requesterUserId ?? '').trim();
+    const mid = String(requestMessageId ?? '').trim();
+    if (!/^(?:group|private):[1-9]\d*$/.test(session) || !/^[1-9]\d*$/.test(uid) ||
+        (session.startsWith('private:') && session !== 'private:' + uid)) return null;
+    const tasks = authorizedTasks.get(session) || [];
+    const task = tasks.findLast(t => t.requesterSet.has(uid));
+    // A delayed duplicate of an earlier QQ request cannot claim a newer image.
+    const duplicate = tasks.some(t => messageIds.get(t)?.get(uid)?.includes(mid));
+    return { session, uid, mid, task, slot: session + ':' + uid, duplicate };
+  }
+
+  function drop(slot) {
+    const entry = pending.get(slot);
+    if (!entry) return;
+    clearTimeout(entry.timer);
+    entry.watch?.signal?.removeEventListener('abort', entry.onRecall);
+    total -= entry.bytes.length;
+    pending.delete(slot);
+  }
+
+  function keep(input = {}) {
+    const id = identity(input);
+    if (!id?.task || id.duplicate || !/^-?[1-9]\d*$/.test(id.mid)) return false;
+    const { session, uid, mid, task, slot } = id;
+    const now = Date.now();
+    const expires = Math.min(task.expiresAt, task.authorizedAt + lifetime);
+    if (now < task.authorizedAt || now >= expires || (input.taskId && input.taskId !== task.id) ||
+        messageIds.get(task)?.has(uid)) return false;
+    try {
+      if (!path.isAbsolute(input.file)) return false;
+      const found = hasNoUserSymlinkInChain(input.file);
+      if (!found || found.realFile !== path.resolve(input.file)) return false;
+      const { realFile, stat } = found;
+      const dir = path.dirname(realFile);
+      const ext = path.extname(realFile).toLowerCase();
+      const receipt = receipts.get(realFile);
+      if (path.basename(dir) !== 'codex-out' || path.basename(path.dirname(dir)) !== 'cat-workspace' ||
+          !/^\.(?:png|jpe?g|webp)$/.test(ext) || !task.files.has(realFile) ||
+          !receipt?.bound || receipt.key !== session || receipt.taskId !== task.id ||
+          receipt.requesterSet?.size !== 1 || !receipt.requesterSet.has(uid) ||
+          stat.size > maxBytes / 2 || !stat.size) return false;
+      const matches = s => s.isFile() && s.nlink === 1 && receipt.dev === s.dev && receipt.ino === s.ino &&
+        receipt.ctime === s.ctimeMs && receipt.mtime === s.mtimeMs && receipt.size === s.size;
+      if (!matches(stat)) return false;
+      const parent = fs.statSync(dir);
+      const fd = fs.openSync(realFile, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+      let bytes;
+      try {
+        if (!matches(fs.fstatSync(fd))) return false;
+        bytes = Buffer.alloc(stat.size);
+        if (fs.readSync(fd, bytes, 0, stat.size, 0) !== stat.size || !matches(fs.fstatSync(fd))) return false;
+      } finally { fs.closeSync(fd); }
+      const info = sniffImage(bytes);
+      if (!info || info.format !== ext.slice(1).replace(/^jpg$/, 'jpeg') ||
+          info.width * info.height > 16000000 || Date.now() >= expires) return false;
+      drop(slot);
+      while (total + bytes.length > maxBytes || pending.size >= 64) drop(pending.keys().next().value);
+      const seen = messageIds.get(task) || new Map();
+      messageIds.set(task, seen.set(uid, [mid]));
+      const timer = setTimeout(drop, expires - Date.now(), slot);
+      timer.unref();
+      const onRecall = () => drop(slot);
+      const { watch, seq } = input;
+      pending.set(slot, { task, bytes, dir, parent, ext, expires, timer, watch, onRecall, seq, savedAt: now });
+      total += bytes.length;
+      watch?.signal?.addEventListener('abort', onRecall, { once: true });
+      return true;
+    } catch { return false; }
+  }
+
+  function take(input = {}) {
+    const id = identity(input);
+    const entry = id && pending.get(id.slot);
+    if (!entry || id.duplicate || !/^-?[1-9]\d*$/.test(id.mid)) return null;
+    // An old request, even from the same user, cannot claim a later failed delivery.
+    if ((entry.seq > 0 && !(Number(input.seq) > entry.seq)) ||
+        (input.receivedAt != null && Number(input.receivedAt) < entry.savedAt)) return null;
+    const { task, dir, parent, ext, bytes } = entry;
+    // Consume before writing. A concurrent resend must never race this one.
+    drop(id.slot);
+    if (id.task !== task || Date.now() < task.authorizedAt || Date.now() >= entry.expires || entry.watch?.withdrawn()) return null;
+    messageIds.get(task).get(id.uid).push(id.mid);
+    const file = path.join(dir, 'resend_' + randomUUID() + ext);
+    let owned;
+    function cleanup() {
+      if (!owned) return;
+      task.files.delete(file);
+      receipts.delete(file);
+      try {
+        const current = fs.lstatSync(file);
+        if (owned.ino === current.ino && owned.dev === current.dev && owned.ctimeMs === current.ctimeMs &&
+            fs.realpathSync(file) === file) fs.unlinkSync(file);
+      } catch {}
+      owned = null;
+    }
+    try {
+      const current = fs.lstatSync(dir);
+      if (!current.isDirectory() || fs.realpathSync(dir) !== dir ||
+          current.dev !== parent.dev || current.ino !== parent.ino) return null;
+      const fd = fs.openSync(file, 'wx', 0o600);
+      try { fs.writeFileSync(fd, bytes); }
+      finally {
+        try { owned = fs.fstatSync(fd); } finally { fs.closeSync(fd); }
+      }
+      const restored = hasNoUserSymlinkInChain(file);
+      if (Date.now() >= entry.expires || restored?.realFile !== file ||
+          restored.stat.dev !== owned.dev || restored.stat.ino !== owned.ino ||
+          restored.stat.size !== bytes.length || restored.stat.ctimeMs !== owned.ctimeMs ||
+          bindGeneratedArtifactToTask(file, id.session, { requesterUserId: id.uid, taskId: task.id }) !== task) {
+        cleanup();
+        return null;
+      }
+      return { file, cleanup, assertCurrent: entry.watch?.assertCurrent };
+    } catch { cleanup(); return null; }
+  }
+  return { keep, take, clear: input => drop(identity(input || {})?.slot) };
 }
 
 function extractTaskMeta(meta = {}, now = Date.now()) {

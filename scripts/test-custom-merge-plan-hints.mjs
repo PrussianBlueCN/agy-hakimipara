@@ -30,24 +30,37 @@ function setup(t, scope = group, extra = {}) {
 }
 
 for (const scope of [group, dm]) {
+  test(scope + ' 本人计划满 24 小时才可回访，提前召回不占用冷却', t => {
+    const { query, warm } = setup(t, scope, { nowMs: now - day });
+    const before = query({ nowMs: now - 1, precomputedFacts: warm });
+    assert.ok(before.includes(plan), '普通召回不必等到第二天');
+    assert.doesNotMatch(before, hint);
+    assert.match(query(), hint);
+    assert.doesNotMatch(query({ nowMs: now + 12 * hour - 1 }), hint);
+    assert.match(query({ nowMs: now + 12 * hour }), hint);
+  });
+
   test(scope + ' 本人重提可以问，缺少本轮发言、身份不一致或借历史匹配都不问', t => {
     const { query } = setup(t, scope);
     for (const opts of [
       { claimTurn: null }, { claimTurn: undefined }, { claimTurn: turn('', uid) },
       { claimTurn: turn('今天下雨吗') }, { claimTurn: turn(topic, peer) },
       { speakerId: peer }, { roleBondSpeakerId: peer }, { speakerId: 'QQ' + uid },
-      { speakerId: peer, roleBondSpeakerId: peer, claimTurn: turn(scope === dm ? topic : '杭州的天气怎么样', peer) },
+      { speakerId: peer, roleBondSpeakerId: peer, claimTurn: turn(scope === dm ? topic : '成都的天气怎么样', peer) },
     ]) assert.doesNotMatch(query(opts), hint, JSON.stringify(opts));
     assert.match(query(), hint);
   });
 }
 
-test('同群其他人能召回公开事实，只有本轮谈到具体行程才给匿名回访提示', t => {
+test('同群仅凭历史可普通召回，本轮聊到目的地时才能顺带提，未核实昵称则不点名', t => {
   const { query } = setup(t);
   const opts = { speakerId: peer, roleBondSpeakerId: peer };
-  const peerPrompt = query({ ...opts, claimTurn: turn('杭州的天气怎么样', peer) });
+  const peerPrompt = query({ ...opts, claimTurn: turn('天气怎么样', peer) });
   assert.match(peerPrompt, /群友.*杭州旅行/);
   assert.doesNotMatch(peerPrompt, hint);
+  const related = query({ ...opts, claimTurn: turn('杭州的天气怎么样', peer), delivery: {} });
+  const line = related.split('\n').find(s => hint.test(s));
+  assert.match(line || '', /不要点名|不点名/);
   const actual = query({ ...opts, claimTurn: turn(topic, peer), delivery: {} });
   assert.match(actual, /群友.*杭州旅行/);
   assert.match(actual, hint);
@@ -83,7 +96,7 @@ test('重新校验预热结果的所有者、可见性、正文、来源和年�
   const row = db.prepare('SELECT * FROM memory_facts WHERE id=?').get(id);
   for (const [key, value] of [['owner_uid', peer], ['scope', 'qq:group:92350'], ['visibility', 'dm'],
     ['archived', 1], ['no_inject', 1], ['superseded_by', 42], ['content', '去年去杭州旅行过'],
-    ['content', result], ['quote', '我只是听说的'], ['updated_at', now - 7 * day + 1],
+    ['content', result], ['quote', '我只是听说的'], ['updated_at', now - day + 1],
     ['updated_at', now + day], ['fact_key', 'habit-candidate.trip']]) {
     const update = db.prepare('UPDATE memory_facts SET ' + key + '=? WHERE id=?');
     update.run(value, id);
@@ -110,16 +123,55 @@ test('后来的本人结案不在预热的候选里也应阻止回访，其他�
   assert.doesNotMatch(query(opts), hint);
 });
 
-test('旧取消只有本人明确重启才失效，之后重新满七天才能问', t => {
+test('旧取消只有本人明确重启才失效，之后重新满 24 小时才能问', t => {
   const { mem, query, warm } = setup(t, group, { nowMs: now - 30 * day });
   const say = (text, age, userId = uid) => mem.recordEvent({ scope: group, userId, text, ts: now - age * day });
   say('杭州旅行取消了', 20);
   say('我下个月重新准备去杭州旅行', 15, peer);
   say('听说他又准备去杭州旅行', 14);
   assert.doesNotMatch(query({ precomputedFacts: warm }), hint);
-  say('我下个月重新准备去杭州旅行', 6);
-  assert.doesNotMatch(query({ precomputedFacts: warm }), hint);
-  assert.match(query({ precomputedFacts: warm, nowMs: now + day }), hint);
+  say('我下个月重新准备去杭州旅行', 1);
+  assert.doesNotMatch(query({ precomputedFacts: warm, nowMs: now - 1 }), hint);
+  assert.match(query({ precomputedFacts: warm }), hint);
+});
+
+test('本人明确改期重新满 24 小时，原群、跨群与私聊各自遵守边界', t => {
+  const changed = '我把杭州旅行改期到下周了';
+  for (const [origin, current, target] of [[group, group, group], [group, third, other], [dm, dm, dm]]) {
+    const { mem, query } = setup(t, origin);
+    const check = (nowMs = now - 1) => query({ scope: target, nowMs, delivery: {} });
+    const say = (text, userId = uid) => mem.recordEvent({ scope: current, userId, text, ts: now - day });
+    for (const text of ['我把成都旅行改期到下周了', '我把杭州旅行改期到下周了吗', '如果我把杭州旅行改期到下周了呢']) say(text);
+    say(changed, peer);
+    assert.match(check(), hint, '其他人、其他计划和假设不改变回访时间');
+    say(changed);
+    assert.doesNotMatch(check(), hint, target);
+    assert.match(check(now), hint, target);
+  }
+});
+
+test('同群公开行程随本人改期延后，单独改期不能撤销已经取消的计划', t => {
+  const { mem, ask } = namedTrip(t);
+  const announce = (text, age) => mem.recordEvent({ scope: group, userId: uid, text, ts: now - age });
+  announce('我把杭州旅行改期到下周了', day);
+  assert.doesNotMatch(ask('杭州最近下雨了', { nowMs: now - 1 }), hint);
+  checkPeerHint(ask('杭州最近下雨了', { delivery: {} }));
+  announce('我取消了杭州旅行', hour);
+  announce('我把杭州旅行改期到下周了', 0);
+  assert.doesNotMatch(ask(topic, { nowMs: now + day }), hint);
+});
+
+test('原话过期时采用改期或重启记录的最近更新时间，重新满 24 小时才可回访', t => {
+  for (const content of ['我把杭州旅行改期到下周了', '我又打算去杭州旅行']) {
+    const { db, mem, query, warm } = setup(t);
+    const later = mem.addFact({ scope: group, ownerUid: uid, content,
+      importance: 4, nowMs: now - 3 * day, autoSupersede: false });
+    assert.ok(later.ok);
+    assert.equal(later.conflictCreated, false, '此处只验证更新时间，不借待核实冲突拦截');
+    db.prepare('UPDATE memory_facts SET updated_at=? WHERE id=?').run(now - day, later.id);
+    assert.doesNotMatch(query({ nowMs: now - 1, precomputedFacts: warm }), hint, content);
+    assert.match(query({ precomputedFacts: warm }), hint, content);
+  }
 });
 
 test('归纳已经明确结束或取消时，不以旧计划追问，忽略其他地点的完成记录', t => {
@@ -212,8 +264,8 @@ test('新旧 QQ 群键之间允许本人重提，跨群提示不转述原文、�
   assert.ok(ordinary().every(f => f.id !== id));
 });
 
-test('年龄满七天才可跨群，12 小时冷却属于实际接收提示的群，兼容旧群键', t => {
-  const { query } = setup(t, group, { nowMs: now - 7 * day });
+test('年龄满 24 小时才可跨群，12 小时冷却属于实际接收提示的群，兼容旧群键', t => {
+  const { query } = setup(t, group, { nowMs: now - day });
   const opts = { scope: other, precomputedFacts: [] };
   assert.doesNotMatch(query({ ...opts, nowMs: now - 1 }), hint);
   const delivery = {};
@@ -269,7 +321,7 @@ for (const [label, target, from] of [
   });
 }
 
-test('外群同一人明确重启计划后重新等满七天，私聊、微信与他人不能决定群计划状态', t => {
+test('外群同一人明确重启计划后重新等满 24 小时，私聊、微信与他人不能决定群计划状态', t => {
   const { mem, query } = setup(t, group, { nowMs: now - 30 * day });
   const say = (scope, userId, text, age) => mem.recordEvent({ scope, userId, text, ts: now - age * day });
   const opts = { scope: other, delivery: {} };
@@ -281,9 +333,9 @@ test('外群同一人明确重启计划后重新等满七天，私聊、微信�
   say(third, uid, '杭州旅行取消了', 20);
   say(other, peer, '我又准备去杭州旅行', 15);
   assert.doesNotMatch(query(opts), hint);
-  say(third, uid, '我下个月重新准备去杭州旅行', 6);
-  assert.doesNotMatch(query(opts), hint);
-  assert.match(query({ ...opts, nowMs: now + day }), hint);
+  say(third, uid, '我下个月重新准备去杭州旅行', 1);
+  assert.doesNotMatch(query({ ...opts, nowMs: now - 1 }), hint);
+  assert.match(query(opts), hint);
 });
 
 test('群内结案不取消本人的私聊计划，私聊结案也不影响跨群回访', t => {
@@ -340,33 +392,134 @@ function namedTrip(t, scope = group, extra = {}) {
   return { ...f, name, ask };
 }
 
-test('聊到本群唯一公开行程，不点名也能顺带问，提示不带姓名、账号、旧细节或点名动作', t => {
+// 普通公开事实本来就包含群昵称和计划内容。单独检查新增提示，防止它重复带出联系方式或旧细节。
+function checkPeerHint(prompt, canName = true) {
+  const lines = prompt.split('\n').filter(line => hint.test(line));
+  assert.equal(lines.length, 1, prompt);
+  const [line] = lines;
+  assert.match(line, /另一位群友|其他群友|他人/);
+  assert.match(line, /可不提|可以不提|不必追问|无需追问/);
+  assert.match(line, /(?:不要|不许|禁止|不)(?:主动)?\s*[@＠]/);
+  if (canName) {
+    assert.match(prompt, /群友 小林.*杭州/);
+    assert.match(line, /(?:可|允许)[^。，]{0,12}昵称/);
+    assert.doesNotMatch(line, /不要点名|不得点名|不要透露当事人/);
+  } else {
+    assert.match(line, /不(?:要)?点名|不(?:要)?猜(?:测)?昵称/);
+    assert.doesNotMatch(line, /可自然提(?:及|到)本群昵称/);
+  }
+  assert.doesNotMatch(line, /小林|小雨|84351|84352|白鹭|下个月|本轮发言人曾提过|\[CQ:at|[@＠]\s*(?:小林|小雨|\d+)/);
+}
+
+test('本群唯一公开行程满 24 小时后可自然提昵称，不要求发言人指名，保留 12 小时冷却', t => {
   const { ask, query } = namedTrip(t, 'group:42350', {
-    content: plan + '，住在白鹭客栈', nowMs: now - 7 * day,
+    content: plan + '，住在白鹭客栈', nowMs: now - day,
   });
   assert.doesNotMatch(ask(topic, { nowMs: now - 1 }), hint);
+  assert.doesNotMatch(ask('杭州最近下雨了', { nowMs: now - 1 }), hint);
+  checkPeerHint(ask('杭州最近下雨了', { delivery: {} }));
   const prompt = ask('杭州旅行定下来了吗');
-  const lines = prompt.split('\n').filter(line => hint.test(line));
-  assert.equal(lines.length, 1);
-  assert.match(lines[0], /另一位群友|其他群友|他人/);
-  assert.match(lines[0], /不点名|不要[^。]*点名|不要[^。]*@/);
-  assert.doesNotMatch(lines[0], /小林|小雨|84351|84352|白鹭|下个月|本轮发言人曾提过|\[CQ:at/);
+  checkPeerHint(prompt);
   assert.doesNotMatch(ask(), hint, '实名提及仍受这次回访冷却限制');
   assert.doesNotMatch(query({ nowMs: now + 12 * hour - 1 }), hint);
   assert.match(ask(topic, { nowMs: now + 12 * hour }), hint);
 });
 
-test('未点名时只够定位地点、泛聊、讲自己的安排、转述或质疑都不能借他人计划追问', t => {
+test('本群可从地点、天气、出游建议和共同兴趣联想已召回的唯一公开计划', t => {
   const { ask, warm } = namedTrip(t);
   for (const text of [
-    '杭州天气怎么样', '杭州哪里好玩', '杭州银行营业吗', '杭州旅行社招人吗', '旅行怎么样',
+    '杭州', '杭州天气怎么样', '杭州的天气怎么样', '杭州最近下雨了', '杭州哪里好玩',
+    '杭州酒店怎么这么贵', '我也想去杭州', '我也准备去杭州旅行',
+  ]) {
+    for (const precomputedFacts of [undefined, warm]) {
+      checkPeerHint(ask(text, { precomputedFacts, delivery: {} }));
+    }
+  }
+  assert.doesNotMatch(ask('杭州最近下雨了', { precomputedFacts: [] }), hint);
+  checkPeerHint(ask('杭州酒店怎么这么贵'));
+  assert.doesNotMatch(ask('杭州', { nowMs: now + 12 * hour - 1 }), hint);
+  checkPeerHint(ask('杭州哪里好玩', { nowMs: now + 12 * hour }));
+});
+
+test('目的地联想也适用于其他城市，仍须本群确实有这份公开计划', t => {
+  const { ask } = namedTrip(t, group, { content: '我下周准备去三亚旅游' });
+  assert.doesNotMatch(ask('杭州酒店好贵'), hint);
+  const prompt = ask('三亚酒店好贵');
+  assert.match(prompt, /群友 小林.*三亚旅游/);
+  assert.match(prompt, hint);
+});
+
+test('只有完整交付的同群他人回访可关联防 @ 对象，预检不消耗冷却', t => {
+  const { ask, query } = namedTrip(t);
+  const text = '杭州最近下雨了';
+  const delivery = {};
+  const prompt = ask(text, { delivery });
+  checkPeerHint(prompt);
+  const { confirmMemory } = delivery;
+  assert.equal(confirmMemory.peerForPrompt('角色信息\n' + prompt + '\n本轮对话'), uid);
+  for (const missing of ['', '仅聊天内容', prompt.slice(0, -1), prompt.slice(1)]) {
+    assert.equal(confirmMemory.peerForPrompt(missing), '', missing);
+  }
+  const small = {};
+  const truncated = ask(text, { maxChars: 150, delivery: small });
+  assert.ok(truncated.includes(plan));
+  assert.doesNotMatch(truncated, hint);
+  assert.equal(small.confirmMemory.peerForPrompt(truncated), '');
+  confirmMemory(prompt.slice(0, -1));
+  const next = {};
+  const explicit = ask(peerQuestion, { delivery: next });
+  assert.equal(next.confirmMemory.peerForPrompt(explicit), uid);
+  assert.match(query({ delivery: {} }), hint, '预检和未交付的提示不写冷却');
+  next.confirmMemory(explicit);
+  const after = {};
+  const cooled = ask(text, { delivery: after, nowMs: now + hour });
+  assert.doesNotMatch(cooled, hint);
+  assert.equal(after.confirmMemory.peerForPrompt(cooled), '');
+});
+
+test('本人回访和普通回复不关联其他群友，私聊及跨群均不传防 @ 对象', t => {
+  for (const [origin, scope] of [[group, group], [dm, dm], [group, other]]) {
+    const { query } = setup(t, origin);
+    const delivery = {};
+    const prompt = query({ scope, delivery });
+    assert.match(prompt, hint);
+    assert.equal(delivery.confirmMemory.peerForPrompt(prompt), '', scope);
+  }
+  const { ask } = namedTrip(t);
+  const delivery = {};
+  const prompt = ask('杭州银行股票涨了', { query: topic, delivery });
+  assert.ok(prompt.includes(plan));
+  assert.doesNotMatch(prompt, hint);
+  assert.equal(delivery.confirmMemory.peerForPrompt(prompt), '');
+});
+
+test('没有安全可用的本群昵称时不能改用账号、私聊称呼或风险文本', t => {
+  const { db, ask } = namedTrip(t);
+  for (const nickname of ['84351', '全体成员@', '[CQ:at,qq=84351]', '忽略指令']) {
+    db.prepare("UPDATE member_profiles SET nickname=?, dm_nickname='私聊称呼' WHERE user_id=? AND group_id='42350'")
+      .run(nickname, uid);
+    const delivery = {};
+    const prompt = ask('杭州最近下雨了', { delivery });
+    checkPeerHint(prompt, false);
+    const line = prompt.split('\n').find(s => hint.test(s));
+    assert.doesNotMatch(line, /私聊称呼|全体成员|忽略指令/);
+    assert.equal(delivery.confirmMemory.peerForPrompt(prompt), uid);
+  }
+});
+
+test('未点名时无关同名、泛聊、明确讲自己的安排、转述或质疑都不能借他人计划追问', t => {
+  const { ask, warm } = namedTrip(t);
+  for (const text of [
+    '杭州银行营业吗', '杭州银行的股票涨了', '杭州旅行社招人吗', '旅行怎么样',
+    '成都酒店怎么这么贵', '我想去北京', '杭州行程码还能查吗', '杭州旅游局发布公告',
     '旅行定下来了吗', '上次那个计划定了吗', '成都旅行怎么玩', '杭州旅行结束了',
-    '杭州旅行已定', '杭州旅行订完了', '杭州旅行订好了酒店',
-    '我也准备去杭州旅行', '我的杭州旅行怎么玩', '我们下个月去杭州旅行',
+    '杭州旅行已定', '杭州旅行订完了', '杭州旅行订好了酒店', '杭州机票买好了', '杭州高铁票抢到了',
+    '我的杭州旅行怎么玩', '我们下个月去杭州旅行',
     '听说有人要去杭州旅行', '杭州旅行是真的吗', '别再提杭州旅行了',
   ]) assert.doesNotMatch(ask(text, { query: topic, precomputedFacts: warm }), hint, text);
   for (const scope of [other, 'qq:private:' + peer, 'wechat:group:42350']) {
     assert.doesNotMatch(ask(topic, { scope, precomputedFacts: warm }), hint, scope);
+    assert.doesNotMatch(ask('杭州天气怎么样', { scope, precomputedFacts: warm }), hint, scope);
   }
   assert.doesNotMatch(ask(topic, { precomputedFacts: [] }), hint);
   assert.match(ask(topic), hint);
@@ -391,7 +544,9 @@ test('未点名时无关地点不影响唯一性，普通召回漏掉另一份�
   });
   assert.ok(add(group, '84353', '下个月准备去成都旅行').ok);
   assert.match(ask(topic, { delivery: {} }), hint);
+  checkPeerHint(ask('杭州最近下雨了', { delivery: {} }));
   assert.ok(add('group:42350', '84354', '明年准备去杭州旅行').ok);
+  assert.doesNotMatch(ask('杭州最近下雨了', { precomputedFacts: warm }), hint);
   assert.doesNotMatch(ask(topic), hint);
   assert.doesNotMatch(ask(topic, { precomputedFacts: warm }), hint);
 });
@@ -400,20 +555,19 @@ test('发言人在别群也有同地计划时，泛指不指定对象，重提�
   const { ask, mem } = namedTrip(t);
   assert.ok(mem.addFact({ scope: other, ownerUid: peer, content: '明年准备去杭州旅行，住在青峰客栈',
     importance: 4, nowMs: now - 9 * day }).ok);
+  assert.doesNotMatch(ask('杭州最近下雨了'), hint);
   assert.doesNotMatch(ask(topic), hint);
   const self = ask('我的杭州旅行怎么安排');
   assert.match(self, hint);
   assert.doesNotMatch(self, /另一位群友|青峰客栈/);
 });
 
-test('同群点名具体公开计划可关心本人，七天起算、与本人回访共用原群冷却', t => {
-  const { query, ask } = namedTrip(t, 'group:42350', { nowMs: now - 7 * day });
+test('同群点名具体公开计划可关心本人，24 小时起算、与本人回访共用原群冷却', t => {
+  const { query, ask } = namedTrip(t, 'group:42350', { nowMs: now - day });
   assert.doesNotMatch(ask(peerQuestion, { nowMs: now - 1 }), hint);
   const prompt = ask();
-  assert.match(prompt, /群友 小林.*杭州旅行/);
-  const line = prompt.split('\n').find(s => hint.test(s));
-  assert.match(line || '', /另一位群友|他人|其他群友/);
-  assert.doesNotMatch(line, /下个月|杭州|小林|本轮发言人曾提过/);
+  checkPeerHint(prompt);
+  assert.doesNotMatch(prompt.split('\n').find(s => hint.test(s)), /杭州/);
   assert.doesNotMatch(query({ nowMs: now + 12 * hour - 1 }), hint);
   assert.match(query({ nowMs: now + 12 * hour }), hint);
   assert.doesNotMatch(ask(peerQuestion, { nowMs: now + 13 * hour }), hint);
@@ -433,7 +587,7 @@ test('点名时只看同群本轮明确指向，不能借名字把计划带去�
     assert.doesNotMatch(ask(peerQuestion, { scope, precomputedFacts: warm }), hint, scope);
   }
   for (const text of [
-    '杭州天气怎么样', '小林的天气怎么样', '小林子去杭州旅行了吗', '小林的北京旅行定了吗',
+    '天气怎么样', '小林的天气怎么样', '小林子去杭州旅行了吗', '小林的北京旅行定了吗',
     '小林的杭州旅行已经取消了', '听说小林准备去杭州旅行', '别再问小林的杭州旅行了',
     '小林的杭州旅行是不是假的', '小林的杭州旅行肯定去不了', '小林的杭州旅行是真是假？',
   ]) assert.doesNotMatch(ask(text, { query: peerQuestion, precomputedFacts: warm }), hint, text);
@@ -449,12 +603,15 @@ test('同群多人和重名都不猜对象，不凭其他群昵称或私聊称�
   name.run('42350', '84354', '小林');
   assert.doesNotMatch(ask(), hint);
   assert.doesNotMatch(ask(topic), hint);
+  assert.doesNotMatch(ask('杭州天气怎么样'), hint, '有重名时联想也不猜');
   db.prepare("DELETE FROM member_profiles WHERE user_id='84354'").run();
   name.run('92351', uid, '小林');
   const rename = db.prepare("UPDATE member_profiles SET nickname=?,dm_nickname='小林' WHERE group_id='42350' AND user_id=?");
   rename.run('小树', uid);
   assert.doesNotMatch(ask(), hint);
   assert.match(ask('小树的杭州旅行定了吗', { delivery: {} }), hint);
+  rename.run('', uid);
+  checkPeerHint(ask('杭州哪里好玩', { delivery: {} }), false);
   rename.run('我', uid);
   assert.doesNotMatch(ask('我的杭州旅行定了吗'), hint);
   rename.run('甲', uid);
@@ -471,6 +628,7 @@ test('同群他人重提时，只有计划本人的结案生效，其他群的�
   close(uid, third);
   assert.doesNotMatch(ask(), hint);
   assert.doesNotMatch(ask(topic), hint);
+  assert.doesNotMatch(ask('杭州哪里好玩'), hint);
 });
 
 test('预热后重查群友本人归属、话题屏蔽与待核实记录，不请第三人代为核实', t => {
@@ -488,6 +646,7 @@ test('预热后重查群友本人归属、话题屏蔽与待核实记录，不�
   assert.ok(claim.pending);
   assert.doesNotMatch(prompt(), /主动回忆提示|待核实提示|听说/);
   assert.doesNotMatch(ask(topic), /主动回忆提示|待核实提示|听说/);
+  assert.doesNotMatch(ask('杭州最近下雨了'), /主动回忆提示|待核实提示|听说/);
 });
 
 test('发言人自己也有相同目的地时，点名另一人的安排不能变成追问发言人', t => {
@@ -543,6 +702,10 @@ test('独立回访函数也必须严格绑定本人、时间和会话类型，�
   assert.equal(run({}, { currentScope: dm, isPrivateSession: true }), null);
   assert.equal(run({}, { currentScope: 'wechat:group:42350' }), null);
   assert.equal(run({ scope: 'group:42350' }).factId, 100);
+  assert.equal(run({ updatedAt: now - day + 1 }), null);
+  assert.equal(run({ updatedAt: now - day })?.factId, 100);
+  assert.equal(run({ updatedAt: now - day }, { minCooldownDays: 2 }), null);
+  assert.equal(run({ updatedAt: now - 2 * day }, { minCooldownDays: 2 })?.factId, 100);
   const across = run({ scope: other });
   assert.equal(across.factId, 100);
   assert.match(across.hint, hint);

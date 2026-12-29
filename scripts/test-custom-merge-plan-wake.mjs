@@ -143,9 +143,17 @@ for (const [where, key] of [['群聊', group], ['私聊', dm]]) {
   }
 }
 
+test('同群他人本轮只聊天气，杭州出现在前文时不能补成回访', async t => {
+  const f = fixture(t, { rows: [row(1, peer, weather)], history: [row(0)] });
+  const prompt = await f.fire();
+  assert.ok(f.injected[0].query.includes(question));
+  assert.deepEqual(f.injected[0].claimTurn, { userId: peer, text: weather });
+  assert.doesNotMatch(prompt, hint);
+});
+
 for (const [label, spec, last] of [
-  ['同群他人只谈杭州天气，前文才提行程',
-    { rows: [row(1, peer, '杭州天气怎么样')], history: [row(0)] }, { userId: peer, text: '杭州天气怎么样' }],
+  ['同群他人只聊杭州银行，历史里有杭州旅行',
+    { rows: [row(1, peer, '杭州银行股票涨了')], history: [row(0)] }, { userId: peer, text: '杭州银行股票涨了' }],
   ['同批混合甲乙甲发言', { rows: [row(1), row(2, peer), row(3)] }, null],
   ['本人连续两条但已换话题', { rows: [row(1), row(2, uid, weather)] }, { userId: uid, text: weather }],
   ['历史中的目的地', { rows: [row(1, uid, weather)], history: [row(0, peer)] }, { userId: uid, text: weather }],
@@ -182,21 +190,28 @@ test('同群发言人问起另一位群友的具体行程，回复提示区分�
   assert.doesNotMatch(await f.fire(), hint);
 });
 
-for (const [text, warm] of [[question, false], ['杭州旅行定下来了吗', true]]) {
-  test('同群不点名聊到唯一公开计划可收到匿名回访提示，投递后才进入冷却 ' + text, async t => {
+for (const [text, warm] of [
+  [question, false], ['杭州旅行定下来了吗', true], ['杭州天气怎么样', true],
+  ['杭州最近下雨了', false], ['杭州哪里好玩', true], ['我也想去杭州', false],
+]) {
+  test('同群提起话题可自然提到不在场的计划本人，正常投递一次后才进入冷却 ' + text, async t => {
     const f = namedPeerFixture(t, [row(1, peer, text)]);
     if (warm) assert.deepEqual(f.prebuild().precomputedFacts, [{ id: f.fact.id }]);
     const prompt = await f.fire();
     assert.deepEqual(f.injected[0].claimTurn, { userId: peer, text });
     assert.ok(prompt.includes(plan), '本群普通公开记忆仍可召回');
     assert.match(prompt, hint);
+    assert.match(prompt, /群友 小林/);
+    assert.match(prompt, /主动回忆提示[^\\\n]*可[^。，]{0,12}昵称/);
+    assert.match(prompt, /主动回忆提示[^\\\n]*不要主动\s*[@＠]/);
+    assert.match(prompt, /主动回忆提示[^\\\n]*(?:可不提|不必追问)/);
     assert.doesNotMatch(prompt, /本轮发言人曾提过|@小林|\[CQ:at/);
     assert.doesNotMatch(await f.fire(), hint);
   });
 }
 
 test('同群引用、转发或多人合并时，无论是否点名都不触发他人回访', async t => {
-  for (const text of [askingAboutPeer, question]) {
+  for (const text of [askingAboutPeer, question, '杭州最近下雨了']) {
     const ask = row(1, peer, text);
     for (const rows of [
       [{ ...ask, quotedMessageId: '913' }], [{ ...ask, forwardIds: ['914'] }],
@@ -233,6 +248,8 @@ for (const warm of [false, true]) {
 
 for (const [label, rows] of [
   ['别人提到同一计划', [row(1, peer)]],
+  ['别人提到同一地点天气', [row(1, peer, '杭州天气怎么样')]],
+  ['本人只提到地点', [row(1, uid, '杭州最近下雨了')]],
   ['多人合并', [row(1), row(2, peer), row(3)]],
   ['引用', [{ ...row(1), quotedMessageId: '791' }]],
   ['转发', [{ ...row(1), forwardIds: ['792'] }]],

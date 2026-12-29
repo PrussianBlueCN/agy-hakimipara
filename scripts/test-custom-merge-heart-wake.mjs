@@ -81,7 +81,7 @@ function fixture(t, { key = dm, owner = key === dm, hooks = true, unified = true
     deliverPrompt(k, _, { wakeReason }) {
       switches.beforeBuild?.();
       calls.delivered.push(scheduler.buildWakePromptV2(k, wakeReason));
-      return { ok: true };
+      return switches.deliveryResult ?? { ok: true };
     },
   };
   const scheduler = createWakePromptAndScheduler(deps);
@@ -406,12 +406,15 @@ test('主动分享沿用主人的一次检查，生成提示不扣次数，只�
   assert.match(prompt, /共同心愿/);
   assert.match(prompt, /拍月亮/);
   assert.equal(f.state().proactiveToday, 0);
+  assert.deepEqual(f.st.ownerProactive.ordinaryContactTimes, []);
   assert.ok(isHeartShareTurn(f.st, dm));
   await f.send('突然想到一件事');
   assert.equal(f.state().proactiveToday, 0);
+  assert.deepEqual(f.st.ownerProactive.ordinaryContactTimes, [f.now], '首个可见气泡已经算普通联系');
   assert.ok(isHeartShareTurn(f.st, dm));
   await f.send('哪天一起拍月亮怎么样？');
   assert.equal(f.messages.length, 2);
+  assert.deepEqual(f.st.ownerProactive.ordinaryContactTimes, [f.now], '同轮后续气泡不重复计算');
   assert.equal(f.state().proactiveToday, 1);
   assert.equal(f.state().wishDetails[0].remindedAt, f.now);
   assert.equal(f.st.ownerProactive.unansweredProactiveCount, 1);
@@ -429,6 +432,30 @@ test('主动分享沿用主人的一次检查，生成提示不扣次数，只�
   f.owner.onOwnerProactiveTurnEndedV2(dm, true);
   assert.equal(isHeartShareTurn(f.st, dm), false);
 });
+
+for (const outcome of ['投递被拒', '投递跳过', '会话被暂停']) {
+  test('失败的主动唤醒不占普通联系次数，也不阻塞下一次正常唤醒 · ' + outcome, async t => {
+    const f = shareFixture(t);
+    if (outcome === '会话被暂停') f.socialV2.paused = true;
+    if (outcome === '投递被拒') f.switches.deliveryResult = { ok: false };
+    if (outcome === '投递跳过') f.switches.deliveryResult = { skipped: true };
+    await f.wake();
+    assert.equal(f.calls.delivered.length, outcome === '会话被暂停' ? 0 : 1);
+    assert.equal(f.st.ownerProactive.pendingProactiveTurn, false);
+    assert.equal(isHeartShareTurn(f.st, dm), false);
+    assert.deepEqual(f.st.ownerProactive.ordinaryContactTimes, []);
+    assert.equal(f.state().proactiveToday, 0);
+    f.socialV2.paused = false;
+    f.switches.deliveryResult = undefined;
+    f.advance(1000);
+    const next = await f.wake();
+    assert.equal(next.res.triggered, true);
+    assert.ok(isHeartShareTurn(f.st, dm));
+    await f.send('想一起去拍月亮吗');
+    assert.deepEqual(f.st.ownerProactive.ordinaryContactTimes, [f.now + 1000]);
+    assert.equal(f.state().proactiveToday, 1);
+  });
+}
 
 test('角色自主心愿不得说成主人承诺，首泡、同轮分次发送或分片均受保护', async t => {
   const f = shareFixture(t, { own: true });
@@ -508,6 +535,7 @@ for (const scenario of ['沉默', '发信失败', '暂停', '收回分享许可'
     }
     assert.equal(f.messages.length, 0);
     assert.equal(f.state().proactiveToday, 0);
+    assert.deepEqual(f.st.ownerProactive.ordinaryContactTimes, [], '失败或中止不占用普通联系次数');
     assert.equal(f.state().wishDetails[0]?.remindedAt ?? 0, 0);
   });
 }

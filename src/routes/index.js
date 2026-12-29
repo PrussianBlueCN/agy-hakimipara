@@ -2,6 +2,7 @@
  * 控制台与桥接 HTTP 子路由统一聚合出口 (src/routes/index.js)
  */
 import { authorizeVideoRoute } from '../bridge/qq-video-access.js';
+import { capturePlanMentionGuard } from '../bridge/qq-plan-mention.js';
 import { createMemoryV2Routes } from './memory-v2.js';
 import { createSharedMemoryAndGenericRoutes } from './shared-memory.js';
 import { createBilibiliRoutes } from './bilibili.js';
@@ -64,8 +65,13 @@ export function createBridgeRouter(ctx) {
   ];
 
   return async function dispatchBridgeRoute(req, res, url, helpers) {
+    const planGuard = capturePlanMentionGuard(ctx, req, url);
     helpers = await authorizeVideoRoute(ctx, req, url, helpers);
     if (!helpers) return true;
+    if (planGuard) {
+      helpers = await planGuard(helpers);
+      if (!helpers) return true;
+    }
     for (const handle of handlers) {
       if (await handle(req, res, url, helpers)) return true;
     }

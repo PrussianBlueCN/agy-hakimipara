@@ -10,6 +10,7 @@ import { TURN_CLOCK } from '../turn-performance.js';
 import { takeReplyTicket } from './reply-ticket.js';
 import { takeQqDraftGuard } from './qq-inflight-merge.js';
 import { startQqVideoTurn, endQqVideoTurn, discardQqVideoState } from './qq-video-turn.js';
+import { startPlanMentionTurn, endPlanMentionTurn, discardPlanMentionState } from './qq-plan-mention.js';
 import { startImageCaptionTurn, endImageCaptionTurn, discardImageCaptionState } from '../image-caption-policy.js';
 import { stripRoleBondDiaryTags } from '../memory/role-bond-diary.js';
 import { discardRoleDiaryState, discardRoleDiaryTurn, finishRoleDiaryTurn, startRoleDiaryTurn } from './role-diary-turn.js';
@@ -168,19 +169,10 @@ export function createMuxAndNoticeRuntime({
     finalizeTurnMetricsAndRollover,
   } = createMuxPendingAndNoticeHelpers({
     ownerContext,
-    APPROVE_WORDS,
-    REJECT_WORDS,
-    SILENT_MARKER,
-    getCfg,
-    getApi,
-    getCurrentMode,
-    getSocialV2,
-    getSlangEntries,
-    reverse,
-    pending,
-    learnerSessions,
-    learnerCollectors,
-    learnerWaiters,
+    APPROVE_WORDS, REJECT_WORDS, SILENT_MARKER,
+    getCfg, getApi, getCurrentMode, getSocialV2, getSlangEntries,
+    reverse, pending,
+    learnerSessions, learnerCollectors, learnerWaiters,
     biliRuntime,
     replyInfoCache,
     messageMediaStore,
@@ -239,23 +231,29 @@ export function createMuxAndNoticeRuntime({
   const wakeTimings = new Map();
   const nonSendToolCounts = new Map();
   const emptyPromiseRetriedKeys = new Set();
+  function endTurnGuards(binding, turnId) {
+    endQqVideoTurn(binding?.videoTurn, turnId);
+    endPlanMentionTurn(binding?.planMentionTurn, turnId);
+    endImageCaptionTurn(binding?.captionTurn, turnId);
+  }
   sessionRegistry?.registerCleanupHooks?.({
     onCleanupKey: (k) => {
-      discardQqVideoState(getSocialV2()?.conversations?.get(k));
-      discardImageCaptionState(getSocialV2()?.conversations?.get(k));
-      discardRoleDiaryState(getSocialV2()?.conversations?.get(k));
+      const st = getSocialV2()?.conversations?.get(k);
+      discardQqVideoState(st);
+      discardPlanMentionState(st);
+      discardImageCaptionState(st);
+      discardRoleDiaryState(st);
       return emptyPromiseRetriedKeys.delete(k) ? 1 : 0;
     },
     onCleanupSessionId: (sid) => {
+      const binding = wakeTimings.get(sid);
+      endTurnGuards(binding);
+      releaseMuxPokeTurn(binding?.pokeTurn);
+      discardRoleDiaryTurn(binding?.diaryTurn);
       let cleaned = 0;
-      endQqVideoTurn(wakeTimings.get(sid)?.videoTurn);
-      releaseMuxPokeTurn(wakeTimings.get(sid)?.pokeTurn);
-      endImageCaptionTurn(wakeTimings.get(sid)?.captionTurn);
-      discardRoleDiaryTurn(wakeTimings.get(sid)?.diaryTurn);
-      if (fastStreamStates.delete(sid)) cleaned += 1;
-      if (activeTurnIds.delete(sid)) cleaned += 1;
-      if (wakeTimings.delete(sid)) cleaned += 1;
-      if (nonSendToolCounts.delete(sid)) cleaned += 1;
+      for (const map of [fastStreamStates, activeTurnIds, wakeTimings, nonSendToolCounts]) {
+        if (map.delete(sid)) cleaned += 1;
+      }
       return cleaned;
     },
   });
@@ -330,6 +328,7 @@ export function createMuxAndNoticeRuntime({
               if (replyReceipt) wakeTimings.get(frame.sessionId).replyReceipt = replyReceipt;
               wakeTimings.get(frame.sessionId).draftGuard = takeQqDraftGuard(frame.event.data, key, frame.sessionId);
               wakeTimings.get(frame.sessionId).videoTurn = startQqVideoTurn(frame.event.data, key, frame.sessionId, stForVoice);
+              wakeTimings.get(frame.sessionId).planMentionTurn = startPlanMentionTurn(frame.event.data, key, frame.sessionId, stForVoice);
               wakeTimings.get(frame.sessionId).captionTurn = startImageCaptionTurn(stForVoice, frame.event.data?.turnId);
               wakeTimings.get(frame.sessionId).diaryTurn = startRoleDiaryTurn(frame.event.data, key, frame.sessionId, stForVoice);
               const startedAt = Number(frame.event.time);
@@ -582,8 +581,7 @@ export function createMuxAndNoticeRuntime({
             const pokeTurn = frame.event.type === 'turn/end' ? releaseMuxPokeTurn(wakeTimings.get(frame.sessionId)?.pokeTurn, frame.event.data) : null;
             if (pokeTurn === false) return; // Late completion of a superseded turn.
             const { ended } = trackTurnEvent(frame.sessionId, frame.event);
-            if (frame.event.type === 'turn/end') endQqVideoTurn(wakeTimings.get(frame.sessionId)?.videoTurn, frame.event.data?.turnId);
-            if (frame.event.type === 'turn/end') endImageCaptionTurn(wakeTimings.get(frame.sessionId)?.captionTurn, frame.event.data?.turnId);
+            if (frame.event.type === 'turn/end') endTurnGuards(wakeTimings.get(frame.sessionId), frame.event.data?.turnId);
             const diaryTurn = wakeTimings.get(frame.sessionId)?.diaryTurn;
             if (!ended && frame.event.type === 'turn/end') discardRoleDiaryTurn(diaryTurn);
             if (ended) {

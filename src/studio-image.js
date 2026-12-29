@@ -32,20 +32,53 @@ async function runCodex(input, codex, timeoutMs, start, fallbackUsed) {
     engineLabel: fallbackUsed ? 'Codex CLI（Google Flow 不可用，兜底）' : 'Codex CLI' };
 }
 
+async function runFlow(input, flow, timeoutMs, start, fallbackUsed) {
+  const { prompt, referenceImages, shape, transparent, outputDir, model, resolution, socketPath } = input;
+  const image = await flow({ prompt, referenceImages, shape, transparent, outputDir,
+    model, resolution, socketPath, timeoutMs });
+  const detail = image.model ? ' · ' + FLOW_LABELS[image.model] + ' · ' + image.resolution : '';
+  return { ...image, elapsedMs: Date.now() - start, imageProvider: 'flow', fallbackUsed,
+    engineLabel: 'Google Flow' + detail + (fallbackUsed ? '（Codex 不可用，兜底）' : '') };
+}
+
+// A second provider gets only the time remaining in the original request.
+function remainingBudget(start, error) {
+  const remaining = STUDIO_BUDGET_MS - Math.max(0, Date.now() - start);
+  if (remaining < 1000) throw error;
+  return remaining;
+}
+
 // The unused third position preserves existing callers that inject a fourth-argument Codex engine.
 export async function generateFlowFirst(input, flow = generateImageWithFlow, _agy, codex = generateImageWithCodex) {
   const start = Date.now();
   try {
-    const image = await flow({ ...input, timeoutMs: 120_000 });
-    const detail = image.model ? ' · ' + FLOW_LABELS[image.model] + ' · ' + image.resolution : '';
-    return { ...image, elapsedMs: Date.now() - start, engineLabel: 'Google Flow' + detail,
-      imageProvider:'flow', fallbackUsed:false };
+    return await runFlow(input, flow, 120_000, start, false);
   } catch (error) {
     // A timeout or a missing download may still have created a Flow asset.
     if (error?.code !== 'flow_unavailable' || (input.fallback !== undefined && input.fallback !== true)) throw error;
-    const remaining = STUDIO_BUDGET_MS - Math.max(0, Date.now() - start);
-    if (remaining < 1000) throw error;
+    const remaining = remainingBudget(start, error);
+    input.onFallback?.('flow', 'codex', error.reason === 'quota' ? 'quota' : 'flow_unavailable');
     return runCodex(input, codex, remaining, start, true);
+  }
+}
+
+// Only resolveStudioRequest can authorize a second engine from the current QQ
+// message. A generic tool fallback flag is never permission to leave Codex.
+export async function generateCodexFirst(input, codex = generateImageWithCodex, flow = generateImageWithFlow) {
+  const start = Date.now();
+  try {
+    return await runCodex(input, codex, STUDIO_BUDGET_MS, start, false);
+  } catch (error) {
+    const target = input.flowFallback;
+    // Auth and quota text in CLI output alone does not prove the image wasn't made.
+    const unavailable = error?.code === 'codex_unavailable' || (error?.notSubmitted === true
+      && ['codex_auth_required', 'codex_rate_limit'].includes(error.code));
+    if (!unavailable || !target || target.fallback !== false || input.transparent) throw error;
+    const remaining = remainingBudget(start, error);
+    input.onFallback?.('codex', 'flow', error.code);
+    const { model, resolution, shape } = target;
+    // Direct calls, not recursive dispatch. If Flow also fails, stop here.
+    return runFlow({ ...input, model, resolution, shape }, flow, Math.min(120_000, remaining), start, true);
   }
 }
 
@@ -83,7 +116,7 @@ export async function generateStudioImage(config, { referenceImages = [], ...opt
     case 'agy-cli':
       return generateAgyFirst(input);
     case 'codex':
-      return runCodex(input, generateImageWithCodex, STUDIO_BUDGET_MS, Date.now(), false);
+      return generateCodexFirst(input);
     case 'openai-compat':
       if (!config.apiBaseUrl || !config.apiKey) throw new Error('请先保存 OpenAI 兼容接口地址和密钥。');
       return { ...await generateImageViaOpenAiCompat({

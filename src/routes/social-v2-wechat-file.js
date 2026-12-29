@@ -39,7 +39,7 @@ export function imageRequestConversation(ctx, canonicalKey) {
   return ctx.getSocialV2State?.(canonicalKey) ?? null;
 }
 
-export function reserveImagegenGuardOrReject(ctx, canonicalKey, body, sendJson) {
+export function reserveImagegenGuardOrReject(ctx, canonicalKey, body, sendJson, verifiedDeliveryMessage = null) {
   const guard = ctx.refImageStore?.imagegenGuard;
   if (!guard || typeof guard.reserve !== 'function') return { allowed: true, reservation: null };
   const session = parsePlatformKey(canonicalKey);
@@ -48,7 +48,7 @@ export function reserveImagegenGuardOrReject(ctx, canonicalKey, body, sendJson) 
     st, cfg: ctx.cfg || {}, sessionKey: canonicalKey,
     isOwnerSession: session?.kind === 'private' && Boolean(ctx.isOwnerSession?.(canonicalKey) || ctx.isOwnerChatSessionKey?.(canonicalKey)),
     isOwnerUserFn: ctx.isOwnerUser,
-    requestMessageId: body?.requestMessageId, referenceMessageIds: body?.referenceMessageIds,
+    requestMessageId: body?.requestMessageId, referenceMessageIds: body?.referenceMessageIds, verifiedDeliveryMessage,
   });
   const ambiguousGeneration = caller.source === 'ambiguous_request' && Boolean(body?.prompt);
   if (caller.source === 'invalid_request_message' || ambiguousGeneration) {

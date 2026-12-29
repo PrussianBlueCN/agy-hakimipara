@@ -23,6 +23,8 @@ const obligation = /答应|答應|承诺|承諾|许诺|约定|約定|约好|说�
 const pressure = /欠(?:着|了|给)?我|兑现|履[约行]|失约|守约|赴约|违约|到期|别忘|提醒[你您]|催[你您]|该还|记得要|必须|不许反悔|不准反悔|帮你记着|准时叫你|明早叫你|youoweme/i;
 const ownerAttribution = /(?:你|您|主人|咱们|我们|咱俩|我俩)(?:以前|之前|上次|前几天|曾经|原来|还|不是|明明|也|早就|一直|当时|都|和我|跟我|对我|在群里){0,5}(?:说过|提过|提议|提到过|提的|说想|说要|说的|商量过|聊过|计划过|许过|的心愿|的愿望)/;
 const pastIdea = /(?:上次|之前|当时|曾经|原来|记得)(?:你|您|主人|我们|咱俩|咱们)(?:说|提|想|要)|(?:你|您|主人|我们|咱俩|咱们)(?:上次|以前|之前|曾经|一直|早就)(?:说|提|想|要|打算)|共同的?(?:心愿|愿望|想法)|yousaidyouwanted/i;
+const attributedWish = /(?:你|您|主人|我们|咱们|咱俩|我俩)(?:一直|早就|也|都|很|之前|本来|原来|还|曾经|不是|一起){0,5}(?:想(?!不想|起|到|象)|期待|希望)/;
+const claimedOath = /(?:你|您|主人|我们|咱们|咱俩|我俩).{0,12}(?:保证|保證|发誓|發誓|起誓|立誓|许下(?:过)?诺言|许下(?:过)?誓言|打过包票|打包票)/;
 
 const statedPromise = /(?:你|您|主人|咱们|我们).{0,8}(?:说|說|讲)(?:过|過|了|好)?(?:你|您|一定|肯定|到时|要|会|會){1,4}(?:帮|帮忙|给|陪|替|带|负责|兑现|跟我|和我)|yousaidyou(?:would|d)/i;
 
@@ -31,19 +33,21 @@ const statedPromise = /(?:你|您|主人|咱们|我们).{0,8}(?:说|說|讲)(?:�
 export function isMisattributedShare(text, source) {
   if (!['shared', 'self', 'idea'].includes(source)) return false;
   const line = compact(text);
-  if (obligation.test(line) || pressure.test(line) || statedPromise.test(line)) return true;
+  if (source === 'self' && (line.includes('我想我想') || attributedWish.test(line))) return true;
+  if (obligation.test(line) || pressure.test(line) || statedPromise.test(line) || claimedOath.test(line)) return true;
   return source !== 'shared' && (ownerAttribution.test(line) || pastIdea.test(line));
 }
 
-function suggestion({ id, source, topic, text }) {
+function suggestion({ id, source, topic, text, origin }) {
   const lead = source === 'shared'
     ? '你和对方聊过一个共同心愿，有空可以问问对方还有没有兴致。'
     : source === 'self'
       ? '这是你自己新萌生的愿望。只用第一人称提出设想，别说是对方提过、想做或同意的事。'
       : '这是你自己的生活灵感。只当作想象，不编造成真实经历或对方的愿望。';
-  const prompt = '【本轮私聊可选话题】' + lead + '「' + text + '」' +
+  const sentence = origin === 'helium-low' ? '下面已是完整的一句话，直接用原句即可。' : '';
+  const prompt = '【本轮私聊可选话题】' + lead + sentence + '「' + text + '」' +
     '双方都没有因此作出承诺。只聊这一个想法，不催促，不创建提醒、任务或约定。若不合适，保持沉默。';
-  return { id, source, topic, text, prompt };
+  return { id, source, topic, text, prompt, ...(origin && { origin }) };
 }
 
 function activeRow(s, t) {
@@ -86,13 +90,16 @@ export function pickHeartShare(s, config, nowMs) {
   ready.sort((a, b) => Number(a.source !== 'shared') - Number(b.source !== 'shared')
     || (a.remindedAt || a.createdAt) - (b.remindedAt || b.createdAt));
   if (ready.length) return suggestion(ready[0]);
+  // An empty generation or an unanswered wish is never an invitation to
+  // fill the same slot with one of the old fixed examples.
+  if (config.dynamicWishes === true) return null;
   const pool = eligibleIdeas(s, profile, wishes, nowMs);
   const day = Math.floor((nowMs + 28_800_000) / DAY);
   return pool.length ? suggestion(pool[day % pool.length]) : null;
 }
 
 function same(a, b) {
-  return a.id === b.id && a.source === b.source && a.topic === b.topic && a.text === b.text;
+  return a.id === b.id && a.source === b.source && a.topic === b.topic && a.text === b.text && a.origin === b.origin;
 }
 
 // The first acknowledged bubble has already used the slot. For the remainder
@@ -105,7 +112,7 @@ export function canFinishShare(s, config, candidate, nowMs) {
   const profile = sharingProfile(s, config, nowMs);
   if (!profile) return false;
   if (candidate.source === 'idea') {
-    return ideas.some(i => same(i, candidate)) && profile.interests.includes(candidate.topic)
+    return config.dynamicWishes !== true && ideas.some(i => same(i, candidate)) && profile.interests.includes(candidate.topic)
       && !h.wishes.includes(candidate.topic) && h.ideaSentAt?.[candidate.id] === h.shareAt;
   }
   return ['shared', 'self'].includes(candidate.source)

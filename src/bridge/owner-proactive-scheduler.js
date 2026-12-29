@@ -10,6 +10,11 @@
  * - 启动连上 QQ/微信 首检与群聊主动机会检查定时器
  */
 import { cancelHeartShare, finishHeartShare, isHeartShareTurn } from './owner-heart-share.js';
+import {
+  bindOwnerContact, contactExpired, isQqOwnerChannel, ownerContact, pendingOwnerContact, previewOwnerContact,
+  releaseOwnerContact,
+} from './owner-contact-turn.js';
+import { normalizeContactTimes, recordContactSent } from '../owner-contact-policy.js';
 import path from 'node:path';
 import {
   VALID_OWNER_PROACTIVE_TIERS,
@@ -18,7 +23,6 @@ import {
   normalizeOwnerProactiveState,
   normalizeOwnerEventAlarm,
   deriveOwnerSleepWindow,
-  classifyOwnerProactiveEvent,
   getBeijingTimeParts,
   resolveOwnerProactiveSlot,
   computeNextNonSleepStartAt,
@@ -27,12 +31,10 @@ import {
   takePrivateTopic,
 } from '../owner-proactive.js';
 import {
-  claimNextOutboxThought,
   computeDeterministicGapJitter,
   computeReceptivityProfile,
   detectFarewellSignal,
   enqueueOutboxThought,
-  evaluateLocalZeroTokenProactiveGate,
   extractTransientUserState,
   getActiveTransientUserState,
   markProactiveRepliedOnIncoming,
@@ -67,6 +69,7 @@ export function createOwnerProactiveScheduler({
   isConversationBusyV2,
   sendWakePromptV2,
   sqliteMemory = null,
+  ownerContext = null,
   companionState = null,
   getCompanionSnapshot = null,
   getDailyScheduleSlot = null,
@@ -165,6 +168,9 @@ export function createOwnerProactiveScheduler({
     if (!Array.isArray(st.ownerProactive.eventAlarms)) st.ownerProactive.eventAlarms = [];
     if (!Array.isArray(st.ownerProactive.recentProactiveEvents)) st.ownerProactive.recentProactiveEvents = [];
     if (!Array.isArray(st.ownerProactive.receptivityHistory)) st.ownerProactive.receptivityHistory = [];
+    if (!Array.isArray(st.ownerProactive.ordinaryContactTimes)) {
+      st.ownerProactive.ordinaryContactTimes = normalizeContactTimes(st.ownerProactive);
+    }
     if (!Array.isArray(st.ownerProactive.thoughtOutbox)) st.ownerProactive.thoughtOutbox = [];
     if (!(st.ownerAlarmTimers instanceof Map)) st.ownerAlarmTimers = new Map();
     return st.ownerProactive;
@@ -172,6 +178,12 @@ export function createOwnerProactiveScheduler({
 
   function mergeSiblingOwnerProactiveInto(canonOp, siblingOp) {
     if (!siblingOp || typeof siblingOp !== 'object' || siblingOp === canonOp) return;
+    // Do not infer QQ sends from old WeChat event categories.
+    if (Array.isArray(siblingOp.ordinaryContactTimes)) {
+      canonOp.ordinaryContactTimes = normalizeContactTimes({
+        ordinaryContactTimes: [...canonOp.ordinaryContactTimes, ...siblingOp.ordinaryContactTimes],
+      });
+    }
     canonOp.lastChatTime = Math.max(Number(canonOp.lastChatTime) || 0, Number(siblingOp.lastChatTime) || 0);
     canonOp.lastOwnerIncomingAt = Math.max(Number(canonOp.lastOwnerIncomingAt) || 0, Number(siblingOp.lastOwnerIncomingAt) || 0);
     canonOp.lastFarewellAt = Math.max(Number(canonOp.lastFarewellAt) || 0, Number(siblingOp.lastFarewellAt) || 0);
@@ -607,6 +619,7 @@ export function createOwnerProactiveScheduler({
     op.sleepEnteredAt = sleepNow;
     op.morningAlarmSent = false;
     op.tempActiveUntil = 0;
+    abandonContact(pendingOwnerContact(op));
     op.pendingProactiveTurn = false;
     op.pendingProactiveCategory = '';
     op.pendingProactiveEventLabel = '';
@@ -665,6 +678,7 @@ export function createOwnerProactiveScheduler({
     op.morningAlarmSent = false;
     op.unansweredProactiveCount = 0;
     op.consecutiveSilentCount = 0;
+    abandonContact(pendingOwnerContact(op));
     op.pendingProactiveTurn = false;
     op.pendingProactiveCategory = '';
     op.pendingProactiveEventLabel = '';
@@ -747,6 +761,7 @@ export function createOwnerProactiveScheduler({
     const now = Date.now();
     op.lastChatTime = now;
     op.lastOwnerIncomingAt = now;
+    abandonContact(pendingOwnerContact(op));
     op.pendingProactiveTurn = false;
     op.pendingProactiveCategory = '';
     op.pendingProactiveEventLabel = '';
@@ -808,14 +823,25 @@ export function createOwnerProactiveScheduler({
   }
 
   function onOwnerPrivateSentV2(key, st, sentList) {
+    if (!Array.isArray(sentList) || !sentList.some(m => String(m ?? '').trim())) return;
     const { hostSt } = getCanonicalOwnerTimerHost();
     const targetSt = hostSt || st;
     const op = ensureOwnerProactiveState(st);
     const sched = getOwnerProactiveSchedule();
     const now = Date.now();
     op.lastChatTime = now;
+    // QQ and WeChat share an owner state. A reply on one channel must
+    // never consume the in-flight contact on the other.
+    const ticket = ownerContact(key, st);
+    if (!ticket && pendingOwnerContact(op)) return;
     const joined = (Array.isArray(sentList) ? sentList : []).map((x) => String(x ?? '')).join('\n');
     const sentTopic = takePrivateTopic(st, key, joined, now);
+    // Only the first confirmed bubble advances the private contact clock.
+    if (op.pendingProactiveTurn && isQqOwnerChannel(key) && !op.pendingPromiseId
+        && !op.pendingAlarmId && !op.forceTestWake && (ticket?.ordinary || !ticket)) {
+      op.ordinaryContactTimes = recordContactSent(op, now, op.pendingProactiveCategory);
+    }
+    releaseOwnerContact(op);
 
     const hasSleepTag = /\[sleep\]/i.test(joined);
     const aiSaidGoodnight = containsGoodnightKeyword(joined, sched.goodnightKeywords);
@@ -845,7 +871,7 @@ export function createOwnerProactiveScheduler({
         const step1 = transitionOutboxThought(op.thoughtOutbox, op.activeOutboxId, 'platform_accepted', { nowTs: now });
         const step2 = transitionOutboxThought(step1.outbox, op.activeOutboxId, 'delivered', { nowTs: now });
         op.thoughtOutbox = step2.outbox;
-        if (step2.updated?.promiseId > 0) {
+        if (step2.updated?.promiseId > 0 && Number(step2.updated.promiseId) !== Number(op.pendingPromiseId)) {
           try { sqliteMemory?.markPromiseNotified?.(step2.updated.promiseId, { nowMs: now }); } catch {}
         }
         op.activeOutboxId = '';
@@ -894,7 +920,10 @@ export function createOwnerProactiveScheduler({
     const st = hostSt || socialV2.conversations.get(key);
     if (!st) return;
     const op = ensureOwnerProactiveState(st);
+    const ticket = pendingOwnerContact(op);
+    if (ticket && ticket.key !== key) return;
     op.forceTestWake = false;
+    releaseOwnerContact(op);
     if (op.pendingProactiveTurn) {
       const tierLabel = op.pendingProactiveTierLabel || '当前档位';
       const evtLabel = String(op.pendingProactiveEventLabel || '').trim();
@@ -935,6 +964,10 @@ export function createOwnerProactiveScheduler({
     );
     const cooldownUntil = lastChat > 0 ? lastChat + sched.cooldownMs : 0;
     const receptivity = computeReceptivityProfile(op.receptivityHistory, now, sched.maxUnanswered);
+    if (isQqOwnerChannel(resolveOwnerProactiveTargetKey())) {
+      // A prompt answer is not permission to contact the owner more often.
+      receptivity.intervalMultiplier = Math.max(1, receptivity.intervalMultiplier);
+    }
     const effMaxUnanswered = receptivity.effectiveMaxUnanswered;
     let statusMode = 'active';
     if (cfg.socialV2?.proactive?.ownerPrivateEnabled !== true) statusMode = 'disabled';
@@ -957,6 +990,75 @@ export function createOwnerProactiveScheduler({
       effMaxUnanswered,
       statusMode,
     };
+  }
+
+  // Use the same source and gate for startup, timer ticks and the read-only
+  // console. The preview never consumes an outbox entry or a heart card.
+  function selectContact(key, st, info, schedule, nowTs, duePromises, force = false) {
+    const circCtx = {
+      sleepWindow: deriveOwnerSleepWindow(schedule),
+      isSleeping: info.op.isSleeping === true,
+      lastWokeUpAt: Number(info.op.lastWokeUpAt) || 0,
+    };
+    const companionSnapshot = typeof getCompanionSnapshot === 'function'
+      ? getCompanionSnapshot(nowTs, circCtx)
+      : (companionState?.getSnapshot?.(nowTs, circCtx) ?? null);
+    const upcomingSpecialDays = sqliteMemory?.listUpcomingSpecialDays?.({ scope: key, withinDays: 0, nowMs: nowTs }) || [];
+    const allowMemory = cfg.socialV2?.memoryV2?.enabled !== false && !ownerContext?.isTargetKey?.(key);
+    const plan = previewOwnerContact({
+      key, st, info, schedule, nowTs, companionSnapshot, dailyScheduleSlot: getDailyScheduleSlot?.(nowTs),
+      duePromises, upcomingSpecialDays, sqliteMemory, allowMemory, force,
+    });
+    return { ...plan, companionSnapshot, circadian: resolveCircadianPhase(nowTs, circCtx) };
+  }
+
+  function abandonContact(ticket) {
+    if (!ticket || pendingOwnerContact(ticket.op) !== ticket) return;
+    const { op, st } = ticket;
+    releaseOwnerContact(op);
+    cancelHeartShare(st);
+    if (op.activeOutboxId) {
+      op.thoughtOutbox = transitionOutboxThought(op.thoughtOutbox, op.activeOutboxId, 'failed', { error: 'not_dispatched' }).outbox;
+    }
+    op.activeOutboxId = '';
+    op.pendingPromiseId = 0;
+    op.pendingSpecialDayGreetTag = '';
+    op.pendingProactiveTurn = false;
+    op.pendingProactiveCategory = '';
+    op.pendingProactiveTierLabel = '';
+    op.pendingProactiveEventLabel = '';
+    op.forceTestWake = false;
+  }
+
+  function contactInProgress(op, now) {
+    const ticket = pendingOwnerContact(op);
+    if (!ticket) return false;
+    if (op.pendingProactiveTurn && (!contactExpired(ticket, now) || isConversationBusyV2(ticket.key, ticket.st))) return true;
+    // A lost turn-end callback must not disable the next day's wake.
+    abandonContact(ticket);
+    return false;
+  }
+
+  function startContact(key, st, op, selection, tierLabel, now) {
+    const { event, claim, heartCard } = selection;
+    if (claim) op.thoughtOutbox = claim.outbox;
+    op.activeOutboxId = claim?.claimed?.id || '';
+    op.pendingPromiseId = Number(event.promiseId || 0);
+    ensureWakeableV2(st, { key });
+    op.pendingProactiveTurn = true;
+    op.forceTestWake = selection.force === true;
+    op.pendingProactiveTierLabel = tierLabel;
+    op.pendingProactiveCategory = heartCard ? 'life_share' : event.category;
+    op.pendingProactiveEventLabel = event.label;
+    const ticket = bindOwnerContact(key, st, op, selection, now);
+    try {
+      void Promise.resolve(sendWakePromptV2(key, 'proactiveCheck')).then(result => {
+        if (result === false || result?.ok === false || result?.skipped) abandonContact(ticket);
+      }, error => {
+        abandonContact(ticket);
+        log('[ownerProactive] 主动唤醒异常', error?.message ?? error);
+      });
+    } catch (error) { abandonContact(ticket); throw error; }
   }
 
   function triggerOwnerStartupProactiveCheckV2(source = 'startup') {
@@ -1005,37 +1107,9 @@ export function createOwnerProactiveScheduler({
         pushOwnerProactiveLog(logSt, `启动连上${chanBadge}（${periodLabel}）-> 距上次互动未满当前档位静默期（剩约 ${remainMin} 分钟），按正常排期等待不立即打扰`);
         return;
       }
-      const circCtx = {
-        sleepWindow: deriveOwnerSleepWindow(sched),
-        isSleeping: op.isSleeping === true,
-        lastWokeUpAt: Number(op.lastWokeUpAt) || 0,
-      };
-      const companionSnapshot = typeof getCompanionSnapshot === 'function'
-        ? getCompanionSnapshot(now, circCtx)
-        : (companionState?.getSnapshot?.(now, circCtx) ?? null);
-      const upcomingSpecialDays = typeof sqliteMemory?.listUpcomingSpecialDays === 'function'
-        ? sqliteMemory.listUpcomingSpecialDays({ scope: deliveryKey, withinDays: 0, nowMs: now })
-        : [];
-      const preCandidate = classifyOwnerProactiveEvent({
-        nowTs: now,
-        schedule: sched,
-        op,
-        lastChatTime: info.lastChat,
-        lastOwnerAt: info.lastOwnerAt,
-        recentMessages: info.recentMessages,
-        companionSnapshot,
-        duePromises,
-        upcomingSpecialDays,
-        transientUserState: op.transientUserState,
-      });
-      const localGate = evaluateLocalZeroTokenProactiveGate({
-        nowTs: now,
-        op,
-        candidateEvent: preCandidate,
-        duePromises,
-        socialEnergy: companionSnapshot?.mood?.social ?? 0.88,
-        force: false,
-      });
+      if (contactInProgress(op, now)) return;
+      const selection = selectContact(deliveryKey, deliverySt, info, sched, now, duePromises);
+      const localGate = selection.gate;
       if (!localGate.allowWake) {
         pushOwnerProactiveLog(logSt, `启动连上${chanBadge}（${periodLabel}）-> [0-Token 本地门卫·${localGate.gate}] ${localGate.reason}`);
         return;
@@ -1046,14 +1120,7 @@ export function createOwnerProactiveScheduler({
       }
 
       pushOwnerProactiveLog(logSt, `启动连上${chanBadge}（${periodLabel}）-> 结合当前时段与上次聊天时间，唤醒模型思考一次是否主动联系`);
-      ensureWakeableV2(deliverySt, { key: deliveryKey });
-      op.pendingProactiveTurn = true;
-      op.pendingProactiveTierLabel = `启动检查(${periodLabel})`;
-      void sendWakePromptV2(deliveryKey, 'proactiveCheck').catch((error) => {
-        op.pendingProactiveTurn = false;
-        op.pendingProactiveTierLabel = '';
-        log(`[ownerProactive] 启动主动思考唤醒异常 (${source}):`, error?.message ?? error);
-      });
+      startContact(deliveryKey, deliverySt, op, selection, '启动检查(' + periodLabel + ')', now);
     }, 3000);
     timer.unref?.();
   }
@@ -1091,37 +1158,11 @@ export function createOwnerProactiveScheduler({
         nowTs: now,
       });
     }
-    const circCtx = {
-      sleepWindow: deriveOwnerSleepWindow(sched),
-      isSleeping: op.isSleeping === true,
-      lastWokeUpAt: Number(op.lastWokeUpAt) || 0,
-    };
-    const companionSnapshot = typeof getCompanionSnapshot === 'function'
-      ? getCompanionSnapshot(now, circCtx)
-      : (companionState?.getSnapshot?.(now, circCtx) ?? null);
-    const dailyScheduleSlot = typeof getDailyScheduleSlot === 'function'
-      ? getDailyScheduleSlot(now)
-      : null;
-    const dormantFact = typeof sqliteMemory?.pickDormantFact === 'function'
-      ? sqliteMemory.pickDormantFact({ scope: deliveryKey, minIdleDays: 7, includeDm: true, nowMs: now })
-      : null;
-    const upcomingSpecialDays = typeof sqliteMemory?.listUpcomingSpecialDays === 'function'
-      ? sqliteMemory.listUpcomingSpecialDays({ scope: deliveryKey, withinDays: 0, nowMs: now })
-      : [];
-    const preCandidate = classifyOwnerProactiveEvent({
-      nowTs: now,
-      schedule: sched,
-      op,
-      lastChatTime: info.lastChat,
-      lastOwnerAt: info.lastOwnerAt,
-      recentMessages: info.recentMessages,
-      companionSnapshot,
-      dailyScheduleSlot,
-      duePromises,
-      upcomingSpecialDays,
-      dormantFact,
-      transientUserState: op.transientUserState,
-    });
+    if (contactInProgress(op, now)) {
+      if (!hostSt.proactiveTimer) scheduleOwnerProactiveV2(hostKey, { reschedule: true, silent: true });
+      return { ok: true, triggered: false, reason: '上一轮主动联系尚未结束' };
+    }
+    const selection = selectContact(deliveryKey, deliverySt, info, sched, now, duePromises, force);
 
     if (!force) {
       if (!proactiveTargetEnabled(deliveryKey)) return { ok: false, skipped: true, reason: '管理员私聊主动搭话未开启' };
@@ -1147,14 +1188,7 @@ export function createOwnerProactiveScheduler({
         return { ok: true, triggered: false, reason: `冷却期剩余约 ${remainMin} 分钟` };
       }
       // v20 零空转本地静默门卫（忙碌免打扰 / 道别 8h 静默 / 精力耗尽直接本地短路，0 LLM 消耗）
-      const localGate = evaluateLocalZeroTokenProactiveGate({
-        nowTs: now,
-        op,
-        candidateEvent: preCandidate,
-        duePromises,
-        socialEnergy: companionSnapshot?.mood?.social ?? 0.88,
-        force: false,
-      });
+      const localGate = selection.gate;
       if (!localGate.allowWake) {
         pushOwnerProactiveLog(hostSt, `${tierName} -> [0-Token 本地门卫·${localGate.gate}] ${localGate.reason}`);
         scheduleOwnerProactiveV2(hostKey, { reschedule: true, silent: true });
@@ -1172,28 +1206,10 @@ export function createOwnerProactiveScheduler({
       }
       pushOwnerProactiveLog(hostSt, `${tierName} -> 到达检查时间，唤醒模型在${chanBadge}思考是否搭话`);
     } else {
-      op.forceTestWake = true;
       pushOwnerProactiveLog(hostSt, `${tierName} -> 手动立即唤醒模型在${chanBadge}思考是否搭话`);
     }
 
-    const claimedRes = claimNextOutboxThought(op.thoughtOutbox, now);
-    op.thoughtOutbox = claimedRes.outbox;
-    op.activeOutboxId = claimedRes.claimed?.id || '';
-    op.pendingPromiseId = Number(duePromises[0]?.id || claimedRes.claimed?.promiseId || 0);
-
-    ensureWakeableV2(deliverySt, { key: deliveryKey });
-    op.pendingProactiveTurn = true;
-    op.pendingProactiveTierLabel = tierName;
-    void sendWakePromptV2(deliveryKey, 'proactiveCheck').catch((error) => {
-      op.forceTestWake = false;
-      op.pendingProactiveTurn = false;
-      op.pendingProactiveTierLabel = '';
-      if (op.activeOutboxId) {
-        op.thoughtOutbox = transitionOutboxThought(op.thoughtOutbox, op.activeOutboxId, 'failed', { nowTs: Date.now(), error: error?.message ?? 'wake_error' }).outbox;
-        op.activeOutboxId = '';
-      }
-      log(`[ownerProactive] proactive 唤醒异常 ${deliveryKey}:`, error?.message ?? error);
-    });
+    startContact(deliveryKey, deliverySt, op, selection, tierName, now);
     scheduleOwnerProactiveV2(hostKey, { reschedule: true, silent: true });
     return { ok: true, triggered: true, targetKey: deliveryKey, platform: chanBadge === '微信' ? 'wechat' : 'qq' };
   }
@@ -1303,51 +1319,13 @@ export function createOwnerProactiveScheduler({
     }
     const info = computeOwnerProactiveEffectiveState(hostSt, sched, now);
     const activeAlarms = (info.op.eventAlarms || []).filter((a) => a.status === 'active');
-    const circCtx = {
-      sleepWindow: deriveOwnerSleepWindow(sched),
-      isSleeping: info.op.isSleeping === true,
-      lastWokeUpAt: Number(info.op.lastWokeUpAt) || 0,
-    };
-    const circadian = resolveCircadianPhase(now, circCtx);
-    const companionSnapshot = typeof getCompanionSnapshot === 'function'
-      ? getCompanionSnapshot(now, circCtx)
-      : (companionState?.getSnapshot?.(now, circCtx) ?? null);
-    const dailyScheduleSlot = typeof getDailyScheduleSlot === 'function'
-      ? getDailyScheduleSlot(now)
-      : null;
-    const duePromises = typeof sqliteMemory?.listDuePromises === 'function'
-      ? sqliteMemory.listDuePromises({ scope: deliveryKey, nowMs: now, limit: 3 })
-      : [];
-    const dormantFact = typeof sqliteMemory?.pickDormantFact === 'function'
-      ? sqliteMemory.pickDormantFact({ scope: deliveryKey, minIdleDays: 7, includeDm: true, nowMs: now })
-      : null;
-    const upcomingSpecialDays = typeof sqliteMemory?.listUpcomingSpecialDays === 'function'
-      ? sqliteMemory.listUpcomingSpecialDays({ scope: deliveryKey, withinDays: 0, nowMs: now })
-      : [];
+    const duePromises = sqliteMemory?.listDuePromises?.({ scope: deliveryKey, nowMs: now, limit: 3 }) || [];
     const activeTransient = getActiveTransientUserState(info.op.transientUserState, now);
-    const nextCandidateEvent = classifyOwnerProactiveEvent({
-      nowTs: now,
-      schedule: sched,
-      op: info.op,
-      lastChatTime: info.lastChat,
-      lastOwnerAt: info.lastOwnerAt,
-      recentMessages: info.recentMessages,
-      circadian,
-      companionSnapshot,
-      dailyScheduleSlot,
-      duePromises,
-      upcomingSpecialDays,
-      dormantFact,
-      transientUserState: activeTransient,
-    });
-    const localGate = evaluateLocalZeroTokenProactiveGate({
-      nowTs: now,
-      op: info.op,
-      candidateEvent: nextCandidateEvent,
-      duePromises,
-      socialEnergy: companionSnapshot?.mood?.social ?? 0.88,
-      force: false,
-    });
+    const selection = selectContact(deliveryKey, getSocialV2State(deliveryKey), info, sched, now, duePromises);
+    const { gate: localGate, companionSnapshot, circadian } = selection;
+    const nextCandidateEvent = selection.heartCard
+      ? { category: 'life_share', label: '心愿或灵感', summary: '有可分享的私聊话题' }
+      : selection.event;
     return {
       ok: true,
       configured: true,

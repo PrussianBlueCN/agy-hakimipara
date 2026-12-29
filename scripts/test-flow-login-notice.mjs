@@ -6,6 +6,7 @@ import path from 'node:path';
 import http from 'node:http';
 import os from 'node:os';
 import {once} from 'node:events';
+import {mockFlowSocket} from './flow-test-fixture.mjs';
 import {createLoginMonitor,sessionEvidence} from '../deploy/flow/login-monitor.mjs';
 import {runImage} from '../deploy/flow/bridge.mjs';
 import {createFlowOwnerAlert, readSession, renewalText} from '../src/flow-owner-alert.js';
@@ -171,8 +172,8 @@ test('Definite failures back off and retry, while unknown delivery is not repeat
   assert.doesNotMatch(h.logs.join(' '),/private data|unknown delivery/);
 });
 
-test('The monitor only accepts bounded, typed local replies without forwarding any secrets', {skip:process.platform==='win32'},async t=>{
-  const dir=await makeDir(t), socket=path.join(dir,'f.sock');
+test('The monitor only accepts bounded, typed local replies without forwarding any secrets',async t=>{
+  const dir=await makeDir(t), socket=mockFlowSocket(dir);
   let code=200, body={ok:true,...expired,raw:'sensitive',recipient:12345};
   const server=http.createServer((req,res)=>{
     assert.equal(req.method,'POST');
@@ -191,5 +192,5 @@ test('The monitor only accepts bounded, typed local replies without forwarding a
     body=obj; assert.equal(await readSession(socket),null);
   }
   assert.equal(await readSession('https://example.invalid'),null);
-  assert.equal(await readSession(path.join(dir,'missing.sock')),null);
+  assert.equal(await readSession(socket+'.missing'),null);
 });

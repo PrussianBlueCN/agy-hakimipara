@@ -28,6 +28,7 @@ import { isVirtualSystemFriend, isVirtualSystemUid } from './contacts-filter.js'
 import { loadMonitor } from './load-monitor.js';
 import { createRuntimeMetrics } from './runtime-metrics.js';
 import { createSqliteMemoryEngine, sanitizeDisplayName } from './memory-sqlite.js';
+import { createOwnerWishRuntime } from './bridge/owner-wish-runtime.js';
 import { resolveCachedGroupCard, resolveCachedFriendRemark } from './memory/linked-groups.js';
 import { createMusicClient } from './music-client.js';
 import { checkPluginUpdate, getInstalledPluginDir, getLocalVersionInfo, performOnlineUpdate } from './self-updater.js';
@@ -638,6 +639,8 @@ async function main() {
     friendPools: [memContactsCache?.friends, state?.contacts?.friends],
   });
   const sqliteMemory = createSqliteMemoryEngine({
+    wishRuntime: createOwnerWishRuntime({ cfg, dataDir: ROOT, socialV2, ownerContext, busy: (k, st) => isConversationBusyV2(k, st),
+      allowed: k => isAgyBackend && currentMode === 'reserved2' && isSessionAllowedInCurrentMode(k) }),
     stateDir: STATE_DIR,
     affectionConfig: cfg.socialV2?.affection,
     getOwnerQq: () => cfg.ownerQQ,
@@ -1118,7 +1121,7 @@ async function main() {
     saveSocialV2State: (...a) => saveSocialV2State(...a),
     ensureWakeableV2,
     isConversationBusyV2: (k, st) => isConversationBusyV2(k, st),
-    sendWakePromptV2: (k, r) => sendWakePromptV2(k, r), sqliteMemory, companionState,
+    sendWakePromptV2: (k, r) => sendWakePromptV2(k, r), sqliteMemory, companionState, ownerContext,
     getCompanionSnapshot: (ts, circCtx) => companionState?.getSnapshot?.(ts, circCtx) ?? null,
     getDailyScheduleSlot: (ts) => agyDailySchedule?.getCurrentSlot?.(ts)?.current ?? null,
     isDesktopPetFocusMode: () => Boolean(desktopPetRuntime?.isFocusModeActive?.()),

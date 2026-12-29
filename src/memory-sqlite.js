@@ -135,6 +135,7 @@ export function createSqliteMemoryEngine({
   lookupGroupCard = null,
   getMoodState = null,
   getGrowthMood = null,
+  wishRuntime = null,
   getRoleText = null,
   getRoleName = null,
   querySlangFn = null,
@@ -544,8 +545,8 @@ export function createSqliteMemoryEngine({
     resolveOwnerWechatId: () => roleBondOwner(getOwnerWechatId, /^wechat:(?:private:)?/i),
     sanitizeDisplayName,
   });
-  const { growth, purgePrivateHeart } = createUnifiedHeart({
-    db, stateDir, log, getGrowthMood, writeAudit, isClosed: () => closed,
+  const { growth, purgePrivateHeart, closeWishDrafts } = createUnifiedHeart({
+    db, stateDir, log, getGrowthMood, writeAudit, wishRuntime, isClosed: () => closed,
     resolveOwnerQq: () => String(roleBondOwner(getOwnerQq, /^qq:(?:private:)?/i) ?? ''),
     resolveOwnerWechatId: () => String(roleBondOwner(getOwnerWechatId, /^wechat:(?:private:)?/i) ?? ''),
   });
@@ -558,6 +559,8 @@ export function createSqliteMemoryEngine({
     isSelf = false,
     isDirectToBot = false,
     habitEvidence,
+    sourceMessageId = '',
+    sourceSentAt = 0,
     heartShare = false,
     ts = Date.now(),
   } = {}) {
@@ -587,7 +590,9 @@ export function createSqliteMemoryEngine({
       // assert a global persona fact, create a promise or close anyone's task.
       if (isSelf && heartShare === true) return;
       if (directEvidence && (gm || pm)) {
-        try { growth.observe(sc, uid, cleanText, now); }
+        try { growth.observe(sc, uid, cleanText, now, {
+          id: Number(evRes.lastInsertRowid), msg: sourceMessageId, sentAt: sourceSentAt || now,
+        }); }
         catch { log('[memory] 成长记录失败，继续处理普通记忆'); }
       }
       // Only new review-only candidates, not established memory/role settings.
@@ -1593,6 +1598,7 @@ export function createSqliteMemoryEngine({
     if (closed) return;
     flushTraces({ closing: true });
     closed = true;
+    closeWishDrafts();
     stopHistoryScan();
     vectorRecall.clear();
     clearRecallCaches();

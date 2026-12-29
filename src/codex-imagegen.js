@@ -304,7 +304,9 @@ export async function generateImageWithCodex({
 
     let combinedLog = '';
     let cliTail = '';
+    let stdoutSeen = false;
     child.stdout.on('data', (chunk) => {
+      stdoutSeen = true;
       cliTail = (cliTail + chunk.toString('utf8')).slice(-16_384);
       if (combinedLog.length < 64_000) combinedLog += chunk.toString('utf8');
     });
@@ -315,8 +317,9 @@ export async function generateImageWithCodex({
     child.stdin.on('error', () => {});
     child.stdin.end(fullPrompt, 'utf8');
 
-    let exited = false, launchFailed = false, exitCode;
-    child.once('error', () => { launchFailed = true; exited = true; });
+    let exited = false, launched = false, launchFailed = false, exitCode;
+    child.once('spawn', () => { launched = true; });
+    child.once('error', () => { launchFailed = !launched; exited = true; });
     child.once('close', code => { exitCode = code; exited = true; });
 
     const startedAt = Date.now();
@@ -376,7 +379,9 @@ export async function generateImageWithCodex({
     }
 
     if (!foundPngPath || !fs.existsSync(foundPngPath)) {
-      if (launchFailed) throw codexFailure('codex_unavailable', 'Codex CLI 启动失败，请检查服务账号的执行权限。');
+      if (launchFailed && !combinedLog && !sessionId) {
+        throw codexFailure('codex_unavailable', 'Codex CLI 启动失败，请检查服务账号的执行权限。');
+      }
       // The CLI may exit successfully after reporting a moderation refusal in prose.
       let finalMessage = '';
       try { finalMessage = fs.readFileSync(lastMessage, 'utf8'); } catch {}
@@ -386,11 +391,20 @@ export async function generateImageWithCodex({
       if (timedOut) {
         throw unknownCodexResult(`Codex 等待图片超时（${Math.ceil(timeoutMs / 1000)} 秒）`);
       }
+      // An isolated startup diagnostic can establish rejection before a turn.
+      // Never use a prompt echo, a session log, a bare 429 or a final message
+      // as evidence that it is safe to send the same request to another engine.
+      const startup = exitCode === 1 && !stdoutSeen && !sessionId && !finalMessage &&
+        combinedLog.length < 256 && combinedLog === cliTail ? combinedLog.trim() : '';
       if (/not logged in|unauthorized|refresh token.*failed|authentication required/i.test(combinedLog)) {
-        throw codexFailure('codex_auth_required', 'Codex 登录无效，请检查服务器上的 codex login status。');
+        const error = codexFailure('codex_auth_required', 'Codex 登录无效，请检查服务器上的 codex login status。');
+        if (/^ERROR: (?:not logged in|authentication required)\.?$/i.test(startup)) error.notSubmitted = true;
+        throw error;
       }
       if (/rate limit exceeded|too many requests|usage limit|insufficient_quota|HTTP 429/i.test(combinedLog)) {
-        throw codexFailure('codex_rate_limit', 'Codex 返回限流或额度不足，请稍后再试。');
+        const error = codexFailure('codex_rate_limit', 'Codex 返回限流或额度不足，请稍后再试。');
+        if (/^ERROR: (?:insufficient_quota|usage limit exceeded)\.?$/i.test(startup)) error.notSubmitted = true;
+        throw error;
       }
       if (/please (?:attach|upload|provide).{0,40}image|请.{0,8}(?:上传|提供).{0,8}(?:原图|参考图)/i.test(combinedLog)) {
         throw codexFailure('codex_reference', 'Codex 要求提供参考图，请检查原图是否有效。');

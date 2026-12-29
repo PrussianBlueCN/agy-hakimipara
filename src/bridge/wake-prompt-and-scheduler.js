@@ -38,6 +38,7 @@ import {
   resolveQqPokeAction, validQqPokeBatch,
 } from './qq-poke-dispatch.js';
 import { WAKE_PRIORITY, wakePriorityV2, isDirectedWakeReason, isTimerWakeReason, resolvePendingClaimTurn, buildWakeCrossSessionMemoryBlock, buildOwnerProactiveOrAlarmPromptV2, trimOverBudgetWakePromptV2, createWakeSchedulerRuntime, createWakeTriggerAndDigestHelpers } from './wake-scheduler-runtime.js';
+import { ownerWakeGuard } from './owner-contact-turn.js';
 
 function resolveWakeTurnPolicy(options) {
   const policy = resolveTurnReadOnlyPolicy(options);
@@ -140,6 +141,9 @@ export function createWakePromptAndScheduler(deps) {
       hasForward: safeForwardIds.length > 0,
       time: Date.now(),
     };
+    // The display may contain somebody else's quoted words. Keep only the
+    // sender's own instruction for image routing, off disk and out of prompts.
+    if (rawFullLen > 200) Object.defineProperty(msg, 'imageRequestPlain', { value: rawPlainStr.slice(0, 3001) });
     if (receivedAt > 0) {
       Object.defineProperty(msg, 'receivedAt', { value: receivedAt });
       rememberIncomingRef(key, msg);
@@ -222,6 +226,8 @@ export function createWakePromptAndScheduler(deps) {
         isSelf: false,
         isDirectToBot: Boolean(quoteTargetIsSelf),
         habitEvidence,
+        sourceMessageId: msg.messageId,
+        sourceSentAt: extraMeta?.sentAt || receivedAt || msg.time,
         ts: msg.time,
       });
     }
@@ -1126,6 +1132,15 @@ export function createWakePromptAndScheduler(deps) {
   }
 
   async function sendWakePromptV2(key, reason, scheduledAt = 0, retry = null, prepTicket = null, triggerSeqArg = 0, purePokes = null) {
+    const guard = ownerWakeGuard(key, reason, deps);
+    const result = await dispatchWake(key, reason, scheduledAt, retry, prepTicket, triggerSeqArg, purePokes, guard);
+    // A skipped, rejected or cancelled ordinary wake must release its ticket.
+    // Its topic cannot be queued for a different turn.
+    if (guard.contact) return result === true;
+  }
+
+  async function dispatchWake(key, reason, scheduledAt, retry, prepTicket, triggerSeqArg, purePokes, { contact, validContact }) {
+    if (!validContact()) return;
     if (reason === 'proactiveCheck' && schedulerRuntime.useGroupIce(key)) return;
     const wakeAt = Date.now();
     const canWake = () => cfg.socialV2?.enabled !== false && !socialV2.paused
@@ -1185,13 +1200,15 @@ export function createWakePromptAndScheduler(deps) {
       return;
     }
     if (isConversationBusyV2(key, st)) {
+      if (contact?.ordinary) return;
       if (purePokes) return consumeQqPokes(deps, purePokes);
       queueBusyWakeV2(key, st, reason, scheduledAt);
-      return;
+      return true;
     }
     const now = Date.now();
     const { waitMs, isDirectWake } = wakeRateLimitV2(key, reason, st, now);
     if (waitMs) {
+      if (contact?.ordinary) return;
       if (purePokes) return consumeQqPokes(deps, purePokes);
       if (!st.rateLimitRetryTimer) {
         const triggerSeq = retry?.triggerSeq ?? (pokeBatch ? triggerSeqArg
@@ -1210,12 +1227,13 @@ export function createWakePromptAndScheduler(deps) {
         st.rateLimitRetryTimer.unref?.();
       }
       log(`[reserved2] ${isDirectWake ? '直接点名唤醒触发防轰炸上限' : '常规唤醒频率超限（直接 @/引用仍可唤醒）'}，${Math.round(waitMs / 1000)}s 后重试 ${key}（${reason}）`);
-      return;
+      return true;
     }
     if (st.rateLimitRetryTimer) {
       clearTimeout(st.rateLimitRetryTimer);
       st.rateLimitRetryTimer = null;
     }
+    if (!validContact()) return;
     st.preSleepWaitSatisfiedAt = 0;
     st.preSleepWaitObservedAt = 0;
     st.preSleepWaitAccumMs = 0;
@@ -1236,10 +1254,22 @@ export function createWakePromptAndScheduler(deps) {
     saveSocialV2State({ key });
     const promptText = '';
     log(`[reserved2] 唤醒 ${key}（${reason}）`);
-    const rollbackWakeTime = () => {
+    // A skipped delivery and a thrown error must restore the same wake state.
+    const rollbackDispatch = () => {
+      clearQqPokeTurn(st, pokeTurn);
+      if (pokeBatch) consumeQqPokes(deps, pokeBatch);
+      pendingWakeKeys.delete(key);
+      disarmPendingWakeLease(key);
       const idx = st.wakeTimes.lastIndexOf(wakeTime);
       if (idx >= 0) st.wakeTimes.splice(idx, 1);
       saveSocialV2State({ key });
+      rollbackFactCheckAutoCooldown(key, reason);
+      if (hadFiniteSleep) {
+        st.wakeConfig.sleepUntil = prevSleepUntil;
+        st.wakeConfig.infinite = false;
+        saveSocialV2State({ key });
+        setupSleepTimerV2(key);
+      }
     };
     try {
       pendingWakeKeys.add(key);
@@ -1250,6 +1280,7 @@ export function createWakePromptAndScheduler(deps) {
       if (pokeBatch) forgetQqPokeCallout(pokeBatch);
       const result = await deliverPrompt(key, promptText, {
         wakeReason: reason,
+        ...(contact?.ordinary ? { noOfflineQueue: true, beforeDispatch: validContact } : {}),
         // 离线队列不保留本轮身份和撤回校验，不能在恢复连接后裸重放这类唤醒。
         ...(pokeTurn ? { qqPokeTurn: pokeTurn, noOfflineQueue: true,
           beforeDispatch: () => validQqPokeBatch(deps, pokeBatch) } : {}),
@@ -1260,42 +1291,19 @@ export function createWakePromptAndScheduler(deps) {
         prepTicket,
         ...(effectiveTriggerSeq > 0 ? { triggerSeq: effectiveTriggerSeq } : {}),
       });
-      const restoreFiniteSleep = () => {
-        if (hadFiniteSleep) {
-          st.wakeConfig.sleepUntil = prevSleepUntil;
-          st.wakeConfig.infinite = false;
-          saveSocialV2State({ key });
-          setupSleepTimerV2(key);
-        }
-      };
       if (result && (result.ok === false || result.skipped === true)) {
-        clearQqPokeTurn(st, pokeTurn);
-        if (pokeBatch) consumeQqPokes(deps, pokeBatch);
-        pendingWakeKeys.delete(key);
-        disarmPendingWakeLease(key);
-        rollbackWakeTime();
-        rollbackFactCheckAutoCooldown(key, reason);
-        restoreFiniteSleep();
+        rollbackDispatch();
         log(`[reserved2] 唤醒${result.skipped ? '已跳过' : '投递被拒'} ${key}: ${result.error || 'skipped'}`);
       } else if (result && result.queued === true) {
         log(`[reserved2] 唤醒已入队 ${key}（${reason}），等待推理引擎就绪后补投`);
+        return !contact?.ordinary;
       } else {
         if (pokeTurn) acceptQqPokeTurn(pokeBatch, pokeTurn);
         clearPendingFactCheckCooldown(key, reason);
+        return true;
       }
     } catch (error) {
-      clearQqPokeTurn(st, pokeTurn);
-      if (pokeBatch) consumeQqPokes(deps, pokeBatch);
-      pendingWakeKeys.delete(key);
-      disarmPendingWakeLease(key);
-      rollbackWakeTime();
-      rollbackFactCheckAutoCooldown(key, reason);
-      if (hadFiniteSleep) {
-        st.wakeConfig.sleepUntil = prevSleepUntil;
-        st.wakeConfig.infinite = false;
-        saveSocialV2State({ key });
-        setupSleepTimerV2(key);
-      }
+      rollbackDispatch();
       log(`[reserved2] 唤醒投递失败 ${key}: ${error?.message ?? error}`);
     }
   }

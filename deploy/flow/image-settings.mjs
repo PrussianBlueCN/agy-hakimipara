@@ -17,15 +17,26 @@ export function imagePreset(model = 'nb2.1', resolution = '1K') {
 }
 
 // Executed in the single project tab. Never click the generation button.
-async function choose(project, target, resolution) {
+export async function choose(project, target, resolution) {
   const samePage = () => location.origin === 'https://flow.google.com'
     && location.pathname.split('/project/')[1]?.split('/')[0] === project;
   const visible = el => el && el.getClientRects().length && !el.disabled && el.getAttribute('aria-disabled') !== 'true';
   const find = (scope, selector, test = () => true) =>
     Array.from(scope?.querySelectorAll(selector) || []).find(el => visible(el) && test(el));
   const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
-  async function until(read) {
-    for (let i = 0; i < 22 && samePage(); i++) {
+  // Limit checks to visible notices. Never acknowledge a challenge, read the project
+  // history or replace an existing draft. Only fixed error codes may leave this page.
+  function gate() {
+    const notices = [...document.querySelectorAll(
+      'flow-snackbar,mat-snack-bar-container,[role="alert"],[role="alertdialog"],dialog,[role="dialog"]',
+    )].filter(visible).map(el => el.innerText || '').join('\n');
+    if (/we (?:have )?(?:noticed|detected) (?:some )?(?:unusual|suspicious) activity|检测到异常活动|account (?:is |has been )?(?:suspended|restricted)/i.test(notices)) return 'account_flagged';
+    if (/verify (?:your identity|you are human|it.s you|you.re (?:human|not a robot))|complete (?:the )?captcha|身份验证|请完成验证|unusual activity|suspicious activity/i.test(notices)) return 'verification_required';
+    return '';
+  }
+  async function until(read, limit=30) {
+    for (let i = 0; i < limit && samePage(); i++) {
+      if (gate()) return null;
       const result = read();
       if (result) return result;
       await pause(65);
@@ -45,31 +56,72 @@ async function choose(project, target, resolution) {
     if (!selected(el)) el.click();
     return !!await until(() => selected(radio(value)));
   }
-  if (!samePage() || !await until(button)) return false;
+  const box = () => find(document,'flow-prompt-box');
+  const direct = () => !!find(document,'flow-prompt-box.is-agent-centric');
+  const chip = () => find(box(),'flow-direct-command-chip');
+  const imageChip = () => !!chip() && [...chip().querySelectorAll('span,mat-icon')]
+    .some(el => el.textContent?.trim().toLowerCase()==='image');
+  const editor = () => find(box(),'[contenteditable="true"]');
+  const noDraft = () => !(editor()?.textContent || '').trim();
+  const safe = () => samePage() && !gate() && noDraft();
+  if (!samePage() || !await until(() => box() && (button() || editor()), 160)) return gate() || false;
+  if (!safe() || find(document,'[role="alertdialog"],dialog,[role="dialog"]')) return gate() || false;
+
+  // Flow's Agent-first prompt exposes model settings only after its built-in
+  // /image option is selected. This is not a free-form Agent turn.
+  const agentFirst = direct();
+  if (agentFirst && !imageChip()) {
+    const input = editor();
+    if (chip() || !input?.closest('flow-creative-agent-prompt-box') || !safe()) return gate() || false;
+    input.focus();
+    if (document.activeElement!==input || !safe()) return gate() || false;
+    document.execCommand('insertText', false, '/');
+    const option=await until(()=>find(document,'flow-direct-command-menu [role="option"]',
+      el => [...el.querySelectorAll('span')].some(s=>s.textContent?.trim().toLowerCase()==='/image')));
+    if (!option || !samePage() || gate() || editor()!==input || !/^\/?$/.test(input.textContent.trim())) {
+      // Undo only this invocation's lone slash. Leave any unrelated change intact.
+      if (samePage() && !gate() && editor()===input && document.activeElement===input && input.textContent==='/')
+        document.execCommand('undo', false);
+      return gate() || false;
+    }
+    option.click();
+    if (!await until(() => imageChip() && noDraft())) return gate() || false;
+  } else if (!agentFirst && !button() && editor()?.closest('flow-creative-agent-prompt-box')) {
+    // On the classic layout, switch the empty active Agent composer to manual.
+    const manual = find(box(),'flow-agent-mode-switch button[aria-pressed="true"],flow-agent-mode-toggle-chip button[aria-pressed="true"]');
+    if (!manual || !safe()) return gate() || false;
+    manual.click();
+  }
+  const correctMode = () => agentFirst ? direct() && imageChip() :
+    !direct() && !editor()?.closest('flow-creative-agent-prompt-box') && selected(radio('image'));
+  if (!await until(button,50) || !safe()) return gate() || false;
+  let confirmed=false;
   try {
     if (!panel()) button().click();
-    if (!await until(panel) || !await set('image') || !await until(family)) return false;
+    if (!await until(panel) || (!agentFirst && !await set('image')) || !await until(family)) return gate() || false;
     if (label(family()) !== target) {
       family().click();
       const pick = await until(() => find(document,
         '.cdk-overlay-pane button[role="menuitem"],.flow-model-picker-panel button',
         el => label(el) === target));
-      if (!pick) return false;
+      if (!pick) return gate() || false;
       pick.click();
-      if (!await until(() => label(family()) === target)) return false;
+      if (!await until(() => label(family()) === target)) return gate() || false;
       await pause(220);
     }
-    if (target === 'Nano Banana 3' && !await set(resolution)) return false;
-    if (!await set('x1')) return false;
+    if (target === 'Nano Banana 3' && !await set(resolution)) return gate() || false;
+    if (!await set('x1')) return gate() || false;
     await pause(160);
-    return samePage() && selected(radio('image')) && selected(radio('x1'))
+    confirmed = safe() && correctMode() && selected(radio('x1'))
       && label(family()) === target && (target !== 'Nano Banana 3' || selected(radio(resolution)));
   } finally {
-    if (samePage() && panel()) {
+    if (samePage() && !gate() && panel()) {
       button()?.click();
       await pause(130);
     }
   }
+  if (gate()) return gate();
+  return confirmed && safe() && !panel() && (!agentFirst || imageChip());
 }
 
 export async function prepareImage(status, project, preset) {
@@ -92,18 +144,20 @@ export async function prepareImage(status, project, preset) {
   try {
     await once(ws, 'open');
     const expression = '(' + choose.toString() + ')(...' + JSON.stringify([project, preset.name, preset.resolution]) + ')';
-    return await new Promise(resolve => {
-      const timer = setTimeout(() => finish(false), 11500);
+    const result = await new Promise(resolve => {
+      const timer = setTimeout(() => finish(false), 20500);
       function finish(ok) { clearTimeout(timer); resolve(ok); }
       ws.once('error', () => finish(false));
       ws.once('close', () => finish(false));
       ws.on('message', data => {
         let msg;
         try { msg = JSON.parse(data.toString()); } catch { return finish(false); }
-        if (msg.id === 1) finish(!msg.error && !msg.result?.exceptionDetails && msg.result?.result?.value === true);
+        if (msg.id === 1) finish(!msg.error && !msg.result?.exceptionDetails && msg.result?.result?.value);
       });
       ws.send(JSON.stringify({ id:1, method:'Runtime.evaluate',
-        params:{ expression, awaitPromise:true, returnByValue:true, timeout:10000 } }));
+        params:{ expression, awaitPromise:true, returnByValue:true, timeout:19000 } }));
     });
+    if (result==='verification_required' || result==='account_flagged') throw new Error(result);
+    return result===true;
   } finally { ws.terminate(); }
 }

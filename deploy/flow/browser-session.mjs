@@ -47,7 +47,7 @@ export function browserSession(connect, {delayMs = 135_000} = {}) {
     release(result) {
       busy = false;
       if (result?.ok) held = false;
-      if (!result || ['account_flagged','outcome_unknown'].includes(result.code)) held = true;
+      if (!result || ['account_flagged','verification_required','outcome_unknown'].includes(result.code)) held = true;
       if (!held) schedule(delayMs);
     },
     stop() {

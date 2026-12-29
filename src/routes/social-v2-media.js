@@ -17,16 +17,19 @@ import { handleExtDeliverVoiceRoute } from './route-guards.js';
 import { getImageDimensions, mimeFromBuffer, mimeFromUrl } from '../bridge/media-pipeline.js';
 import { truncateText } from '../md-to-plain.js';
 import { SENSITIVE_RE } from '../sensitive.js';
-import { bindImageCaption, normalizeGeneratedTaskSessionKey, verifyGeneratedImageResend } from '../generated-preview.js';
-import { evaluateReplyGuard, extractAndStripHakimiScoreBlocks, resolveTurnComposerOwnerContext, sniffWakePromptIntents } from '../v2-hybrid-speedup.js';
+import { bindImageCaption, createUndeliveredStudioImages } from '../generated-preview.js';
+import { evaluateReplyGuard, extractAndStripHakimiScoreBlocks, resolveTurnComposerOwnerContext } from '../v2-hybrid-speedup.js';
 import { refreshClientLsOnebotMcp } from '../client-ls-runner.js';
 import { evaluateStickerTurnGate, filterStickerEntries, formatStickerList, stickerForScope } from '../sticker-lib.js';
 import { DOUBAO_TTS_VOICES, EDGE_TTS_VOICES, GOOGLECLOUD_TTS_VOICES, maskTtsConfig, normalizeTtsConfig, synthesizeSpeech } from '../tts-engine.js';
 import { describeAudio, inspectAudio, listAudioFiles, parseTargetKey, resolveAudioProcessing } from '../send-voice-lib.js';
 import { normalizeSmartChimeConfig } from '../group-enhancements.js';
 import { validateRouteSessionTarget } from '../platform-key.js';
+import { handleGeneratedImageDelivery, watchStudioRequest } from './generated-image-delivery.js';
+
 export function createSocialV2MediaRoutes(ctx, generateImage = generateStudioImage) {
   const handleWaitAndInspectRoutes = createWaitAndInspectRoutes(ctx);
+  const undelivered = createUndeliveredStudioImages();
   let lastForcedAgentStickerSync = 0; // AI 强制刷新表情库的最小间隔保护
   return async function handleSocialV2MediaRoutes(req, res, url, { readBody, sendJson, videoSendGuard, closedAgentMedia = false }) {
     if (req.method === 'GET' && url.pathname === '/api/socialV2/sticker-image') {
@@ -126,124 +129,7 @@ export function createSocialV2MediaRoutes(ctx, generateImage = generateStudioIma
       return true;
     }
     if (req.method === 'POST' && url.pathname === '/api/socialV2/send-generated-image') {
-      const body = await readBody();
-      const key = String(body.key ?? '').trim();
-      const imagePath = String((body.previewOnly === true ? body.previewPath : body.imagePath) ?? '').trim();
-      if (!key || !imagePath) { sendJson({ ok: false, error: 'key 和 imagePath 不能为空' }, 400); return true; }
-      if (req.headers['x-agent-token'] && !ctx.agentTokenOk(key, req.headers['x-agent-token'])) { sendJson({ ok: false, error: 'agent token 无效' }, 403); return true; }
-      if (req.headers['x-agent-token'] && !ctx.v2SessionAllowed(key)) { sendJson({ ok: false, error: '目标不在当前模式允许范围内' }, 403); return true; }
-      if (req.headers['x-agent-token'] && !ctx.v2ToolEnabled('sendGeneratedImage')) { sendJson({ ok: false, error: '工具未启用：qq_send_generated_image' }, 403); return true; }
-      if (ctx.currentMode !== 'reserved2') { sendJson({ ok: false, error: '该接口仅 reserved2 模式可用' }, 403); return true; }
-      if (!req.headers['x-agent-token']) { sendJson({ ok: false, error: 'reserved2 模式发送必须携带 agent token' }, 403); return true; }
-      const target = validateRouteSessionTarget(key, body.platform ?? body.channel, ctx);
-      if (!target.ok) { sendJson({ ok: false, error: target.error }, target.status); return true; }
-      const { kind, id, platform } = target;
-      const canonicalKey = target.key || key;
-      if (!ctx.modeAllowed(canonicalKey, kind, id, ctx.cfg, ctx.currentMode, platform)) {
-        sendJson({ ok: false, error: '目标不在当前模式允许范围内' }, 403);
-        return true;
-      }
-      if (ctx.shouldBlockSilentReply(canonicalKey)) { sendJson({ ok: false, error: '静默模式已开启，当前不允许发送' }, 403); return true; }
-      if (body.previewOnly === true) {
-        try {
-          const preview = await ctx.sendGeneratedImageV2(canonicalKey, imagePath, { previewOnly: true });
-          sendJson({ ok: true, ...preview });
-        } catch {
-          sendJson({ ok: false, error: '仅能预览当前会话十分钟内生成的有效图片（最多 4 MB）' }, 403);
-        }
-        return true;
-      }
-      let resendAuth = null;
-      let activeGenUserIds = [];
-      let activeImageTaskId = '';
-      {
-        const nowMs = Number(body?._nowMs) > 0 ? Number(body._nowMs) : Date.now();
-        const bareKey = normalizeGeneratedTaskSessionKey(canonicalKey);
-        const rawLease = ctx.activeTurnReadOnlyLeases?.get?.(canonicalKey) || ctx.activeTurnReadOnlyLeases?.get?.(bareKey) || null;
-        const validLease = rawLease && rawLease.expiresAt > nowMs ? rawLease : null;
-        activeGenUserIds = Array.isArray(validLease?.imageGenUserIds) ? [...validLease.imageGenUserIds] : [];
-        activeImageTaskId = String(validLease?.imageTaskId || '');
-        const stConv = ctx.socialV2?.conversations?.get?.(canonicalKey) || ctx.socialV2?.conversations?.get?.(bareKey) || null;
-        let isDeliveryOnly = Boolean(
-          body?.resendOnly === true
-          || validLease?.deliveryOnly
-          || (validLease?.enforceActionGate && Array.isArray(validLease.allowedCategories)
-            && validLease.allowedCategories.includes('imageSend') && !validLease.allowedCategories.includes('imageGen')),
-        );
-        let requesterUserIds = Array.isArray(validLease?.imageDeliveryUserIds) ? [...validLease.imageDeliveryUserIds] : [];
-        if (!validLease && !isDeliveryOnly && kind === 'group' && Array.isArray(stConv?.unread) && stConv.unread.length > 0) {
-          const unreadSniff = sniffWakePromptIntents({ unreadMessages: stConv.unread });
-          if (unreadSniff.needsImageDelivery && !unreadSniff.needsImageGen) {
-            isDeliveryOnly = true;
-            requesterUserIds = unreadSniff.imageDeliveryUserIds || [];
-          }
-        } else if (isDeliveryOnly && requesterUserIds.length === 0 && Array.isArray(stConv?.unread) && stConv.unread.length > 0) {
-          requesterUserIds = sniffWakePromptIntents({ unreadMessages: stConv.unread }).imageDeliveryUserIds || [];
-        }
-        if (isDeliveryOnly) {
-          const ownerQq = String(ctx.cfg?.ownerQQ ?? ctx.cfg?.ownerQq ?? ctx.cfg?.socialV2?.ownerQQ ?? '').trim();
-          const adminQqs = [
-            ...(Array.isArray(ctx.cfg?.adminQQs) ? ctx.cfg.adminQQs : []),
-            ...(Array.isArray(ctx.cfg?.socialV2?.adminQQs) ? ctx.cfg.socialV2.adminQQs : []),
-          ].map((x) => String(x).trim()).filter(Boolean);
-          const isOwnerCaller = Boolean(
-            (typeof ctx.isOwnerSession === 'function' && ctx.isOwnerSession(canonicalKey))
-            || requesterUserIds.some((uid) => (ownerQq && uid === ownerQq) || adminQqs.includes(uid) || (typeof ctx.isOwnerUser === 'function' && ctx.isOwnerUser(uid, platform))),
-          );
-          const preCheck = verifyGeneratedImageResend({
-            key: canonicalKey,
-            requesterUserIds,
-            isOwner: isOwnerCaller,
-            now: nowMs,
-          });
-          if (!preCheck.allowed) {
-            sendJson({ ok: false, error: preCheck.error, code: preCheck.code }, preCheck.status || 403);
-            return true;
-          }
-          resendAuth = { enabled: true, requesterUserIds, isOwner: isOwnerCaller, now: nowMs };
-        }
-      }
-      const finishCaption = bindImageCaption(ctx, { canonicalKey, key, kind, id, body, agentToken: req.headers['x-agent-token'],
-        st: imageRequestConversation(ctx, canonicalKey), resendOnly: Boolean(resendAuth) });
-      const igGuardRes = reserveImagegenGuardOrReject(ctx, canonicalKey, body, sendJson);
-      if (!igGuardRes.allowed) return true;
-      const hasGenAt = body.atUserId !== undefined && body.atUserId !== null && String(body.atUserId).trim() !== '';
-      const genReserve = reserveGroupImageQuotaSync(ctx, kind, id, canonicalKey, hasGenAt);
-      if (!genReserve.allowed) {
-        if (igGuardRes.reservation) ctx.refImageStore?.imagegenGuard?.rollback?.(igGuardRes.reservation);
-        sendJson({ ok: false, error: genReserve.reason }, 403);
-        return true;
-      }
-      const qqSendStarted = true;
-      try {
-        const result = await ctx.sendGeneratedImageV2(canonicalKey, imagePath, {
-          replyToMessageId: body.replyToMessageId,
-          atUserId: body.atUserId,
-          requesterUserIds: activeGenUserIds,
-          imageTaskId: activeImageTaskId,
-          ...(resendAuth ? { resendAuth } : {}),
-        });
-        ctx.log(`[generated-image] 已发送生成图片 ${key}: ${path.basename(imagePath)}`);
-        ctx.appendActivity(`${key} [reserved2] 发送 AI 生成图片`);
-        sendJson({ ok: true, key, messageId: result.messageId, ...await finishCaption() });
-      } catch (error) {
-        if (igGuardRes.reservation && shouldRollbackImageQuota(error, { qqSendStarted })) {
-          ctx.refImageStore?.imagegenGuard?.rollback?.(igGuardRes.reservation);
-        }
-        if (genReserve.committed && shouldRollbackImageQuota(error, { qqSendStarted })) {
-          ctx.botPermissions.releaseImageQuota?.({ groupId: String(id), sessionKey: canonicalKey, reservation: genReserve.reservation });
-        }
-        if (error?.status === 403) {
-          sendJson({ ok: false, error: error.message, ...(error.code ? { code: error.code } : {}) }, 403);
-          return true;
-        }
-        if (error instanceof ImageRateLimitError) {
-          sendJson({ ok: false, error: error.message, retryAfterSeconds: error.retryAfterSeconds }, 429);
-          return true;
-        }
-        sendJson({ ok: false, error: `发送生成图片失败：${error?.message ?? error}` }, 500);
-      }
-      return true;
+      return handleGeneratedImageDelivery(ctx, undelivered, req, { readBody, sendJson });
     }
     if (req.method === 'POST' && url.pathname === '/api/socialV2/send-web-image') {
       const body = await readBody();
@@ -437,11 +323,24 @@ export function createSocialV2MediaRoutes(ctx, generateImage = generateStudioIma
         return true;
       }
       if (precheckImageBudgetOrReject({ ctx, canonicalKey, kind, id, promptText, igGuardRes, codexReserve, sendJson })) return true;
+      const task = imageRequestConversation(ctx, canonicalKey)?._activeImageTask;
+      const activeId = task?.expiresAt > Date.now() && task.requestMessageIds?.length === 1
+        ? String(task.requestMessageIds[0]) : '';
+      const origin = { key: canonicalKey, requesterUserId: igGuardRes.callerUserId,
+        requestMessageId: imageBody.requestMessageId || activeId, taskId: task?.taskId };
+      const watch = watchStudioRequest(ctx, canonicalKey, [origin.requestMessageId, ...request.referenceMessageIds]);
+      const recoveryAllowed = platform === 'qq' && ['flow', 'codex'].includes(studioCfg?.provider)
+        && task?.expiresAt > Date.now() && origin.taskId && origin.requesterUserId
+        && task.requestMessageIds?.some(id => String(id) === String(origin.requestMessageId))
+        && task.requesterUserIds?.some(uid => String(uid) === String(origin.requesterUserId));
+      if (recoveryAllowed) undelivered.clear(origin);
       let outFile = '';
       let qqSendStarted = false;
+      let backupEngine = '';
       try {
         const { refBuffers, assertCurrent, beforeImageSend } = await prepareImageReferences(ctx, {
           key, canonicalKey, platform, imageBody, request, agentToken: req.headers['x-agent-token'],
+          checkRequest: watch.assertCurrent,
         });
 
         const appliedRefImages = [];
@@ -532,6 +431,14 @@ export function createSocialV2MediaRoutes(ctx, generateImage = generateStudioIma
           agyConfig: ctx.cfg?.agy, dataDir: ctx.ROOT,
           prompt: promptText, referenceImages: refBuffers,
           ...request.options,
+          // This comes exclusively from the bound instruction. Tool parameters
+          // cannot authorize the reverse route or select its Flow preset.
+          ...(request.flowFallback ? { flowFallback: request.flowFallback } : {}),
+          onFallback(from, to, reason) {
+            assertCurrent();
+            backupEngine = to;
+            ctx.log(`[imagegen] ${key} ${from} → ${to} (${reason})`);
+          },
           transparent: Boolean(body.transparent),
           outputDir: path.join(ctx.ROOT, 'cat-workspace', 'codex-out'),
         });
@@ -542,19 +449,21 @@ export function createSocialV2MediaRoutes(ctx, generateImage = generateStudioIma
           replyToMessageId: body.replyToMessageId,
           atUserId: body.atUserId,
           requesterUserIds: igGuardRes.callerUserId ? [igGuardRes.callerUserId] : [],
-          ...(beforeImageSend ? { beforeImageSend } : {}),
+          ...(recoveryAllowed ? { imageTaskId: origin.taskId } : {}),
+          beforeImageSend,
         });
         const { engineLabel } = genRes;
         ctx.log(`[imagegen] 已通过 ${engineLabel} 生成并发送图片 ${key} (${Math.round(genRes.elapsedMs / 1000)}s, ${Math.round(genRes.bytes / 1024)}KB${appliedRefImages.length ? `, 自动命中参考图=${appliedRefImages.map((x) => x.name).join('/')}` : ''})`);
         ctx.appendActivity(`${key} [reserved2] 发送 ${engineLabel} 生成图片`);
         sendJson({
           ok: true, key, messageId: sendRes.messageId, elapsedMs: genRes.elapsedMs,
-          ...(request.directCodex ? { provider: 'codex', fallbackUsed: false } : studioCfg?.provider === 'flow' ? {
+          ...(request.directCodex && genRes.imageProvider !== 'flow'
+            ? { provider: 'codex', fallbackUsed: false } : studioCfg?.provider === 'flow' ? {
             provider: genRes.imageProvider, fallbackUsed: genRes.fallbackUsed,
             model: genRes.model, resolution: genRes.resolution, width: genRes.width, height: genRes.height,
           } : {}),
           referenceCount: refBuffers.length, matchedRefImages: appliedRefImages,
-          ...await finishCaption(),
+          ...(watch.withdrawn() ? { captionSuppressed: true } : await finishCaption()),
         });
       } catch (error) {
         if (shouldRollbackImageQuota(error, { qqSendStarted })) {
@@ -567,6 +476,17 @@ export function createSocialV2MediaRoutes(ctx, generateImage = generateStudioIma
           sendJson({ ok: false, code: 'outcome_unknown', retryable: false, error: '图片发送结果未确认，请检查会话，不要重新生成或发送。' }, 400, { safeError: true });
           return true;
         }
+        if (recoveryAllowed && outFile && !watch.withdrawn() && error?._notSentOverWs === true && error?.status !== 403
+          && !['moderation_blocked', 'outcome_unknown', 'generation_refused', 'account_flagged', 'verification_required'].includes(error.code)
+          && undelivered.keep({ ...origin, file: outFile, watch, seq: imageRequestConversation(ctx, canonicalKey)?.lastUnreadSeq })) {
+          const limited = error instanceof ImageRateLimitError;
+          const note = limited ? `请等待 ${error.retryAfterSeconds} 秒。` : '';
+          sendJson({ ok: false, code: limited ? 'image_rate_limit' : 'delivery_not_sent', retryable: false,
+            ...(limited ? { retryAfterSeconds: error.retryAfterSeconds } : {}),
+            error: `图已生成，确认没有发出。${note}原请求者可在任务开始后 10 分钟内在本会话说「补发图片」。请勿重画或自动重发。`,
+          }, limited ? 429 : 400, { safeError: true });
+          return true;
+        }
         if (error instanceof ImageRateLimitError) {
           sendJson({ ok: false, code: 'image_rate_limit', retryable: false, error: error.message, retryAfterSeconds: error.retryAfterSeconds }, 429);
           return true;
@@ -574,6 +494,11 @@ export function createSocialV2MediaRoutes(ctx, generateImage = generateStudioIma
         if (error?.code === 'moderation_blocked' || error?.retryable === false) {
           ctx.log(`[imagegen] ${error.code} ${key}: ${error.message}`);
           sendJson({ ok: false, code: error.code, retryable: false, error: error.message }, 400, { safeError: true });
+          return true;
+        }
+        if (backupEngine) {
+          ctx.log(`[imagegen] ${key} ${backupEngine} 兜底未确认，停止`);
+          sendJson({ ok: false, code: 'outcome_unknown', retryable: false, error: '备用引擎的生成结果未确认，已停止，请勿重复提交。' }, 500, { safeError: true });
           return true;
         }
         ctx.log(`[imagegen] 失败 ${key}:`, error?.message ?? error);

@@ -398,6 +398,7 @@ export function resolveTurnImageCallerContext({
   isOwnerUserFn = null,
   requestMessageId = null,
   referenceMessageIds = [],
+  verifiedDeliveryMessage = null,
   nowMs = Date.now(),
 } = {}) {
   const desc = resolveSessionDescriptor(sessionKey);
@@ -432,8 +433,10 @@ export function resolveTurnImageCallerContext({
   const active = new Set(task?.expiresAt > nowMs && Array.isArray(task.requesterUserIds)
     ? task.requesterUserIds.map((id) => String(id ?? '').trim()).filter(Boolean) : []);
   const imageIntent = (m) => {
-    const text = String(m?.plain ?? m?.text ?? '');
-    return IMAGE_INTENT_HINT_RE.test(text) || isCodexDrawRequest(text);
+    const text = String(m?.imageRequestPlain ?? m?.plain ?? m?.text ?? '');
+    // Only a host-verified, live resend instruction can stand in for a draw
+    // request when identifying the caller for delivery of an existing file.
+    return m === verifiedDeliveryMessage || IMAGE_INTENT_HINT_RE.test(text) || isCodexDrawRequest(text);
   };
   if (requestedId) {
     const hit = unread.findLast((m) => mid(m) === requestedId)

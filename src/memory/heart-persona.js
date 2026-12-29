@@ -181,7 +181,7 @@ export function observeHeart(s, text, t, config = {}) {
     // the legacy topic. Remove its detail rows in the same update.
     for (const k of h.blocked) if (!s.blocked.includes(k)) forgetWishes(h, k);
     const interests = topics.filter(k => h.topics[k]?.length >= 2 && !h.blocked.includes(k));
-    observeWishes(h, { text, nowMs: t, interests, blocked: h.blocked, allowSelf: true });
+    observeWishes(h, { text, nowMs: t, interests, blocked: h.blocked, allowSelf: config.dynamicWishes !== true });
   }
   h.count = count;
   saveHeart(s, h);
@@ -218,24 +218,30 @@ function wishLines(v, detailed) {
   if (detailed) {
     const first = v.wishDetails.find(w => w.id !== w.topic) || v.wishDetails[0];
     lines.push('标记完成用 /心 完成 ' + first.id);
+    const own = v.wishDetails.find(w => w.source === 'self');
+    if (own) lines.push('放下我的想法用 /心 放下 ' + own.id);
   }
   return lines.join('\n');
 }
 
 export function heartCommand(s, action, item, t, config = {}) {
-  if (!s || !['状态', '日记', '梦境', '心愿', '成长', '完成', '平复'].includes(action)) return null;
-  if (action === '完成' || action === '平复') {
+  if (!s || !['状态', '日记', '梦境', '心愿', '成长', '完成', '放下', '平复'].includes(action)) return null;
+  if (action === '放下' && (!s.heart?.wishBook || typeof item !== 'string' || !/^W[1-9]\d{0,14}$/i.test(item))) return null;
+  if (action === '完成' || action === '放下' || action === '平复') {
     const h = project(s, t, config);
-    if (action === '完成') {
+    if (action !== '平复') {
       if (/^w\d+$/.test(item)) item = item.toUpperCase();
       const choices = listWishes(h).filter(w => w.id === item || w.topic === item);
+      if (action === '放下' && (choices.length !== 1 || choices[0].source !== 'self')) return null;
       if (choices.length > 1) {
         return '同类心愿有多条，请按编号完成。\n' + wishLines({ wishDetails: choices }, true);
       }
       if (!choices.length || !completeWish(h, item)) return null;
       const { topic } = choices[0];
-      if (s.pending?.key === topic) delete s.pending;
-      if (h.pending?.k === topic) h.pending = null;
+      if (action === '完成') {
+        if (s.pending?.key === topic) delete s.pending;
+        if (h.pending?.k === topic) h.pending = null;
+      }
     } else {
       h.mood = { v: 0, b: 0, at: t };
       h.lastMood = 0;

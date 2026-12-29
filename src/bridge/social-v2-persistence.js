@@ -96,6 +96,7 @@ export function createSocialV2Persistence({
         memberImpressions: st.memberImpressions && typeof st.memberImpressions === 'object' ? st.memberImpressions : {},
         ownerProactive: st.ownerProactive ? {
           lastChatTime: st.ownerProactive.lastChatTime || 0,
+          ordinaryContactTimes: st.ownerProactive.ordinaryContactTimes?.slice(-2),
           unansweredProactiveCount: st.ownerProactive.unansweredProactiveCount || 0,
           consecutiveSilentCount: st.ownerProactive.consecutiveSilentCount || 0,
           isSleeping: st.ownerProactive.isSleeping === true,

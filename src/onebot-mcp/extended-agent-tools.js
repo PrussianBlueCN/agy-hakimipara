@@ -187,18 +187,18 @@ if (cfg.socialV2?.tools?.sendGeneratedImage !== false && cfg.socialV2?.tools?.co
 
   server.tool(
     'qq_codex_generate_image',
-    '工作室生成或参考图片改图并直接发到当前会话，传本次请求的 requestMessageId。Google Flow 默认 Nano Banana 2.1，未指定时可自主选 Flow 模型。仅当用户明确要求用 Codex、GPT 或 GPT-Image 画图才传 model=codex 直达，不降级。文字、风格、引用或否定提及不算。仅调用一次，不再发图。配文用 caption，要求只图时不另发消息。要求评价时先实际看图。安全审核拦截或结果不明时告知用户，不要重试或换工具。',
+    '工作室生成或参考图片改图并直接发到当前会话，传本次请求的 requestMessageId。默认沿用工作室引擎，省略 model、resolution。仅当工作室已启用 Flow 时可自主选 NB 模型和分辨率。仅当用户明确首选 Codex、GPT 或 GPT-Image 画图才传 model=codex，单独指定不降级。文字、风格、引用、否定或仅作备用都不算。只传首选，宿主按原话判断能否兜底。仅调用一次，不再发图。配文用 caption，要求只图时不另发消息。要求评价时先实际看图。安全审核拦截或结果不明时告知用户，不要重试或换工具。',
     {
       key: z.string().describe('会话 key，格式 qq:group:群号、qq:private:QQ号 或 wechat:group:ID（原样透传唤醒消息里的会话 key）'),
       token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
       prompt: z.string().min(2).max(3000).describe('详细的画面视觉描述（推荐用清晰的英文或中文描述构图、画风、人物特征与光影；若带了 referenceMessageIds，可用 image 1 / image 2 指代参考图）'),
       caption: z.string().max(500).optional().describe(IMAGE_CAPTION_DESCRIPTION),
       requestMessageId: z.union([z.string(), z.number()]).optional().describe('传本次生图指令的消息 ID。QQ 同一条消息附图并明确要求改图时，此 ID 也可填入 referenceMessageIds。分开发时勿用参考图或引用的 ID 代替指令 ID。'),
-      model: z.enum([...FLOW_MODELS, ...CODEX_IMAGE_ALIASES]).optional().describe('仅明确点名用 Codex/GPT 画图才传 codex，不支持指定 GPT-Image 版本。Flow 默认 nb2.1，草图 nb2-lite，精细作品 nb3。'),
-      resolution: z.enum(FLOW_RESOLUTIONS).optional().describe('Flow 默认 1K，2K 仅限 nb3，Codex 不支持指定原生 1K/2K。'),
+      model: z.enum([...FLOW_MODELS, ...CODEX_IMAGE_ALIASES]).optional().describe('默认省略。用户明确首选 Codex/GPT 时才传 codex，不支持指定 GPT-Image 版本。仅启用 Flow 时可选日常 nb2.1、草图 nb2-lite、精细作品 nb3。'),
+      resolution: z.enum(FLOW_RESOLUTIONS).optional().describe('仅启用 Flow 时可选 1K 或 2K（限 nb3），Codex 不支持指定原生分辨率。'),
       aspect: z.enum(FLOW_ASPECTS).optional().describe('图片宽高比，默认 1:1。'),
       shape: z.string().optional().describe('兼容旧画幅名称，如 16:9 landscape。优先使用 aspect。'),
-      fallback: z.boolean().optional().describe('点名 Codex 不降级，Flow 指定模型或分辨率默认 false，仅用户允许时才可降级。审核拦截或结果不明不重试。'),
+      fallback: z.boolean().optional().describe('禁止切换时填 false。单独点名 Codex、指定 Flow 模型或分辨率默认不降级，只有原话明确允许时才用备用引擎。审核拦截或结果不明不重试。'),
       referenceMessageIds: z.array(z.union([z.string(), z.number()])).max(3).optional().describe('可选，参考图所在的群消息 messageId 列表（最多 3 条），用于按群友发的设计图/原图进行二创改图'),
       referenceTagIds: z.array(z.string()).max(3).optional().describe('可选，手动指定要附带的本地画图参考图库 ID 列表（最多 3 个）'),
       disableAutoRef: z.boolean().optional().describe('设为 true 仅关闭本次自动参考，保留指定的 referenceTagIds 和参考消息。'),
