@@ -8,6 +8,7 @@ import { buildAssistantStickerRecord, evaluateContinuationRateLimit, hasRecentCr
 import { canStreamIncomingReply } from './group-member-reply-resolver.js';
 import { TURN_CLOCK } from '../turn-performance.js';
 import { takeReplyTicket } from './reply-ticket.js';
+import { takeQqDraftGuard } from './qq-inflight-merge.js';
 import { startQqVideoTurn, endQqVideoTurn, discardQqVideoState } from './qq-video-turn.js';
 import { startImageCaptionTurn, endImageCaptionTurn, discardImageCaptionState } from '../image-caption-policy.js';
 import { stripRoleBondDiaryTags } from '../memory/role-bond-diary.js';
@@ -22,6 +23,7 @@ import {
 import { stripHiddenProactiveTags } from '../owner-proactive.js';
 import {
   createMuxPendingAndNoticeHelpers, createMuxStreamPumpAndAutoVoice, isExplicitImageReply,
+  accumulateMuxReplyStep,
   bindMuxPokeTurn, releaseMuxPokeTurn, applyMuxPokePolicy,
 } from './mux-pending-and-notices.js';
 import { evaluateStickerTurnGate } from '../sticker-lib.js';
@@ -326,6 +328,7 @@ export function createMuxAndNoticeRuntime({
               const voicePlan = currentMode === 'reserved2' && key && !pokeTurn?.pure && !isHeartShareTurn(stForVoice, key) ? ((pendingVoice && (Date.now() - (Number(pendingVoice.at) || 0)) < 120_000) ? pendingVoice : rollTurnAutoVoicePlan(key)) : { reserved: false, preRoll: undefined };
               wakeTimings.set(frame.sessionId, { timing, receipt, pokeTurn, guidedWake: frame.event.data?.guidedWake === true, priority: frame.event.data?.priority, clock: frame.event.data?.[TURN_CLOCK], turn: frame.event.data?.turn, backend: String(frame.event.data?.backend || ''), autoVoiceReserved: voicePlan.reserved, autoVoicePreRoll: voicePlan.preRoll, imageTask: key ? (getSocialV2State?.(key)?._activeImageTask ?? null) : null, imageLease: key ? (activeTurnReadOnlyLeases?.get?.(canonicalV2Key(key) || key) ?? null) : null });
               if (replyReceipt) wakeTimings.get(frame.sessionId).replyReceipt = replyReceipt;
+              wakeTimings.get(frame.sessionId).draftGuard = takeQqDraftGuard(frame.event.data, key, frame.sessionId);
               wakeTimings.get(frame.sessionId).videoTurn = startQqVideoTurn(frame.event.data, key, frame.sessionId, stForVoice);
               wakeTimings.get(frame.sessionId).captionTurn = startImageCaptionTurn(stForVoice, frame.event.data?.turnId);
               wakeTimings.get(frame.sessionId).diaryTurn = startRoleDiaryTurn(frame.event.data, key, frame.sessionId, stForVoice);
@@ -336,6 +339,8 @@ export function createMuxAndNoticeRuntime({
               if (fcStart) fcStart.turnActive = true;
             }
             if (frame.event.type === 'tool/call' || frame.event.type === 'tool/result') {
+              const current = wakeTimings.get(frame.sessionId);
+              if (current) current.draftGuard = null; // Never replay even a failed or pending tool.
               handleMuxToolEvent({ frame, key, ROOT, isSendToolName, sanitizeToolArgs, appendToolLog, nonSendToolCounts, pendingSendToolCalls, toolCallNames, sendToolSucceededSessions, wakeTimings, pendingFactCheckByKey });
             }
             if (frame.event.type === 'assistant/text_delta' && typeof prewarmAutoVoiceV2 === 'function' && currentMode === 'reserved2' && key && wakeTimings.has(frame.sessionId) && isTurnAutoVoiceReserved(frame.sessionId, key) && !socialV2.paused && v2SessionAllowed(key) && !shouldBlockSilentReply(key)) {
@@ -372,44 +377,7 @@ export function createMuxAndNoticeRuntime({
               && v2ToolEnabled('sendMessage')
               && !shouldBlockSilentReply(key)
             ) {
-              const stepNo = Number.isFinite(Number(frame.event.data?.step)) ? Number(frame.event.data.step) : 0;
-              const deltaText = String(frame.event.data?.delta ?? '');
-              const fullText = typeof frame.event.data?.fullText === 'string' ? frame.event.data.fullText : null;
-              let stStream = fastStreamStates.get(frame.sessionId);
-              if (!stStream) {
-                stStream = {
-                  turnId: activeTurnIds.get(frame.sessionId) || '',
-                  stepIndex: stepNo,
-                  stepText: '',
-                  queuedRawCount: 0,
-                  streamedRawCount: 0,
-                  sentCount: 0,
-                  sentTexts: [],
-                  splitMode: '',
-                  sentSentencePrefix: '',
-                  poisoned: false,
-                  abortedByPerm: false,
-                  abortedBySendErr: false,
-                  permEvaluated: false,
-                  sleepTagNoted: false,
-                  kaomojiEvaluated: false,
-                  kaomojiAllowed: false,
-                  actualReplyIdResolved: false,
-                  actualReplyId: null,
-                  firstSentAt: 0,
-                  lastDispatchAt: 0,
-                  lastSentAt: 0,
-                  lastSentText: '',
-                  chain: Promise.resolve(),
-                };
-                fastStreamStates.set(frame.sessionId, stStream);
-              }
-              if (stStream.queuedRawCount === 0 && stStream.stepIndex !== stepNo) {
-                stStream.stepIndex = stepNo;
-                stStream.stepText = fullText !== null ? fullText : deltaText;
-              } else if (stStream.stepIndex === stepNo) {
-                stStream.stepText = fullText !== null ? fullText : (stStream.stepText + deltaText);
-              }
+              const { stepNo, stStream } = accumulateMuxReplyStep(fastStreamStates, activeTurnIds, frame);
               const isIdiomWakeStream = String(getSocialV2State(key)?.lastWakeReason || '').split(':')[0] === 'idiom_analyze';
               if (stStream.stepIndex === stepNo && !stStream.poisoned && !stStream.abortedByPerm && !stStream.abortedBySendErr && !isIdiomWakeStream) {
                 const allowSentenceSplit = cfg.socialV2?.fastPath?.streamSentenceSplit !== false;
@@ -457,6 +425,9 @@ export function createMuxAndNoticeRuntime({
                         return;
                       }
                       const stFastLive = getSocialV2State(key);
+                      // Recheck before the first stream dispatch. If the supplement
+                      // is recalled before turn/end the normal tail still sends.
+                      if (!stStream.permEvaluated && liveTurn?.draftGuard?.(stFastLive, pref.throughSeq)) return;
                       if (pref.splitMode === 'closed' && (
                         wakeTimings.get(frame.sessionId) !== liveTurn
                         || !isCurrentSession(key, frame.sessionId) || !v2SessionAllowed(key) || !v2ToolEnabled('sendMessage')
@@ -636,6 +607,7 @@ export function createMuxAndNoticeRuntime({
               const streamSt = fastStreamStates.get(frame.sessionId) || null;
               const endedTurnId = String(frame.event?.data?.turnId || streamSt?.turnId || activeTurnIds.get(frame.sessionId) || '');
               const replyReceipt = wakeTimings.get(frame.sessionId)?.replyReceipt;
+              const draftGuard = wakeTimings.get(frame.sessionId)?.draftGuard;
               activeTurnIds.delete(frame.sessionId);
               const { timing: wakeTiming, receipt, clock, priority, backend: startedTurnBackend, autoVoicePreRoll, allowImageReply } = wakeTimings.get(frame.sessionId) || {};
               wakeTimings.delete(frame.sessionId);
@@ -656,6 +628,7 @@ export function createMuxAndNoticeRuntime({
               isSilentTurn = silentQueueNow.length > 0;
               let fastEnvelopeHandled = false;
               let fastEnvelopeMatched = false;
+              let deferredForMerge = false;
               let fastSilentPreBlocked = false;
               let fastReplyFirstSentAt = 0;
               const sentByTool = sendToolSucceededSessions.has(frame.sessionId);
@@ -679,7 +652,18 @@ export function createMuxAndNoticeRuntime({
                   fastEnvelopeHandled = true;
                   saveSocialV2State({ key });
                 }
-                if (fastEnv && (!sentByTool || isExplicitImageReply(fastEnv, ended.text, key, hasKnownTokenFragment))) {
+                if (draftGuard && fastEnv?.kind === 'reply' && !sentByTool && !activeRoamTurn && !pokeTurn
+                  && !streamSt?.permEvaluated && !streamSt?.lastDispatchAt && !streamSt?.sentCount
+                  && !streamSt?.poisoned && !streamSt?.abortedByPerm && !streamSt?.abortedBySendErr
+                  && !pendingSendToolCalls.get(frame.sessionId)?.size && !nonSendToolCounts.get(frame.sessionId)
+                  && !markReadCalledKeys.has(key) && !wakeConfigUpdatedKeys.has(key)
+                  && pendingWakeKeys.has(key) && !socialV2.paused && !shouldBlockSilentReply(key)
+                  && !hostLookupUsedKeys.has(canonicalV2Key(key) || key)
+                  && v2SessionAllowed(key) && v2ToolEnabled('sendMessage') && isCurrentSession(key, frame.sessionId)
+                  && draftGuard(getSocialV2State(key), fastEnv.throughSeq, frame.event.data)) {
+                  deferredForMerge = fastEnvelopeMatched = true;
+                  log('[reserved2] QQ 收到同人补充，首条未发，保留未读交给已排队的合并回合');
+                } else if (fastEnv && (!sentByTool || isExplicitImageReply(fastEnv, ended.text, key, hasKnownTokenFragment))) {
                   fastEnvelopeMatched = true;
                   const stFast = getSocialV2State(key);
                   const nowFast = Date.now();
@@ -1130,7 +1114,7 @@ export function createMuxAndNoticeRuntime({
                   }
                 }
               }
-              if (currentMode === 'reserved2' && key && !isSilentTurn) {
+              if (currentMode === 'reserved2' && key && !isSilentTurn && !deferredForMerge) {
                 finalizeTurnMetricsAndRollover({
                   frame, key, ended, streamSt, fastReplyFirstSentAt, fastEnvelopeHandled, fastSilentPreBlocked,
                   activeRoamTurn, wakeTiming, receipt, clock, isAgyBackend, elasticRollover, runtimeMetrics,
@@ -1168,6 +1152,7 @@ export function createMuxAndNoticeRuntime({
               const postWake = handleTurnPostWakeSettlement({
                 key,
                 ended,
+                deferredForMerge,
                 prevTurnStartAt,
                 fastEnvelopeHandled,
                 fastSilentPreBlocked,

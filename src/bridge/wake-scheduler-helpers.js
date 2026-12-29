@@ -80,6 +80,29 @@ const CATCH_REPLY_MAX_PARTICIPANTS = 6;
 const CATCH_REPLY_MAX_ROUNDS = 5;
 const CATCH_REPLY_MAX_OTHER_MSGS = 5;
 
+function qqReactionSegment(seg) {
+  if (seg?.type === 'face' || seg?.type === 'mface') return true;
+  if (seg?.type !== 'image') return false;
+  const d = seg.data ?? {};
+  return String(d.sub_type ?? d.subType) === '1' || /^[1-9]\d*$/.test(String(d.emoji_id ?? d.emojiId));
+}
+
+// A reaction immediately after our reply is not another question. Only use
+// platform markers: ordinary images, captions, @ and quotes remain eligible.
+export function isQqFollowupReaction(st, uid, event, incoming, now = Date.now()) {
+  const entry = st?._catchReplyMap?.get(uid);
+  if (!entry || now - entry.at > CATCH_REPLY_WINDOW_MS || !Array.isArray(event?.message)) return false;
+  const parts = event.message.filter(s => s?.type !== 'text' || String(s.data?.text ?? '').trim());
+  if (!parts.length || !parts.every(qqReactionSegment)) return false;
+  const messages = st.recentMessages || [];
+  const reply = messages.findLast(m => m?.isSelf && !m.recalled && !m.groupIcebreaker);
+  const at = Number(reply?.time || st.lastAiReplyAt);
+  if (!(at >= entry.at && now - at <= 30_000)) return false;
+  // If we just requested an attachment, even a sticker can be the answer.
+  if (/(?:发|贴|传|给|来|看看).{0,12}(?:图|截图|照片|表情|动图)|(?:图|截图|照片|表情|动图).{0,12}(?:发|贴|传|给|来|看看)/u.test(String(reply?.plain || reply?.text || ''))) return false;
+  return !incoming?.atSelf && !incoming?.quoteTargetIsSelf;
+}
+
 export function recordCatchReplyParticipant(st, speakerUid, nowMs = Date.now()) {
   const uid = String(speakerUid || '').trim();
   if (!st || !uid) return;

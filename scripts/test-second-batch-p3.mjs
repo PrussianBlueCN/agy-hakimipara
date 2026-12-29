@@ -20,6 +20,7 @@ import { createReminderStore } from '../src/reminders.js';
 import {
   DEFAULT_PUNCT_FAST_WAIT_MS,
   normalizeMessageMergeConfig,
+  qqConversationMergeEnabled,
   resolveExistingWakeUpdate,
   shouldApplyMessageMerge,
 } from '../src/message-merge.js';
@@ -1158,6 +1159,7 @@ test('Astra #9: fact_check_auto rolls back cooldown on merge loss/busy replaceme
     'normalizeMessageMergeConfig', 'shouldApplyMessageMerge', 'resolveExistingWakeUpdate',
     'armPendingWakeTimerV2', 'isConversationBusyV2', 'busyReasonV2', 'cancelReplyCheckV2',
     'isTimerWakeReason', 'setupSleepTimerV2', 'scheduleReplyCheckV2', 'log', 'DEFAULT_PUNCT_FAST_WAIT_MS',
+    'qqConversationMergeEnabled',
     `${bridgeSrc.slice(cdStart, cdEnd)}\n${bridgeSrc.slice(wkStart, wkEnd)}\nreturn { factCheckAutoCooldown, pendingFactCheckPrevCooldown, scheduleWakeV2, replayPendingWakeReasonsV2 };`,
   );
   const w = factory(
@@ -1169,6 +1171,7 @@ test('Astra #9: fact_check_auto rolls back cooldown on merge loss/busy replaceme
     () => isBusy, () => 'turn', () => {},
     (r) => ['timeout', 'replyCheck', 'proactiveCheck', 'bootstrap', 'admin'].includes(String(r)),
     () => {}, () => {}, () => {}, DEFAULT_PUNCT_FAST_WAIT_MS,
+    qqConversationMergeEnabled,
   );
 
   try {

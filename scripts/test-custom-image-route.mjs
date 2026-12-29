@@ -6,6 +6,8 @@ import path from 'node:path';
 import childProcess from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { createSocialV2MediaRoutes } from '../src/routes/social-v2-media.js';
+import { cancelRecalledMessage } from '../src/bridge/message-intake.js';
+import { prepareImageReferences } from '../src/routes/qq-inline-image.js';
 import { createSocialV2CoreRoutes } from '../src/routes/social-v2-core.js';
 import { ImageRateLimitError } from '../src/image-send-limits.js';
 import { generateAgyFirst, generateFlowFirst } from '../src/studio-image.js';
@@ -126,6 +128,72 @@ test('Manual studio references still work when automatic matching is off', async
   assert.deepEqual(matches, [{ text: '', ids: ['bird'] }]);
   assert.equal(f.inputs[0].referenceImages.length, 1);
   assert.equal(f.inputs[0].referenceImages[0].label, 'kingfisher');
+});
+
+test('Inline QQ edits read the exact attachment even when a different message has a matching sequence', async t => {
+  const f = fixture(t);
+  const media = { kind: 'image', file: 'mine.jpg' };
+  Object.assign(f.state.unread[0], { plain: '再来一次，帮我高清化这张图片，细节增强一些，保持原来构图不变 [图片]', media: [media], seq: 19 });
+  Object.assign(f.state.recentMessages[0], { seq: 1, media: [{ kind: 'image', file: 'wrong.jpg' }] });
+  f.ctx.findMessageMedia = () => assert.fail('must use the exact inbound QQ attachment');
+  f.ctx.fetchMediaData = async items => {
+    assert.deepEqual(items, [media]);
+    return [{ data: image, mimeType: 'image/png' }];
+  };
+  const result = await f.call({ referenceMessageIds: [1] });
+  assert.equal(result.ok, true, result.error);
+  assert.equal(result.referenceCount, 1);
+  assert.deepEqual(f.events, ['reserve', 'group', 'precheck', 'generate', 'send']);
+  assert.equal(f.inputs[0].referenceImages[0].buffer.toString('base64'), image);
+  assert.deepEqual(f.deliveries[0].options.requesterUserIds, ['101']);
+});
+
+test('Inline edit fetch failure or recall stops before generation or delivery and releases both reservations', async t => {
+  for (const step of ['missing', 'corrupt', 'fetch-recall', 'generation-recall', 'queued-recall']) {
+    const f = fixture(t);
+    const msg = f.state.unread[0];
+    Object.assign(msg, { plain: '[图片]帮我把这张图变成水彩风格', media: [{ kind: 'image', file: 'mine.jpg' }] });
+    f.ctx.fetchMediaData = async () => {
+      if (step === 'fetch-recall') msg.recalled = true;
+      if (step === 'corrupt') return [{ data: Buffer.from('bad image').toString('base64'), mimeType: 'image/png' }];
+      return step === 'missing' ? [{ text: 'failed to load' }] : [{ data: image, mimeType: 'image/png' }];
+    };
+    f.ctx.generator = async () => {
+      if (step === 'generation-recall') msg.recalled = true;
+      return { outputPath: path.join(f.ctx.ROOT, 'generated.png') };
+    };
+    if (step === 'queued-recall') f.ctx.sendGeneratedImageV2 = async (_key, _file, options) => {
+      cancelRecalledMessage(msg);
+      options.beforeImageSend();
+      assert.fail('the recalled edit must not reach the transport');
+    };
+    const result = await f.call({ referenceMessageIds: ['1'] });
+    assert.equal(result.code, step.endsWith('recall') ? 'image_request_recalled' : 'image_reference_unavailable');
+    assert.equal(result.retryable, false);
+    assert.equal(f.inputs.length, ['generation-recall', 'queued-recall'].includes(step) ? 1 : 0);
+    assert.equal(f.deliveries.length, 0);
+    assert.deepEqual(f.events.slice(-2), ['release:studio', 'release:group']);
+  }
+});
+
+test('A separate studio recall check remains active for inline and ordinary reference images', async t => {
+  const f = fixture(t);
+  Object.assign(f.state.unread[0], { plain: '请高清化这张图片', media: [{ kind: 'image', file: 'mine.jpg' }] });
+  for (const source of ['1', '2']) {
+    const referenceMessageIds = [source];
+    let recalled = false;
+    const input = {
+      key, canonicalKey: key, platform: 'qq', agentToken: 'test', request: { referenceMessageIds },
+      imageBody: { requestMessageId: '1', referenceMessageIds },
+      checkRequest: () => { if (recalled) throw new Error('recalled by studio'); },
+    };
+    const refs = await prepareImageReferences(f.ctx, input);
+    assert.equal(refs.refBuffers.length, 1);
+    recalled = true;
+    assert.throws(refs.assertCurrent, /recalled by studio/);
+    assert.throws(refs.beforeImageSend, /recalled by studio/);
+    await assert.rejects(prepareImageReferences(f.ctx, input), /recalled by studio/);
+  }
 });
 
 test('Disabling auto references without explicit IDs does not attach a portrait', async t => {

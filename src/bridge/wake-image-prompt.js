@@ -68,7 +68,7 @@ export function buildWakeImagePrompt({
     compactStudioHint = isFlowStudio
       ? 'qq_codex_generate_image 传requestMessageId。仅点名用Codex/GPT画才设model=codex，指定不降级。Flow默认nb2.1/1K，resolution 2K用nb3。只图禁发文字，caption限一次。审核拦截或结果不明不重试。'
       : 'qq_codex_generate_image 生成并发送，传 requestMessageId。只图禁发文字，caption 限一次。审核拦截或结果不明不重试。';
-    imageGenLine = `【AI 画图与改图】画图或参考图二创直接调用 qq_codex_generate_image(key, prompt, token, requestMessageId, caption?, referenceMessageIds?, aspect?, model?, resolution?, fallback?, replyToMessageId?)，一步生成并发出，宿主自动附带工作室参考图。只调用一次，不另调 qq_send_generated_image${proactiveImageHint}。requestMessageId 传本次请求的消息 ID，不用参考图或引用的 ID。${studioRouteHint}${captionHint}安全审核拦截或结果不明时明确告知用户，不要重试或换工具。\n\n`;
+    imageGenLine = `【AI 画图与改图】画图或参考图二创直接调用 qq_codex_generate_image(key, prompt, token, requestMessageId, caption?, referenceMessageIds?, aspect?, model?, resolution?, fallback?, replyToMessageId?)，一步生成并发出，宿主自动附带工作室参考图。只调用一次，不另调 qq_send_generated_image${proactiveImageHint}。requestMessageId 传本次指令的消息 ID。QQ 同条消息附图并明确要求改图时，referenceMessageIds 可用同一 ID。分开发时勿用参考图或引用的 ID 代替指令 ID。${studioRouteHint}${captionHint}安全审核拦截或结果不明时明确告知用户，不要重试或换工具。\n\n`;
   }
   const turnRefs = !providerActive && !effectiveDeliveryOnly && effectiveNeedsImageGen && imageGenLine
     ? matchWakeImageReferences({ studioCfg, contextQuery, selfNameCandidates, refImageStore, agyDailySchedule, resolveSelfAvatarPath })

@@ -193,7 +193,7 @@ if (cfg.socialV2?.tools?.sendGeneratedImage !== false && cfg.socialV2?.tools?.co
       token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
       prompt: z.string().min(2).max(3000).describe('详细的画面视觉描述（推荐用清晰的英文或中文描述构图、画风、人物特征与光影；若带了 referenceMessageIds，可用 image 1 / image 2 指代参考图）'),
       caption: z.string().max(500).optional().describe(IMAGE_CAPTION_DESCRIPTION),
-      requestMessageId: z.union([z.string(), z.number()]).optional().describe('传本次生图请求的消息 ID，勿用参考图或引用的 ID，以便核对模型选择和配文要求。'),
+      requestMessageId: z.union([z.string(), z.number()]).optional().describe('传本次生图指令的消息 ID。QQ 同一条消息附图并明确要求改图时，此 ID 也可填入 referenceMessageIds。分开发时勿用参考图或引用的 ID 代替指令 ID。'),
       model: z.enum([...FLOW_MODELS, ...CODEX_IMAGE_ALIASES]).optional().describe('仅明确点名用 Codex/GPT 画图才传 codex，不支持指定 GPT-Image 版本。Flow 默认 nb2.1，草图 nb2-lite，精细作品 nb3。'),
       resolution: z.enum(FLOW_RESOLUTIONS).optional().describe('Flow 默认 1K，2K 仅限 nb3，Codex 不支持指定原生 1K/2K。'),
       aspect: z.enum(FLOW_ASPECTS).optional().describe('图片宽高比，默认 1:1。'),

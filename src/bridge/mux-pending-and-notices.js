@@ -30,6 +30,50 @@ import { loadMonitor } from '../load-monitor.js';
 import { resolveEffectiveContextGuard } from '../agy-client.js';
 import { QQ_POKE_TURN, clearQqPokeTurn, getQqPokeTurn, setQqPokeTurn, qqPokeTextClaims } from './qq-poke-turn.js';
 
+// Keep all streaming bookkeeping scoped to this session and reset the
+// accumulated draft on a new step only before any bubble has been queued.
+export function accumulateMuxReplyStep(fastStreamStates, activeTurnIds, frame) {
+  const stepNo = Number.isFinite(Number(frame.event.data?.step)) ? Number(frame.event.data.step) : 0;
+  const deltaText = String(frame.event.data?.delta ?? '');
+  const fullText = typeof frame.event.data?.fullText === 'string' ? frame.event.data.fullText : null;
+  let stStream = fastStreamStates.get(frame.sessionId);
+  if (!stStream) {
+    stStream = {
+      turnId: activeTurnIds.get(frame.sessionId) || '',
+      stepIndex: stepNo,
+      stepText: '',
+      queuedRawCount: 0,
+      streamedRawCount: 0,
+      sentCount: 0,
+      sentTexts: [],
+      splitMode: '',
+      sentSentencePrefix: '',
+      poisoned: false,
+      abortedByPerm: false,
+      abortedBySendErr: false,
+      permEvaluated: false,
+      sleepTagNoted: false,
+      kaomojiEvaluated: false,
+      kaomojiAllowed: false,
+      actualReplyIdResolved: false,
+      actualReplyId: null,
+      firstSentAt: 0,
+      lastDispatchAt: 0,
+      lastSentAt: 0,
+      lastSentText: '',
+      chain: Promise.resolve(),
+    };
+    fastStreamStates.set(frame.sessionId, stStream);
+  }
+  if (stStream.queuedRawCount === 0 && stStream.stepIndex !== stepNo) {
+    stStream.stepIndex = stepNo;
+    stStream.stepText = fullText !== null ? fullText : deltaText;
+  } else if (stStream.stepIndex === stepNo) {
+    stStream.stepText = fullText !== null ? fullText : (stStream.stepText + deltaText);
+  }
+  return { stepNo, stStream };
+}
+
 // Keep the bound turn through final XML processing. A later wake can already
 // have installed a different context on the same conversation.
 export function bindMuxPokeTurn(st, key, data, previous) {
@@ -460,6 +504,7 @@ export function createMuxPendingAndNoticeHelpers({
   function handleTurnPostWakeSettlement({
     key,
     ended,
+    deferredForMerge,
     prevTurnStartAt,
     fastEnvelopeHandled,
     fastSilentPreBlocked,
@@ -517,7 +562,7 @@ export function createMuxPendingAndNoticeHelpers({
         markReadCalledKeys.delete(key);
         wakeConfigMissCount.delete(key);
         replayPendingWakeReasonsV2(key);
-      } else if (fastSilentPreBlocked || hadExplicitWakeConfig || hadExplicitMarkRead) {
+      } else if (deferredForMerge || fastSilentPreBlocked || hadExplicitWakeConfig || hadExplicitMarkRead) {
         ensureWakeableV2(getSocialV2State(key), { key });
         wakeConfigUpdatedKeys.delete(key);
         markReadCalledKeys.delete(key);

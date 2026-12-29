@@ -11,7 +11,8 @@ import {
 import fs from 'node:fs';
 import path from 'node:path';
 import { resolveStudioRequest } from '../flow-options.js';
-import { decodeReferenceImages, generateStudioImage } from '../studio-image.js';
+import { prepareImageReferences } from './qq-inline-image.js';
+import { generateStudioImage } from '../studio-image.js';
 import { handleExtDeliverVoiceRoute } from './route-guards.js';
 import { getImageDimensions, mimeFromBuffer, mimeFromUrl } from '../bridge/media-pipeline.js';
 import { truncateText } from '../md-to-plain.js';
@@ -439,14 +440,9 @@ export function createSocialV2MediaRoutes(ctx, generateImage = generateStudioIma
       let outFile = '';
       let qqSendStarted = false;
       try {
-        const refBuffers = [];
-        for (const refId of request.referenceMessageIds) {
-          const mediaItems = ctx.findMessageMedia(canonicalKey, refId);
-          if (!mediaItems.length) continue;
-          const fetchedList = await ctx.fetchMediaData(mediaItems.slice(0, 2));
-          refBuffers.push(...decodeReferenceImages(fetchedList, 3 - refBuffers.length));
-          if (refBuffers.length >= 3) break;
-        }
+        const { refBuffers, assertCurrent, beforeImageSend } = await prepareImageReferences(ctx, {
+          key, canonicalKey, platform, imageBody, request, agentToken: req.headers['x-agent-token'],
+        });
 
         const appliedRefImages = [];
         if (refBuffers.length < 3 && ctx.refImageStore && (body.disableAutoRef !== true || request.referenceTagIds.length > 0)) {
@@ -531,6 +527,7 @@ export function createSocialV2MediaRoutes(ctx, generateImage = generateStudioIma
           }
         }
         // Per-call override. Do not mutate the shared studio or carry Flow credentials to Codex.
+        assertCurrent();
         const genRes = await generateImage(request.directCodex ? { provider: 'codex' } : studioCfg, {
           agyConfig: ctx.cfg?.agy, dataDir: ctx.ROOT,
           prompt: promptText, referenceImages: refBuffers,
@@ -539,11 +536,13 @@ export function createSocialV2MediaRoutes(ctx, generateImage = generateStudioIma
           outputDir: path.join(ctx.ROOT, 'cat-workspace', 'codex-out'),
         });
         outFile = genRes.outputPath;
+        assertCurrent();
         qqSendStarted = true;
         const sendRes = await ctx.sendGeneratedImageV2(canonicalKey, outFile, {
           replyToMessageId: body.replyToMessageId,
           atUserId: body.atUserId,
           requesterUserIds: igGuardRes.callerUserId ? [igGuardRes.callerUserId] : [],
+          ...(beforeImageSend ? { beforeImageSend } : {}),
         });
         const { engineLabel } = genRes;
         ctx.log(`[imagegen] 已通过 ${engineLabel} 生成并发送图片 ${key} (${Math.round(genRes.elapsedMs / 1000)}s, ${Math.round(genRes.bytes / 1024)}KB${appliedRefImages.length ? `, 自动命中参考图=${appliedRefImages.map((x) => x.name).join('/')}` : ''})`);

@@ -21,6 +21,7 @@ import crypto from 'node:crypto';
 import { sniffOptionalChatToolIntents } from './optional-chat-tool-intents.js';
 import { authorizeGeneratedImageTask } from './generated-preview.js';
 import { isCodexDrawRequest, requestChoices } from './flow-options.js';
+import { qqInlineImageIntent } from './imagegen-guard.js';
 import { SENSITIVE_RE } from './sensitive.js';
 import { SANDBOX_PROMPT_MARKER } from '../hooks/client-guard.mjs';
 import { parsePlatformKey, isPrivateSessionKey } from './platform-key.js';
@@ -1579,7 +1580,8 @@ export function sniffWakePromptIntents({
       const request = m.recalled ? '' : String(m.plain ?? m.text ?? '');
       imageRequestParts.push(request);
       const uid = String(m.userId ?? m.senderId ?? '').trim();
-      if (hasDrawIntent(request, selfNames)) {
+      const inlineEdit = Object.hasOwn(m, 'videoRequestText') ? qqInlineImageIntent(m) : null;
+      if (inlineEdit ?? hasDrawIntent(request, selfNames)) {
         currentDrawIntent = true;
         if (m.messageId != null) imageRequestIds.push(String(m.messageId));
         if (uid && !imageGenUserIds.includes(uid)) imageGenUserIds.push(uid);

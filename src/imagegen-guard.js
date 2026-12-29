@@ -332,6 +332,60 @@ function checkIsOwnerAccount({ cfg = {}, platform = 'qq', userId = '' } = {}) {
   return Boolean(ownerQq && uid === ownerQq);
 }
 
+// null means no direct attachment. An ordinary text instruction can still
+// reference a separate picture. A caption alone must not authorize an edit.
+export function qqInlineImageIntent(m) {
+  if (!m || !Array.isArray(m.media) || !m.media.some(item => item?.kind === 'image')
+    || m.quotedMessageId || m.quoteTargetIsSelf) return null;
+  if (m.isSelf || m.recalled || m.kind || (m.atOther && !m.atSelf) || !m.userId || !m.messageId
+    || m.hasForward || m.forwardIds?.length || m.hasMedia === false) return false;
+  // The QQ intake already keeps just the sender's text segments for video
+  // requests. Names, card titles, transcripts and vision tags are not input.
+  const raw = m.videoRequestText ?? m.plain;
+  if (typeof raw !== 'string' || !raw || raw.length > 3000) return false;
+  const text = raw.normalize('NFKC')
+    .replace(/\[图片\]|https?:\/\/\S+|^\s*>[^\n]*|“[^”]*”|「[^」]*」|『[^』]*』|"[^"]*"|\x60[^\x60]*\x60/gmi, ' ')
+    .replace(/\s+/g, '')
+    .replace(/^(?:不要用|别用|不用)(?:codex|gpt(?:-image)?|flow)[,、。]/i, '')
+    // Remove only a complete trailing preservation constraint. The remaining
+    // sentence must authorize the edit independently. Never trim a cancellation.
+    .replace(/[,。](?:请)?(?:不要|别|请勿)(?:(?:改动?|改变|动|变动)(?:原图的?)?(?:构图|背景|人物五官|五官|其他部分|其它部分)|画人(?:物)?)[。!]?$/, '');
+  const veto = /(?:不要|别|不需要|不必|不许|不用|禁止|取消|停止|不是让|不想|无需|请勿)(?:再|继续|给我|帮我|替我|帮忙|去|重新){0,5}(?:把|将|让|[改修变换画绘动]|重绘|生成|生图|出图|P图|高清|超分|放大|增强|提[高升])/i;
+  const cancel = /(?:^|[,。!、])(?:算了|取消|停止|不用了|不要了|不需要了)(?:吧|啦)?(?:$|[,。!、])/;
+  const discuss = /只[看问]|请问|怎么|怎样|如何|为什么|为啥|谁|是否|是不是|啥|什么|教我|教程|识别|描述|分析|解释|提示词|看(?:一下|[看下图这])|画[的了得]|变成了|生成的|比以前|[他她人]说|转述|例如|示例/;
+  if (!text || veto.test(text) || cancel.test(text) || discuss.test(text)) return false;
+  // A short vocative or retry preface may precede the actual instruction.
+  const body = text.replace(/^[^,。!?、:]{1,12}[,、:](?=(?:请|麻烦|帮我|给我))/, '')
+    .replace(/^(?:这[张幅个]?(?:图片?|照片)|原图)[,、:]?/, '').replace(/^你/, '');
+  const enhance = /(?:高清化|超分(?:辨率)?(?:重建)?|放大)(?!镜|了|后|过|的)|(?:修复|提高|提升|增强|改善|还原)[^,。!?]{0,20}(?:清晰度|分辨率|画质|细节)|(?:变得?|弄|调)清晰/;
+  if (/^(?:高清化|超分|放大|修复|提高|提升|增强)/.test(body) && enhance.test(body)) return true;
+  const imperative = /^(?:请|麻烦|劳烦|拜托|帮[我忙]|给我|能不能|可以帮|能否帮|可不可以|把|将|让|按|照着|参考|用|换成|改成|修一下|改一下|去掉|抠图|上色|(?:再|重新)?(?:画(?!面|风|质)|绘制|改图|重绘|修图|换装|生图|生成|出图))/;
+  const transform = /(?:改|换|调|转|做|弄|P)(?:成|为)|(?<!不)变(?:成|为|得|大|小|亮|暗|白|黑|胖|瘦|红|蓝|绿|暖|冷)|改图|修图|重绘|重画|换装|换(?:个|一下)?背景|(?:改|修|调|P)一下|去掉|抠图|上色|加(?:上|一?个)|画(?!面|风|质)|绘制|生成|生图|出图|做一?个表情包/i;
+  if (imperative.test(body) || isCodexDrawRequest(raw)) {
+    return transform.test(body) || enhance.test(body);
+  }
+  return /^(?:的?(?:背景|颜色|色调|发色)(?:换|改|调)成.+|变成.+[吧呀呗])$/.test(body);
+}
+
+// Media on quoted messages includes the quoted author's attachments. An
+// inline edit requires a direct image and a current, unambiguous message ID.
+export function currentQqInlineImageRequest(st, id, nowMs = Date.now()) {
+  const matches = m => m && String(m.messageId ?? '').trim() === id;
+  const unread = Array.isArray(st?.unread) ? st.unread.filter(matches) : [];
+  const recent = Array.isArray(st?.recentMessages) ? st.recentMessages.filter(matches) : [];
+  const hit = unread[0] ?? recent[0];
+  if (!qqInlineImageIntent(hit) || [...unread, ...recent].some(m =>
+    m.recalled || m.isSelf || String(m.userId) !== String(hit.userId) || m.seq !== hit.seq)) return null;
+  const task = st?._activeImageTask;
+  if (!task) return unread.includes(hit) ? hit : null;
+  if (!(task.expiresAt > nowMs) || !Array.isArray(task.requesterUserIds)
+    || !task.requesterUserIds.some(uid => String(uid) === String(hit.userId))) return null;
+  if (Array.isArray(task.requestMessageIds)) {
+    return task.requestMessageIds.some(mid => String(mid) === id) ? hit : null;
+  }
+  return unread.includes(hit) ? hit : null;
+}
+
 /**
  * Bind quotas to the inbound request. The delivery target, reference image
  * author and any user IDs supplied by a tool are not caller credentials.
@@ -356,6 +410,15 @@ export function resolveTurnImageCallerContext({
       || checkIsOwnerAccount({ cfg, platform: desc.platform, userId })
     )),
   });
+  const requestedId = String(requestMessageId ?? '').trim();
+  const refs = new Set(Array.isArray(referenceMessageIds) ? referenceMessageIds.map(id => String(id).trim()) : []);
+  if (desc.ok && desc.platform === 'qq' && requestedId && refs.has(requestedId)) {
+    const inline = currentQqInlineImageRequest(st, requestedId, nowMs);
+    if (!inline || (desc.kind === 'private' && String(inline.userId) !== desc.id)) {
+      return caller('', 'invalid_request_message');
+    }
+    return caller(String(inline.userId), desc.kind === 'private' ? 'private_peer' : 'request_message');
+  }
   if (desc.kind === 'private') return caller(desc.id, 'private_peer');
   if (desc.kind !== 'group') return caller('', 'unknown');
 
@@ -368,12 +431,10 @@ export function resolveTurnImageCallerContext({
   const task = st?._activeImageTask;
   const active = new Set(task?.expiresAt > nowMs && Array.isArray(task.requesterUserIds)
     ? task.requesterUserIds.map((id) => String(id ?? '').trim()).filter(Boolean) : []);
-  const refs = new Set(Array.isArray(referenceMessageIds) ? referenceMessageIds.map(String) : []);
   const imageIntent = (m) => {
     const text = String(m?.plain ?? m?.text ?? '');
     return IMAGE_INTENT_HINT_RE.test(text) || isCodexDrawRequest(text);
   };
-  const requestedId = String(requestMessageId ?? '').trim();
   if (requestedId) {
     const hit = unread.findLast((m) => mid(m) === requestedId)
       || recent.findLast((m) => mid(m) === requestedId);

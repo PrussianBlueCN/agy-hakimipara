@@ -245,6 +245,7 @@
       "batchWindowMs": 2800,
       "directBatchWindowMs": 500,
       "messageMergeEnabled": true,
+      "qqConversationMerge": false,
       "messageMergeWaitMs": 2000,
       "privateMessageMergeWaitMs": 600,
       "messageMergeMaxWaitMs": 10000,

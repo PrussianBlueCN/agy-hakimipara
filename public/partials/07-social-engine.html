@@ -590,6 +590,11 @@
         <input type="checkbox" id="v2MusicEnabled" hidden>
         <input type="checkbox" id="v2MessageMergeEnabled" hidden>
         <div id="v2MessageMergeExtraWrap" hidden style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:12px">
+          <label style="display:inline-flex;align-items:center;gap:4px;margin:0;cursor:pointer">
+            <input type="checkbox" id="v2QqConversationMerge" aria-describedby="v2QqConversationMergeHelp">
+            QQ 连发保护
+          </label>
+          <span class="meta" id="v2QqConversationMergeHelp" style="flex-basis:100%">开启对话合并和此项后，QQ 普通群聊等 3 秒，私聊或点名等 5 秒，长句等 6 秒，先发图片等 7 秒。同一人续发会延长等待，从首条起最多 12 秒。下方常规时间仍用于其他平台，关闭此项后也用于 QQ。</span>
           <label style="display:inline-flex;align-items:center;gap:4px;margin:0">群聊等待(秒)
             <input type="number" id="v2MessageMergeWaitSec" min="0.5" max="30" step="0.5" value="2" style="width:64px" aria-label="群聊对话合并等待秒数">
           </label>
@@ -1043,7 +1048,7 @@
             </div>
             <div class="row">
               <label class="u-flex-1">首条发出即返回（后台保序发尾句/表情，省 4~12s 回合占用）</label><input class="u-w-auto" type="checkbox" id="v2FastReturnAfterFirst" checked>
-              <label class="u-flex-1">私聊防抢话等待（秒，&gt;1s 时优先防抢话，不受群聊合并封顶）</label><input class="u-w-80" type="number" id="v2PrivateMergeWaitSec" min="0.2" max="30" step="0.1">
+              <label class="u-flex-1">常规私聊防抢话等待（秒，开启 QQ 连发保护时另按该策略等待）</label><input class="u-w-80" type="number" id="v2PrivateMergeWaitSec" min="0.2" max="30" step="0.1">
             </div>
             <div class="row">
               <label class="u-flex-1">条间间隔（毫秒）</label>

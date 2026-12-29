@@ -7,6 +7,7 @@
  */
 
 import { looksLikeUnfinished } from './v2-wait.js';
+import { parsePlatformKey } from './platform-key.js';
 
 export const DEFAULT_MESSAGE_MERGE_WAIT_MS = 2000;
 export const DEFAULT_MESSAGE_MERGE_MAX_WAIT_MS = 10000;
@@ -19,6 +20,45 @@ const SHORT_CLOSED_QUESTION_RE = /^(?:你(?:叫什么名字?|是谁|多大了|�
 const COMPLETE_SHORT_CHAT_RE = /^(?:今天过得怎么样|最近怎么样|吃饭了吗|吃了啥|干嘛呢|在忙啥|好久不见|谢谢|谢啦|好的|收到|明白|可以|没问题|太棒了|真不错)[？?！!。～~呀啊嘛呢]*$/iu;
 const TRANSITION_LEADIN_RE = /(?:我跟你说个事|跟你讲个事|问你个事|问你个问题|给你看个东西|听我说|跟你说一下|有件事|说个事|等会发你|你看这个|先别走)[，,。！!~～]*$/u;
 const ELLIPSIS_OR_TRAIL_RE = /(?:\.{2,}|。{2,}|…+)$/u;
+
+// Opt in explicitly. Bare keys cannot distinguish QQ from a WeChat account
+// with the same numeric id. Existing tuning remains intact when switched off.
+export const QQ_CONVERSATION_MAX_MS = 12_000;
+export function qqConversationMergeEnabled(wake, key) {
+  if (wake?.qqConversationMerge !== true || wake.messageMergeEnabled === false) return false;
+  const session = parsePlatformKey(key);
+  return session?.platform === 'qq' && session.key === key;
+}
+
+export function qqConversationWaitMs({ key, reason, message, imageFirst = true }) {
+  // QQ intake has already extracted the sender's own text segments without
+  // rendered nicknames, attachment placeholders or the quoted message.
+  const typed = message?.mergeBody ?? message?.videoRequestText;
+  const body = String(typed ?? message?.plain ?? message?.text ?? '').trim();
+  if (/^[/.。][\p{L}\p{N}_-]/u.test(body)) return 0;
+  const picture = message?.media?.some(m => m?.kind === 'image' && String(m.subType) !== '1' && !/^[1-9]\d*$/.test(m.emojiId));
+  if (imageFirst && picture && !body.replace(/\[图片\]|^@\S+?(?=\s|\[图片\])|\s/gu, '')) return 7000;
+  const tail = String(typed ?? message?.tail ?? body).trim();
+  if ((typed == null && Number(message?.fullChars) >= 30) || [...body].length >= 30 || looksLikeUnfinished(tail)
+    || ELLIPSIS_OR_TRAIL_RE.test(tail) || TRANSITION_LEADIN_RE.test(tail)) return 6000;
+  return key.startsWith('qq:private:') || DIRECT_CALLOUT_WAKE_REASON_RE.test(reason)
+    || message?.atSelf || message?.quoteTargetIsSelf ? 5000 : 3000;
+}
+
+// Use the live intake time for both deadlines. A replay may have spent most of
+// the quiet period in the previous turn. Only the same sender can extend it.
+export function planQqConversationMerge({ key, st, reason, message, sender, replay, now }) {
+  const pending = !!st.pendingWakeTimer;
+  if (pending && (!st.pendingWakeFirstAt || st.pendingWakeImmediateDeadlineAt
+    || !sender || st.pendingDirectSender !== sender)) return null;
+  const liveTime = t => Number.isSafeInteger(t) && t > 0 && t <= now ? t : 0;
+  const lastAt = liveTime(message?.receivedAt) || (replay && liveTime(message?.time)) || now;
+  const firstAt = pending ? st.pendingWakeFirstAt : Math.min(liveTime(replay?.queuedAt) || lastAt, lastAt);
+  const wait = qqConversationWaitMs({ key, reason, message, imageFirst: !pending && (!replay || replay.seq === message?.seq) });
+  const previous = pending ? Number(st.pendingWakeDeadlineAt) || 0 : 0;
+  const deadline = Math.min(firstAt + QQ_CONVERSATION_MAX_MS, Math.max(previous, lastAt + wait));
+  return { firstAt, delayMs: wait ? Math.max(0, deadline - now) : 0 };
+}
 
 /**
  * Perf 08: 在线学习每个用户连续发消息的时间间隔 EMA（轻量 LRU，上限 512 人），

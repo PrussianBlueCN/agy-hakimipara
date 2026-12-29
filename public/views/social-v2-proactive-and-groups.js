@@ -853,6 +853,24 @@ for (const id of ['v2RepeatChainThreshold', 'v2RepeatChainMaxChars', 'v2RepeatCh
     }
   });
 }
+// 单独更新 QQ 策略，保留其他平台和用户原来的等待设置。
+document.getElementById('v2QqConversationMerge')?.addEventListener('change', async ev => {
+  if (typeof window !== 'undefined' && window.__v2HydratingForm) return;
+  const box = ev.currentTarget;
+  const enabled = box.checked;
+  box.disabled = true;
+  try {
+    const r = await api('/api/socialV2/config', 'POST', { wake: { qqConversationMerge: enabled }, activePreset: '' });
+    if (!r?.ok) throw new Error(r?.error || '未知错误');
+    markV2ManualPresetState();
+    showConsoleToast(enabled ? '已启用 QQ 连发保护，需同时开启对话合并' : 'QQ 已恢复常规等待设置');
+  } catch (err) {
+    box.checked = !enabled;
+    showConsoleToast('QQ 连发保护保存失败，' + (err?.message ?? err));
+  } finally {
+    box.disabled = false;
+  }
+});
 // 对话合并等待期、独立私聊防抢话等待期与最长等待秒数：边界修正后单独即时保存，卡片框与高级设置框双向联动。
 for (const id of ['v2MessageMergeWaitSec', 'v2PrivateMergeWaitCardSec', 'v2PrivateMergeWaitSec', 'v2MessageMergeMaxWaitSec']) {
   document.getElementById(id)?.addEventListener('change', async (ev) => {

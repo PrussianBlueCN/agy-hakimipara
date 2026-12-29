@@ -513,6 +513,9 @@ export function createSocialV2WakeAndWaitRoutes(ctx) {
       if (isPlainObj(merged.fastPath)) {
         merged.fastPath.cancelOnTextCorrection = merged.fastPath.cancelOnTextCorrection === true;
       }
+      if (isPlainObj(merged.wake) && merged.wake.qqConversationMerge !== undefined) {
+        merged.wake.qqConversationMerge = merged.wake.qqConversationMerge === true;
+      }
       if (body.forceSyncSessions === 'all') {
         merged.wake = { ...(isPlainObj(current.wake) ? current.wake : {}), ...(isPlainObj(merged.wake) ? merged.wake : {}) };
         merged.wake.sessionWakeOverrides = stripCustomTuningFromSessionWakeOverrides(

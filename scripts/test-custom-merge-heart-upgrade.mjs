@@ -84,7 +84,9 @@ function fixture(t, { sqlEnabled = true, jsonEnabled = true, source = 'both', ol
       customField: { version: 1, flags: ['保留旧版扩展'] },
     }, null, 2));
     insert.run(group, JSON.stringify({ ...base, evidence: { 音乐: [yesterday, today] } }));
-    insert.run(paused, JSON.stringify({ ...base, enabled: false, evidence: { 水族: [yesterday, today] } }));
+    // 散步在部分日期会自然联想到水族，不能用这个词判定群档案泄漏。
+    // 阅读不在本例私聊或活动群兴趣的联想路径上。
+    insert.run(paused, JSON.stringify({ ...base, enabled: false, evidence: { 阅读: [yesterday, today] } }));
     if (damage === 'alias') {
       insert.run('private:' + owner, JSON.stringify({ ...base, evidence: { 阅读: [earlier, today] } }));
     }
@@ -179,13 +181,14 @@ test('统一升级保留两套旧档和八张独立记忆表，群档案只显�
     assert.ok(state.blocked.includes('绘画'));
     assert.ok(state.interests.includes('摄影'));
     assert.ok(state.interests.includes('散步'));
-    assert.doesNotMatch(JSON.stringify(state), /音乐|水族/);
+    assert.doesNotMatch(JSON.stringify(state), /音乐|阅读/);
+    assert.equal(original.evidence.水族, undefined, '联想不能写成用户的兴趣证据');
     const local = view(g, true);
     assert.deepEqual(local.interests, ['音乐']);
     for (const name of ['diary', 'dreams', 'wishes']) assert.deepEqual(local[name] ?? [], []);
-    assert.doesNotMatch(JSON.stringify(local), /纸灯|摄影|散步|早安招呼|星空|美食|水族|旧成长记录/);
+    assert.doesNotMatch(JSON.stringify(local), /纸灯|摄影|散步|早安招呼|星空|美食|阅读|水族|旧成长记录/);
     assert.equal(g.snapshot(paused, now).enabled, false);
-    assert.deepEqual(g.snapshot(paused, now).interests, ['水族']);
+    assert.deepEqual(g.snapshot(paused, now).interests, ['阅读']);
     f.checkUnchanged();
     f.intact();
     if (!pass) g = f.open();

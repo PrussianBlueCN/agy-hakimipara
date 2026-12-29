@@ -4,6 +4,7 @@ import { isExternalChatBackendMode } from '../external-chat-backend.js';
 import { canBudgetHistory, classifyTurnComplexity } from './simple-question-budget.js';
 import { selectWakeWindow, waitForWakeInputs } from './send-chain-utils.js';
 import { watchWakeMessages } from './message-intake.js';
+import { qqDraftNotice, qqInputWindow } from './qq-inflight-merge.js';
 import { attachReplyTicket } from './reply-ticket.js';
 import { attachQqVideoTurn, resolveQqVideoTurn } from './qq-video-turn.js';
 import { attachRoleDiaryTurn, resolveRoleDiarySpeaker } from './role-diary-turn.js';
@@ -861,6 +862,7 @@ export function createSendChainAndPromptQueue(deps) {
     let wakeToken;
     let recallSignal;
     let wakeSnapshot;
+    let draftWindow;
     let roleBondSpeakerId, diaryTriggerSeq, qqVideoTurn;
     const sessionReadyAt = Date.now();
     let wakeTiming;
@@ -1033,7 +1035,7 @@ export function createSendChainAndPromptQueue(deps) {
       let deltaAnchorRecent = 2;
       const only = wakeState.unread?.length === 1 ? wakeState.unread[0] : null;
       const fast = cfg.socialV2?.fastPath;
-      const privateBudget = fast?.enabled !== false && !providerActive && !opts.retry && !opts.lookupContinuation && !opts.media?.length
+      let privateBudget = fast?.enabled !== false && !providerActive && !opts.retry && !opts.lookupContinuation && !opts.media?.length
         && opts.wakeReason === 'private' && isPrivateSessionKey(key)
         && only && !only.isSelf && !only.recalled && !only.replyToMessageId && !only.replyTo && !only.hasForward && !only.forwardIds?.length
         && !only.hasMedia && !only.media?.length && only.plain && only.plain === only.text && (!only.tail || only.tail === only.text)
@@ -1041,60 +1043,79 @@ export function createSendChainAndPromptQueue(deps) {
       if (privateBudget && useDeltaSeenFilter && fast?.dynamicPromptBudget === true && fast.simpleQuestionCompact !== false) {
         deltaAnchorRecent = Math.min(deltaAnchorRecent, privateBudget.maxRecentMessages);
       }
-      wakeSnapshot = buildWakeSnapshotV2(
-        key,
-        {
-          snapshotLimit,
-          wakeReason: opts.wakeReason,
-          ...(effectiveWakeTriggerSeq > 0 ? { triggerSeq: effectiveWakeTriggerSeq } : {}),
-          minRecentAfterSeq: dietEligible ? Number(dietCursor.lastDeliveredSeq) || 0 : 0,
-          ...(useDeltaSeenFilter ? { deltaSeenSeqs: wakeState.modelSeenSeqs, deltaAnchorRecent } : {}),
-        },
-      );
-      const { rows: visionRows, timing } = selectWakeWindow(
-        wakeState.unread, wakeSnapshot, opts, isPrivateSessionKey(key), isAgyBackend);
-      wakeTiming = timing;
-      const wantRecallAsync = Boolean(
-        !providerActive
-        && cfg.semanticAux?.enabled
-        && cfg.semanticAux?.embeddingEnabled
-        && cfg.socialV2?.memoryV2?.enabled !== false
-        && typeof sqliteMemory?.recallAsync === 'function',
-      );
-      const wakeContextQuery = ((wantRecallAsync || wakeSnapshot) && typeof extractContextQueryV2 === 'function')
-        ? extractContextQueryV2(wakeState)
-        : '';
-      slangContextQuery = wakeContextQuery || (typeof extractContextQueryV2 === 'function' ? extractContextQueryV2(wakeState) : '');
-      recallSignal = watchWakeMessages(visionRows);
-      const plan = inputPlan(key, wakeState, wakeContextQuery, opts.wakeReason, visionRows);
-      const deferVision = !wakeSnapshot || plan.deferVision;
-      const reuse = early && early.access === plan.access && early.st === wakeState && early.seq === wakeState.lastUnreadSeq
-        && early.token === wakeToken && early.query === wakeContextQuery;
-      const recallTask = wantRecallAsync
-        ? (reuse && early.facts ? early.facts : recallWakeFacts(key, wakeState, plan))
-        : null;
-      const preCacheTask = (!deferVision && wakeSnapshot && typeof preCacheWakeSnapshotImages === 'function')
-        ? (reuse && early.images && early.messages?.length === wakeSnapshot.messages.length
-            && early.messages.every((msg, i) => msg.seq === wakeSnapshot.messages[i].seq && msg.messageId === wakeSnapshot.messages[i].messageId)
-          ? early.images
-          : cacheWakeImages(key, wakeSnapshot, plan))
-        : null;
-      const [facts, rawPreCachedImages] = await waitForWakeInputs(recallTask, preCacheTask, recallSignal);
-      if (recallSignal?.aborted || wakeState !== getSocialV2State(key) || wakeState.agentToken !== wakeToken) {
+      const rebuild = () => buildWakeSnapshotV2(key, {
+        snapshotLimit,
+        wakeReason: opts.wakeReason,
+        ...(effectiveWakeTriggerSeq > 0 ? { triggerSeq: effectiveWakeTriggerSeq } : {}),
+        minRecentAfterSeq: dietEligible ? Number(dietCursor.lastDeliveredSeq) || 0 : 0,
+        ...(useDeltaSeenFilter ? { deltaSeenSeqs: wakeState.modelSeenSeqs, deltaAnchorRecent } : {}),
+      });
+      const prepareInputs = async (wakeSnapshot) => {
+        const draftWindow = !providerActive && qqInputWindow({
+          key, sessionId, st: wakeState, cfg, opts, snapshot: wakeSnapshot, rebuild,
+        });
+        const { rows: visionRows, timing: wakeTiming } = selectWakeWindow(
+          wakeState.unread, wakeSnapshot, opts, isPrivateSessionKey(key), isAgyBackend);
+        const wantRecallAsync = Boolean(
+          !providerActive
+          && cfg.semanticAux?.enabled
+          && cfg.semanticAux?.embeddingEnabled
+          && cfg.socialV2?.memoryV2?.enabled !== false
+          && typeof sqliteMemory?.recallAsync === 'function',
+        );
+        const wakeContextQuery = ((wantRecallAsync || wakeSnapshot) && typeof extractContextQueryV2 === 'function')
+          ? extractContextQueryV2(wakeState)
+          : '';
+        const slangContextQuery = wakeContextQuery || (typeof extractContextQueryV2 === 'function' ? extractContextQueryV2(wakeState) : '');
+        const recallSignal = watchWakeMessages(visionRows);
+        const plan = inputPlan(key, wakeState, wakeContextQuery, opts.wakeReason, visionRows);
+        const deferVision = !wakeSnapshot || plan.deferVision;
+        const reuse = early && early.access === plan.access && early.st === wakeState && early.seq === wakeState.lastUnreadSeq
+          && early.token === wakeToken && early.query === wakeContextQuery;
+        const recallTask = wantRecallAsync
+          ? (reuse && early.facts ? early.facts : recallWakeFacts(key, wakeState, plan))
+          : null;
+        const preCacheTask = (!deferVision && wakeSnapshot && typeof preCacheWakeSnapshotImages === 'function')
+          ? (reuse && early.images && early.messages?.length === wakeSnapshot.messages.length
+              && early.messages.every((msg, i) => msg.seq === wakeSnapshot.messages[i].seq && msg.messageId === wakeSnapshot.messages[i].messageId)
+            ? early.images
+            : cacheWakeImages(key, wakeSnapshot, plan))
+          : null;
+        const [facts, rawPreCachedImages] = await waitForWakeInputs(recallTask, preCacheTask, recallSignal);
+        if (wakeTiming) Object.assign(wakeTiming, {
+          sessionStartAt, sessionReadyAt, inputsStartedAt: plan.start, inputsReadyAt: Date.now(),
+          vectorHits: recallTask?.info.vectorHits, vectorReads: recallTask?.info.vectorReads,
+          recallMs: recallTask?.info.ms, imageMs: preCacheTask?.info.ms,
+          recallDeadline: !!recallTask?.info.expired, imageDeadline: !!preCacheTask?.info.expired,
+          embedCacheHit: !!recallTask?.info.cached, embedJoined: !!recallTask?.info.joined,
+          embedSkipped: !!recallTask?.info.skipped,
+          prewarmReused: !!(reuse && ((recallTask && recallTask === early.facts) || (preCacheTask && preCacheTask === early.images))),
+        });
+        return { wakeSnapshot, draftWindow, wakeTiming, visionRows, slangContextQuery, recallSignal,
+          facts: recallTask ? facts : null, access: plan.access,
+          preCachedImages: Array.isArray(rawPreCachedImages) ? rawPreCachedImages : [] };
+      };
+      let prepared = await prepareInputs(rebuild());
+      const currentInputs = () => !prepared.recallSignal?.aborted && wakeState === getSocialV2State(key)
+        && wakeState.agentToken === wakeToken;
+      // Bind fresh recall signals, facts and images at most once before submission.
+      // If just the supplement is recalled, retain the original, still-valid input.
+      const joined = prepared.draftWindow && currentInputs() && prepared.draftWindow.refresh();
+      if (joined) {
+        const fresh = await prepareInputs(joined);
+        if (!fresh.recallSignal?.aborted) {
+          privateBudget = null;
+          prepared = fresh;
+          log('[reserved2] QQ 预处理期间收到同人补充，已合并到本轮快照');
+        }
+      }
+      if (!currentInputs()) {
         if (providerActive && !opts.isProviderContinuation) ownerContext?.clearActiveTurn?.(key);
         return skipWake();
       }
-      const precomputedFacts = recallTask && plan.access === accessKey(wakeAccess(key)) ? facts : null;
-      if (wakeTiming) Object.assign(wakeTiming, {
-        sessionStartAt, sessionReadyAt, inputsStartedAt: plan.start, inputsReadyAt: Date.now(),
-        vectorHits: recallTask?.info.vectorHits, vectorReads: recallTask?.info.vectorReads,
-        recallMs: recallTask?.info.ms, imageMs: preCacheTask?.info.ms,
-        recallDeadline: !!recallTask?.info.expired, imageDeadline: !!preCacheTask?.info.expired,
-        embedCacheHit: !!recallTask?.info.cached, embedJoined: !!recallTask?.info.joined,
-        embedSkipped: !!recallTask?.info.skipped,
-        prewarmReused: !!(reuse && ((recallTask && recallTask === early.facts) || (preCacheTask && preCacheTask === early.images))),
-      });
-      const preCachedImages = Array.isArray(rawPreCachedImages) ? rawPreCachedImages : [];
+      ({ wakeSnapshot, draftWindow, wakeTiming, slangContextQuery, recallSignal } = prepared);
+      const { visionRows, preCachedImages } = prepared;
+      const precomputedFacts = prepared.access === accessKey(wakeAccess(key)) ? prepared.facts : null;
       // 仅对本轮完整且已说完的文字快照提供具体水位。特殊唤醒、媒体与缺页仍按原协议处理。
       const lastMessage = wakeSnapshot?.messages?.at(-1);
       const selfImageRequested = cfg.socialV2?.tools?.sendSelfImage !== false
@@ -1157,6 +1178,7 @@ export function createSendChainAndPromptQueue(deps) {
         if (hasFoldedInSnapshot && cfg.socialV2?.tools?.getMessageDetail !== false) {
           snapBlock += '\n提示：快照中含 folded:true 的长消息已自动折叠预览；若需看完整原文再回应，请调用 qq_get_message_detail(key, messageId) 读取全文。';
         }
+        snapBlock += qqDraftNotice(visionRows);
         auditSections.snapshot = snapBlock;
       }
       // Use only the displayed unread slice. A later arrival belongs to the next turn.
@@ -1347,6 +1369,7 @@ export function createSendChainAndPromptQueue(deps) {
       && finalPromptWithSlang.endsWith(auditSections.snapshot));
     if (snapshotIntactInPrompt && !opts.silent && !opts.lookupContinuation && wakeState.agentToken === wakeToken) {
       attachQqVideoTurn(wakeTiming, qqVideoTurn, sessionId);
+      if (draftWindow && !qqVideoTurn?.send && !qqVideoTurn?.watch) draftWindow.attach(wakeTiming, recallSignal);
     }
     if (opts.qqPokeTurn && wakeTiming && !opts.silent && !opts.lookupContinuation) {
       wakeTiming[QQ_POKE_TURN] = opts.qqPokeTurn;

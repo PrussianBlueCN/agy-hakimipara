@@ -157,10 +157,298 @@ test('Timeout, refused job, wrong ID and unexpected media do not start another g
 test('Missing download retries only the original asset, never generation', async t => {
   const { run, file } = await fixture(t);
   await fs.writeFile(file, image, 'base64');
-  const { result, names, calls } = await run({ flow_generate: () => done, flow_download: () => ({ file }) });
+  const { result, names, calls } = await run({ flow_generate: () => done, flow_download: () => ({ file, asset_id:done.created[0] }) });
   assert.deepEqual(names, ['flow_status', 'flow_status', 'flow_generate', 'flow_download']);
   assert.deepEqual(calls.at(-1).args, { match: 'asset-1' });
   assert.deepEqual(result, { ok: true, image, ...metadata });
+});
+
+test('Recheck transient gaps and read timeouts by the same job ID, without resubmitting or adopting other jobs', async t => {
+  const {run,file} = await fixture(t);
+  await fs.writeFile(file,image,'base64');
+  const observed = [];
+  const responses = [
+    { pending:true, jobs:[{...done,id:'other123',created:['unrelated']}] },
+    Error('flow_timeout'),
+    { jobs:[done] },
+  ];
+  const {result,names} = await run({
+    flow_generate:()=>({id,status:'queued'}),
+    flow_wait:args=>{
+      observed.push(args.id);
+      const reply = responses.shift();
+      if (reply instanceof Error) throw reply;
+      return reply;
+    },
+    flow_download:args=>{
+      assert.deepEqual(args,{match:done.created[0]});
+      return {file,asset_id:done.created[0]};
+    },
+  });
+  assert.deepEqual(result,{ok:true,image,...metadata});
+  assert.deepEqual(observed,[id,id,id]);
+  assert.equal(names.filter(name=>name==='flow_generate').length,1);
+  assert.equal(names.filter(name=>name==='flow_download').length,1);
+});
+
+test('A missing result stays unknown within bounded polls, deadline and connection',async t=>{
+  const {run} = await fixture(t);
+  let time=0;
+  t.mock.method(Date,'now',()=>time);
+  for (const cause of ['gap','time','disconnect','duplicate','wrong_project','wrong_model','unexpected']) {
+    let connected=true;
+    const {result,names} = await run({
+      flow_generate:()=>({id,status:'running'}),
+      flow_wait:()=>{
+        if (cause==='time') time+=109000;
+        if (cause==='disconnect') connected=false;
+        if (cause==='duplicate') return {pending:true,jobs:[done,done]};
+        if (cause==='wrong_project') return {jobs:[{...done,project_id:'unrelated'}]};
+        if (cause==='wrong_model') return {jobs:[{...done,model:'unrelated'}]};
+        if (cause==='unexpected') return {pending:false,jobs:[]};
+        return {pending:true,jobs:[]};
+      },
+    },request,()=>connected);
+    assert.deepEqual(result,{ok:false,code:'outcome_unknown'},cause);
+    assert.equal(names.filter(name=>name==='flow_wait').length,cause==='gap'?3:1,cause);
+    assert.ok(!names.includes('flow_download'));
+  }
+});
+
+test('Flow trace identifies each failure stage without logging raw errors, prompts, filenames or asset names',async t=>{
+  const {run} = await fixture(t);
+  const output=[];
+  for (const method of ['log','warn','error']) t.mock.method(console,method,(...args)=>output.push(args.join(' ')));
+  const logCanary = 'private-marker';
+  const draw = hooks=>run(hooks,{...request,prompt:logCanary,references:[{data:image,note:logCanary}]});
+  for (const [stage,hooks] of [
+    ['generation',{flow_generate:()=>{throw Error('flow_timeout '+logCanary);}}],
+    ['wait',{flow_generate:()=>({id,status:'queued'}),flow_wait:()=>{throw Error('HTTP 403 '+logCanary);}}],
+    ['job',{flow_generate:()=>({...done,status:'failed',created:[],error:logCanary})}],
+    ['download',{flow_generate:()=>({...done,created:[logCanary]}),flow_download:()=>{throw Error('HTTP 429 '+logCanary);}}],
+    ['file',{flow_generate:()=>({...done,files:['/outside/'+logCanary]})}],
+  ]) {
+    output.length=0;
+    const {result}=await draw(hooks);
+    assert.deepEqual(result,{ok:false,code:'outcome_unknown'});
+    const trace = output.join('\n');
+    assert.ok(trace.includes('stage='+stage) && trace.includes('outcome_unknown'),stage);
+    assert.ok(!trace.includes(logCanary) && !trace.includes('/outside/'));
+    assert.match(trace,/elapsed_ms=\d+/);
+    if (stage!=='generation') assert.ok(trace.includes('job='+id));
+  }
+});
+
+test('Only an explicit generation refusal can report a quota failure with no image', async t => {
+  const { run } = await fixture(t);
+  const refusal = 'request_refused: project limit (http 429)';
+  const quota = { ok: false, code: 'flow_unavailable', reason: 'quota' };
+  for (const error of [refusal, 'request_refused: limit (api_error RESOURCE_EXHAUSTED)',
+    'request_refused: limit (rpc_status 8)', 'request_refused: credit_quota_exceeded',
+    'Failed to find an enabled Create or Generate button in the Flow UI: credit_quota_exceeded']) {
+    const failed = { id, status: 'failed', error, created: [], files: [] };
+    assert.deepEqual((await run({ flow_generate: () => failed })).result, quota);
+    assert.deepEqual((await run({
+      flow_generate: () => ({ id, status:'queued' }),
+      flow_wait: () => ({ jobs:[failed] }),
+    })).result, quota);
+    assert.deepEqual((await run({ flow_generate: () => { throw Error(error); } })).result, quota);
+  }
+  for (const error of ['HTTP 429', 'credit_quota_exceeded', 'quota exceeded', 'RPC status 8',
+    'request_refused: limit (http 429)\nflow_timeout', 'request_refused: network error',
+    'request_refused: download limit (http 429)']) {
+    const { result } = await run({ flow_generate: () => ({ id, status: 'failed', error }) });
+    assert.deepEqual(result,{ ok:false, code:'outcome_unknown' });
+  }
+});
+
+test('An early 10s terminal response is classified immediately for both default and reference requests', async t => {
+  const {run}=await fixture(t);
+  const lines=[];
+  const hidden='hidden-reference-or-error';
+  let clock=0;
+  t.mock.method(Date,'now',()=>clock);
+  t.mock.method(console,'log',(...parts)=>lines.push(parts.join(' ')));
+  const failed=error=>({jobs:[{id,status:'failed',error}]});
+  const withRefs={...request,model:'nb3',resolution:'2K',aspect:'3:4',
+    references:[{data:image,label:hidden}],prompt:hidden};
+  for (const input of [request,withRefs]) {
+    for (const [reply,reason,code='outcome_unknown'] of [
+      [failed(null),'missing_error'],
+      [failed(hidden),'unclassified_error'],
+      [failed({status:403,message:hidden}),'access_signal'],
+      [failed('HTTP 429 '+hidden),'rate_signal'],
+      [failed('flow_protocol_error'),'protocol_error'],
+      [failed({reason:'PROHIBITED_CONTENT'}),'refusal','moderation_blocked'],
+      [failed('unusual activity'),'refusal','account_flagged'],
+      [{jobs:[{id,status:'failed',created:['asset-1'],error:'request_refused: limit (http 429)'}]},'rate_signal'],
+      [{jobs:[],pending:false},'missing_job'],
+    ]) {
+      lines.length=0;
+      const {result,names}=await run({
+        flow_generate:()=>{clock+=14500;return {id,status:'queued'};},
+        flow_wait:()=>{clock+=10000;return reply;},
+      },input);
+      assert.deepEqual(result,{ok:false,code});
+      assert.deepEqual(names,['flow_status','flow_status','flow_generate','flow_wait']);
+      const final=lines.at(-1);
+      assert.ok(final.includes('outcome='+code) && final.includes('reason='+reason),final);
+      assert.ok(final.includes('elapsed_ms=24500 since_queue_ms=10000'));
+      assert.ok(final.includes(input===request?'model=nb2.1 resolution=1K aspect=16:9 refs=0':
+        'model=nb3 resolution=2K aspect=3:4 refs=1'));
+      assert.ok(lines.some(s=>s.includes('stage=wait') && s.includes('stage_ms=10000')));
+      assert.ok(!lines.join('\n').includes(hidden));
+    }
+  }
+});
+
+test('Flow 2.22 download recovery verifies the nested record before accepting a fuzzy match',async t=>{
+  const {run,file}=await fixture(t);
+  const output=[];
+  t.mock.method(console,'log',(...parts)=>output.push(parts.join(' ')));
+  const generate=()=>({...done,progress:'completed with download error(s): private-error-message'});
+  const resource_uri='flow://downloads/asset-1';
+  const record={asset_id:done.created[0],project_id:project,file_path:file,kind:'image',
+    prompt:'private-record-prompt',source_url:'https://example.invalid/private-source-url',
+    size_bytes:Buffer.from(image,'base64').length,resource_uri};
+  const reply={file,resource_uri,record};
+  await fs.writeFile(file,image,'base64');
+  for (const bad of [{job_id:'different'}, {project_id:'elsewhere'}, {id:'wrong-asset'},
+    {asset_id:'unrelated'}, {asset:'unrelated'}, {asset:{id:'wrong'}}, {match:'latest'}, {ok:false},
+    {record:null}, {record:{}}, {record:undefined}, {resource_uri:'flow://downloads/other'},
+    ...[{asset_id:done.created[0]+'-other'}, {project_id:project+'-other'}, {file_path:file+'.other'},
+      {kind:'video'}, {size_bytes:record.size_bytes-1}, {size_bytes:0}, {resource_uri:'flow://downloads/other'}]
+      .map(fields=>({record:{...record,...fields}}))]) {
+    const {result,names}=await run({flow_generate:generate,flow_download:()=>({...reply,...bad})});
+    assert.equal(result.code,'outcome_unknown');
+    assert.equal(names.filter(n=>n==='flow_download').length,1);
+    assert.equal(await fs.readFile(file,'base64'),image);
+  }
+  for (const project_id of [project,null]) {
+    await fs.writeFile(file,image,'base64');
+    const {result,names}=await run({
+      flow_generate:generate,
+      flow_download:({match})=>{assert.equal(match,record.asset_id);return {...reply,record:{...record,project_id}};},
+    });
+    assert.deepEqual(result,{ok:true,image,...metadata});
+    assert.deepEqual(names,['flow_status','flow_status','flow_generate','flow_download']);
+  }
+  assert.ok(output.some(line=>line.includes('reason=download_error_confirmed')));
+  assert.ok(output.every(line=>!line.includes('private-') && !line.includes(resource_uri) && !line.includes(file)));
+});
+
+test('Output IDs embedded in unknown diagnostics or failed jobs never authorize a download',async t=>{
+  const {run}=await fixture(t);
+  const lines=[];
+  t.mock.method(console,'log',(...parts)=>lines.push(parts.join(' ')));
+  const error='outcome_unknown: Flow made the outputs private-asset-1, but the project list does not show them';
+  for (const flow_generate of [
+    ()=>({...done,status:'failed',error}),
+    ()=>({...done,error}),
+    ()=>{throw Error(error);},
+    ()=>{throw Error('outcome_unknown: The page did not answer while Flow ran the job private-browser-error');},
+    ()=>({...done,status:'failed',error:'outcome_unknown: Timed out waiting for Flow private-timeout-error'}),
+    ()=>({...done,status:'failed',error:'download_failed',progress:'completed with download error(s): private-text'}),
+  ]) {
+    const {result,names}=await run({flow_generate});
+    assert.equal(result.code,'outcome_unknown');
+    assert.deepEqual(names,['flow_status','flow_status','flow_generate']);
+  }
+  const trace=lines.join('\n');
+  assert.equal(lines.filter(line=>line.includes('reason=outputs_not_listed')).length,3);
+  assert.match(trace,/reason=page_unresponsive/);
+  assert.match(trace,/reason=job_wait_timeout/);
+  assert.doesNotMatch(trace,/private-|download_error_confirmed/);
+});
+
+test('A failed wait, an existing asset or an ambiguous job must not permit a fresh generation', async t => {
+  const { run } = await fixture(t);
+  const error = 'request_refused: user limit (http 429)';
+  const failed = { id, status:'failed', error };
+  const queued = () => ({ id, status:'queued' });
+  const denied = () => { throw Error(error); };
+  for (const handlers of [
+    { flow_generate:queued, flow_wait:denied },
+    { flow_generate:queued, flow_wait:() => ({ jobs:[failed,done] }) },
+    { flow_generate:() => done, flow_download:denied },
+    { flow_generate:() => { throw Object.assign(Error(error),{created:done.created}); } },
+    { flow_generate:() => ({ ...queued(), created:done.created }), flow_wait:() => ({ jobs:[failed] }) },
+    { flow_generate:() => ({ ...queued(), created:['asset-2'] }), flow_wait:() => ({ jobs:[done] }) },
+    ...[{ created:done.created }, { files:['present.png'] }, { status:'cancelled' }, { mode:'video' },
+      { model:'different' }, { created:'unknown' }, { status:'done' }].map(fields => ({
+      flow_generate:() => ({ ...failed, ...fields }),
+    })),
+  ]) {
+    const { result,names } = await run(handlers);
+    assert.deepEqual(result,{ ok:false, code:'outcome_unknown' });
+    assert.equal(names.includes('flow_download'),!!handlers.flow_download);
+  }
+});
+
+test('Account and safety refusals stop even when other signals suggest fallback or a download', async t => {
+  const { run } = await fixture(t);
+  for (const [warning,code] of [['unusual activity','account_flagged'],['safety filter','moderation_blocked'],
+    ['PUBLIC_ERROR_UNUSUAL_ACTIVITY','account_flagged'],['account_restricted','account_flagged'],
+    ['PUBLIC_ERROR_UNSAFE_PROMPT','moderation_blocked'],['PROHIBITED_CONTENT','moderation_blocked'],
+    ['generation_refused','generation_refused']]) {
+    const error = 'request_refused: ' + warning + ' (http 429)';
+    for (const handlers of [
+      { flow_generate:() => { throw Object.assign(Error('request_refused: limit (http 429)'), {code}); } },
+      { flow_status:() => ({ flow:{ ...ready, signed_in:false, error } }) },
+      { flow_generate:() => ({ ...done, error }) },
+      { flow_generate:() => ({ ...done, status:'failed', error }) },
+      { flow_generate:() => ({ id, status:'queued' }), flow_wait:() => { throw Error(error); } },
+    ]) {
+      const { result, names } = await run(handlers);
+      assert.deepEqual(result,{ok:false,code});
+      assert.ok(!names.includes('flow_download'));
+    }
+  }
+});
+
+test('Recover an absent or truncated local image only by its original asset ID', async t => {
+  const { run, file } = await fixture(t);
+  const recovered = path.join(path.dirname(file), 'recovered.png');
+  for (const length of [null,undefined,0,32]) {
+    if (Number.isInteger(length)) await fs.writeFile(file,Buffer.from(image,'base64').subarray(0,length));
+    await fs.writeFile(recovered,image,'base64');
+    const { result, names, calls } = await run({
+      flow_generate:() => ({ ...done, files:length === null ? null : [file] }),
+      flow_download:() => ({ file:recovered, asset_id:done.created[0] }),
+    });
+    assert.deepEqual(names,['flow_status','flow_status','flow_generate','flow_download']);
+    assert.deepEqual(calls.at(-1).args,{ match:done.created[0] });
+    assert.deepEqual(result,{ok:true,image,...metadata});
+  }
+});
+
+test('Never guess the asset, retry a download twice or start recovery after disconnect or deadline', async t => {
+  const { run, file } = await fixture(t);
+  let clock = 0;
+  t.mock.method(Date,'now',() => clock);
+  for (const fields of [{created:['']}, {created:[null]}, {created:['latest']}, {created:['../secret']},
+    {created:['asset-1','asset-2']}, {files:['a','b']}, {files:'malformed'}]) {
+    const { result,names } = await run({flow_generate:()=>({...done,...fields})});
+    assert.equal(result.code,'outcome_unknown');
+    assert.ok(!names.includes('flow_download'));
+  }
+  for (const lost of ['connection','time']) {
+    let connected=true;
+    const { result,names } = await run({flow_generate:()=>{
+      if (lost==='connection') connected=false;
+      else clock+=100000;
+      return done;
+    }}, request, () => connected);
+    assert.equal(result.code,'outcome_unknown');
+    assert.ok(!names.includes('flow_download'));
+  }
+  for (const retry of [{file}, {file,match:done.created[0]}, {file,asset_id:'another'}, {file,ok:false}]) {
+    await fs.writeFile(file,image,'base64');
+    const {result,names} = await run({flow_generate:()=>done,flow_download:()=>retry});
+    assert.equal(result.code,'outcome_unknown');
+    assert.equal(names.filter(n=>n==='flow_download').length,1);
+    assert.equal(await fs.readFile(file,'base64'),image);
+  }
 });
 
 test('The download reader rejects paths outside downloads, links, oversize and non-images without deleting them', async t => {

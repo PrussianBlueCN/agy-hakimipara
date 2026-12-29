@@ -521,6 +521,7 @@ export function createConfigAndTokenGuard({
           batchWindowMs: 2800,
           directBatchWindowMs: 500,
           messageMergeEnabled: true,
+          qqConversationMerge: false,
           messageMergeWaitMs: 2000,
           privateMessageMergeWaitMs: 600,
           messageMergeMaxWaitMs: 10000,
@@ -754,6 +755,7 @@ export function createConfigAndTokenGuard({
       batchWindowMs: 2800,
       directBatchWindowMs: 500,
       messageMergeEnabled: true,
+      qqConversationMerge: false,
       messageMergeWaitMs: 2000,
       privateMessageMergeWaitMs: 600,
       messageMergeMaxWaitMs: 10000,
@@ -828,6 +830,7 @@ export function createConfigAndTokenGuard({
     };
     const normMerge = normalizeMessageMergeConfig(cfg.socialV2.wake);
     cfg.socialV2.wake.messageMergeEnabled = normMerge.enabled;
+    cfg.socialV2.wake.qqConversationMerge = cfg.socialV2.wake.qqConversationMerge === true;
     cfg.socialV2.wake.messageMergeWaitMs = normMerge.waitMs;
     cfg.socialV2.wake.messageMergeMaxWaitMs = normMerge.maxWaitMs;
     if (rawFileWake && rawFileWake.privateMessageMergeWaitMs === undefined && rawFileWake.messageMergeWaitMs !== undefined) {

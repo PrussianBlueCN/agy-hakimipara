@@ -1102,6 +1102,7 @@ export function createSocialV2RouteHelpers(ctx) {
           restoredV2.send.stickerGapMs = 900;
         }
         if (isPlainObj(restoredV2.wake)) {
+          restoredV2.wake.qqConversationMerge = restoredV2.wake.qqConversationMerge === true;
           restoredV2.wake.sessionHintOverrides = liveSessionHints;
           restoredV2.wake.sessionWakeOverrides = liveSessionWakes;
         }

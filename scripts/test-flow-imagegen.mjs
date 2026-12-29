@@ -10,11 +10,10 @@ import { generateImageWithFlow } from '../src/flow-imagegen.js';
 
 import { image } from './flow-test-fixture.mjs';
 const png = Buffer.from(image, 'base64');
-const local = { skip: process.platform === 'win32' };
 
 async function bridge(t, respond) {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'flow-test-'));
-  const socketPath = path.join(tmp, 'mock.sock');
+  const socketPath = process.platform === 'win32' ? '\\\\.\\pipe\\' + path.basename(tmp) : path.join(tmp, 'mock.sock');
   const outputDir = path.join(tmp, 'out');
   const requests = [];
   const server = http.createServer(async (req, res) => {
@@ -31,12 +30,12 @@ async function bridge(t, respond) {
   server.listen(socketPath);
   await once(server, 'listening');
   return {
-    requests, outputDir,
+    requests, outputDir, socketPath,
     generate: options => generateImageWithFlow({ prompt: '湖面上的船', outputDir, socketPath, ...options }),
   };
 }
 
-test('Flow sends only the drawing fields and writes the returned single image privately', local, async t => {
+test('Flow sends only the drawing fields and writes the returned single image privately', async t => {
   const { generate, requests, outputDir } = await bridge(t, res => res.end(JSON.stringify({ ok: true, image })));
   const ref = { buffer: png, label: '船', note: '红色', filePath: '/private', token: 'secret' };
   const result = await generate({ shape: '16:9 landscape', referenceImages: [ref, ref, ref], token: 'secret' });
@@ -49,19 +48,19 @@ test('Flow sends only the drawing fields and writes the returned single image pr
   assert.equal(path.dirname(result.outputPath), outputDir);
   assert.equal(path.extname(result.outputPath), '.png');
   assert.deepEqual(await fs.readFile(result.outputPath), png);
-  assert.equal((await fs.stat(result.outputPath)).mode & 0o777, 0o600);
+  if (process.platform !== 'win32') assert.equal((await fs.stat(result.outputPath)).mode & 0o777, 0o600);
   await generate();
   assert.deepEqual(requests[1].body.references, []);
   assert.equal(requests[1].body.aspect, '1:1');
 });
 
-test('Flow permits fallback only for requests known not to be submitted', local, async t => {
-  const { generate, requests, outputDir } = await bridge(t, res => {
+test('Flow permits fallback only for requests known not to be submitted', async t => {
+  const { generate, requests, socketPath } = await bridge(t, res => {
     res.writeHead(503);
     res.end(JSON.stringify({ ok: false, code: 'flow_unavailable' }));
   });
   const down = { code: 'flow_unavailable' };
-  await assert.rejects(generate({ socketPath: path.join(outputDir, 'missing.sock') }), down);
+  await assert.rejects(generate({ socketPath: socketPath + '.missing' }), down);
   await assert.rejects(generate({ transparent: true }), down);
   await assert.rejects(generate({ timeoutMs: 0 }), down);
   await assert.rejects(generate({ referenceImages: [png,png,png,png] }), /3 张/);
@@ -72,7 +71,35 @@ test('Flow permits fallback only for requests known not to be submitted', local,
   assert.equal(requests.length, 1);
 });
 
-test('Flow refusals and ambiguous responses never retry, leak raw errors or trust returned paths', local, async t => {
+test('Only known quota refusals with no artifact permit a single secondary engine', async t => {
+  let status = 409;
+  let response;
+  const { generate, requests } = await bridge(t, res => {
+    res.writeHead(status);
+    res.end(JSON.stringify(response));
+  });
+  response = {ok:false, code:'flow_unavailable', reason:'quota'};
+  await assert.rejects(generate(), err => err.code === 'flow_unavailable' && err.reason === 'quota' &&
+    !err.retryable && /限流|额度/.test(err.message) && !err.message.includes('尚未提交'));
+  let secondary=0;
+  const draw = () => generateFlowFirst({}, () => generate(), null, async () => {
+    secondary++;
+    return { ok:true };
+  });
+  assert.equal((await draw()).fallbackUsed,true);
+  for (const fields of [{image}, {created:['asset-1']}, {file:'out.png'}, {files:['out.png']},
+    {reason:'unknown'}, {code:'settings_unavailable',image}, {error:'account_flagged'}]) {
+    response = {ok:false,code:'flow_unavailable',...fields};
+    await assert.rejects(draw(),{ code:'outcome_unknown', retryable:false });
+  }
+  status=429;
+  response = {ok:false,code:'flow_unavailable'};
+  await assert.rejects(draw(),{ code:'outcome_unknown' });
+  assert.equal(secondary,1);
+  assert.equal(requests.length,10);
+});
+
+test('Flow refusals and ambiguous responses never retry, leak raw errors or trust returned paths', async t => {
   let response;
   const { generate, requests, outputDir } = await bridge(t, res => res.end(JSON.stringify(response)));
   const cases = ['moderation_blocked', 'generation_refused', 'account_flagged', 'outcome_unknown'];
@@ -88,7 +115,7 @@ test('Flow refusals and ambiguous responses never retry, leak raw errors or trus
   await assert.rejects(fs.stat(outputDir), { code: 'ENOENT' });
 });
 
-test('Flow rejects malformed, oversized, interrupted and timed-out responses without resubmission', local, async t => {
+test('Flow rejects malformed, oversized, interrupted and timed-out responses without resubmission', async t => {
   const actions = [
     res => { res.writeHead(429); res.end('rate limit'); },
     res => { res.writeHead(200, { 'Content-Length': 40 * 1024 * 1024 }); res.flushHeaders(); },
@@ -102,10 +129,10 @@ test('Flow rejects malformed, oversized, interrupted and timed-out responses wit
   assert.equal(requests.length, 4);
 });
 
-test('Studio flow provider uses Google Flow for image edits', local, async t => {
-  const { outputDir, requests } = await bridge(t, res => res.end(JSON.stringify({ ok: true, image })));
+test('Studio flow provider uses Google Flow for image edits', async t => {
+  const { outputDir, requests, socketPath } = await bridge(t, res => res.end(JSON.stringify({ ok: true, image })));
   const result = await generateStudioImage({ provider: 'flow' }, {
-    outputDir, socketPath: path.join(path.dirname(outputDir), 'mock.sock'),
+    outputDir, socketPath,
     prompt: '红色纸船', referenceImages: [png], shape: '3:4 portrait',
   });
   assert.equal(result.engineLabel, 'Google Flow');

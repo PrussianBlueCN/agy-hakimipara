@@ -114,11 +114,19 @@ export async function generateImageWithFlow({
   if (payload?.ok === false) {
     if (payload.code === 'size_mismatch') throw flowError('size_mismatch', '成图尺寸与请求不符，已保留原图，未重复提交。');
     if (payload.code === 'invalid_preset') throw flowError('invalid_image_options', '不支持所选模型和分辨率组合。');
-    if (payload.code === 'settings_unavailable') throw unavailable('未能确认模型或分辨率，尚未提交');
     if (payload.code === 'moderation_blocked') throw moderationError('Google Flow');
-    if (payload.code === 'flow_unavailable') throw unavailable('服务暂不可用，尚未提交');
     if (payload.code === 'generation_refused') throw flowError('generation_refused', '拒绝生成图片，已停止，请勿重试。');
     if (payload.code === 'account_flagged') throw flowError('account_flagged', '账号需要人工检查，已停止，请勿重试。');
+    // A gateway 429, contradictory artifact or new error shape cannot authorize a second provider.
+    if ((status === 409 || status === 503) && Object.keys(payload).every(k => ['ok','code','reason'].includes(k))) {
+      if (payload.code === 'flow_unavailable' && payload.reason === 'quota') {
+        throw Object.assign(unavailable('明确返回限流或额度不足，未生成图片。'), { reason:'quota' });
+      }
+      if (payload.reason === undefined) {
+        if (payload.code === 'settings_unavailable') throw unavailable('未能确认模型或分辨率，尚未提交');
+        if (payload.code === 'flow_unavailable') throw unavailable('服务暂不可用，未生成图片。');
+      }
+    }
   }
   if (status !== 200 || payload?.ok !== true) throw unknown();
   const details = {};

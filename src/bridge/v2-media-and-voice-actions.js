@@ -1148,6 +1148,7 @@ export function createMediaAndVoiceActions(deps) {
         const genImgDelayMs = resolveTurnAwareMediaDelayMs(key, randInt(800, 1800));
         if (genImgDelayMs > 0) await sleep(genImgDelayMs);
         assertSendAllowed();
+        options.beforeImageSend?.();
         const data = await sendImageOnChain(delivery, key, action, params);
         sendResolve(data);
       } catch (error) {

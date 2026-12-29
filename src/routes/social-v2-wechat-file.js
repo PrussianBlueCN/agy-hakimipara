@@ -54,7 +54,7 @@ export function reserveImagegenGuardOrReject(ctx, canonicalKey, body, sendJson) 
   if (caller.source === 'invalid_request_message' || ambiguousGeneration) {
     const error = ambiguousGeneration
       ? '当前有多位成员请求生图，请分别提供对应指令的 requestMessageId。'
-      : '无法确认本次生图请求，请核对本会话的指令消息 ID，不要使用参考图或其他消息的 ID。';
+      : '无法确认本次生图请求，请核对本会话本轮的指令消息 ID。仅当本人明确要求改图并在同一条消息附图时，指令和参考图才能共用 ID。';
     const code = 'invalid_image_request_message';
     sendJson({ ok: false, code, error, retryable: false }, 400, { safeError: true });
     return { allowed: false, code, error, status: 400, reservation: null };

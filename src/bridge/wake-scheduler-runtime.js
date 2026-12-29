@@ -26,6 +26,9 @@ import {
   computeMessageMergeDelay,
   createUserCadenceLearner,
   normalizeMessageMergeConfig,
+  planQqConversationMerge,
+  qqConversationMergeEnabled,
+  qqConversationWaitMs,
   resolveExistingWakeUpdate,
   resolvePrivateFastMergeWaitMs,
   resolveSmartDirectMergeWaitMs,
@@ -43,9 +46,11 @@ import {
 import {
   WAKE_PRIORITY,
   wakePriorityV2,
+  wakePriorityV2 as conversationPriority,
   isDirectedWakeReason,
   recordCatchReplyParticipant,
   evaluateCatchReplyFollowup,
+  isQqFollowupReaction,
   isTimerWakeReason,
   resolvePendingClaimTurn,
   capturePokeTrigger,
@@ -582,6 +587,9 @@ export function createWakeSchedulerRuntime({
     : { observe: () => {}, getHint: () => ({ style: 'unknown' }) };
 
   function resolveEffectiveMergeWaitMsV2(key, mergeCfg, { reason = '', lastMessageText = '', directBatchMs = 500, cadence = null } = {}) {
+    if (qqConversationMergeEnabled(cfg.socialV2?.wake, key) && isConversationReason(reason)) {
+      return qqConversationWaitMs({ key, reason, message: latestIncomingV2(cadence) || { plain: lastMessageText } });
+    }
     const isPriv = typeof isPrivateSessionKey === 'function'
       ? isPrivateSessionKey(key)
       : /^(?:(?:qq|wechat):)?private:/i.test(String(key ?? ''));
@@ -684,9 +692,53 @@ export function createWakeSchedulerRuntime({
     return start > 0 ? Math.max(0, Date.now() - start) : 0;
   }
 
+  function isConversationReason(reason) {
+    return /^(?:private|atMention|nameMention|direct|question|speaker|keyword|anyMessage|probability|bootstrap)(?:[:@]|$)/.test(reason);
+  }
+
+  function scheduleQqConversation(key, st, reason, replay, supplemental = false) {
+    const latest = latestIncomingV2(st);
+    const trigger = replay ? st.unread?.find(m => m?.seq === replay.seq) : latest;
+    if (!trigger || trigger.isSelf || trigger.recalled) return false;
+    const sender = String(trigger.userId ?? (isPrivateSessionKey(key) ? parsePlatformKey(key).id : ''));
+    const message = replay && sender ? st.unread.findLast(m => m && !m.isSelf && !m.recalled
+      && m.seq >= trigger.seq && String(m.userId) === sender) ?? trigger : trigger;
+    const pending = !!st.pendingWakeTimer;
+    const current = pending ? st.pendingWakeReason : '';
+    const upgrade = !current || conversationPriority(reason) > conversationPriority(current);
+    const finalReason = upgrade ? reason : current;
+    const plan = planQqConversationMerge({ key, st, reason: finalReason, message, sender, replay, now: Date.now() });
+    if (!plan || (!pending && isConversationBusyV2(key, st))) {
+      // Preserve another sender's deadline and trigger. If this message isn't
+      // covered by that snapshot, the normal unread replay will pick it up.
+      if (!supplemental) queueBusyWakeV2(key, st, reason);
+      return false;
+    }
+    if (!pending) {
+      cancelReplyCheckV2(key);
+      if (st.sleepTimer) clearTimeout(st.sleepTimer);
+      st.sleepTimer = null;
+    }
+    if (upgrade || (!supplemental && reason === finalReason && isDirectedWakeReason(reason))) {
+      st.pendingWakeTriggerSeq = finalReason === 'bootstrap' ? 0 : Number(trigger.seq) || 0;
+    }
+    st.pendingWakeReason = finalReason;
+    st.pendingDirectSender = sender;
+    st.pendingWakeFirstAt = plan.firstAt;
+    st.pendingWakeImmediateDeadlineAt = plan.delayMs ? 0 : Date.now();
+    armPendingWakeTimerV2(key, st, plan.delayMs, finalReason);
+    triggerDebouncePrewarmV2(key);
+    log('[reserved2] ' + (pending ? '对话合并顺延 ' : '计划唤醒 ') + key
+      + '（' + finalReason + '，对话合并中），' + (plan.delayMs / 1000).toFixed(3) + 's 后发送');
+    return true;
+  }
+
   function extendPendingMessageMergeV2(key, st) {
     if (!st || !st.pendingWakeTimer || !st.pendingWakeFirstAt) return false;
     if (st.pendingWakeImmediateDeadlineAt > 0) return false;
+    if (qqConversationMergeEnabled(cfg.socialV2?.wake, key) && isConversationReason(st.pendingWakeReason)) {
+      return scheduleQqConversation(key, st, st.pendingWakeReason, null, true);
+    }
     const isPriv = typeof isPrivateSessionKey === 'function'
       ? isPrivateSessionKey(key)
       : /^(?:(?:qq|wechat):)?private:/i.test(String(key ?? ''));
@@ -763,6 +815,11 @@ export function createWakeSchedulerRuntime({
           catch (err) { log(`[reserved2] 合并群拍处理失败 ${key}: ${err?.message ?? err}`); }
         },
       });
+      return;
+    }
+    if (qqConversationMergeEnabled(cfg.socialV2?.wake, key) && isConversationReason(reason)
+      && (reason !== 'bootstrap' || latestIncomingV2(st)?.receivedAt > 0)) {
+      scheduleQqConversation(key, st, reason, replay);
       return;
     }
     const isPrivWake = typeof isPrivateSessionKey === 'function'
@@ -905,6 +962,7 @@ export function createWakeSchedulerRuntime({
     const hadFactCheckAuto = queued.some((item) => item?.reason === 'fact_check_auto');
     const relevantMsgs = [];
     const timerItems = [];
+    const qqMerge = qqConversationMergeEnabled(cfg.socialV2?.wake, key);
 
     for (const item of queued) {
       if (!item || typeof item !== 'object' || !item.reason) continue;
@@ -916,7 +974,10 @@ export function createWakeSchedulerRuntime({
         timerItems.push(item);
         continue;
       }
-      const stillRelevant = Array.isArray(st.unread) && st.unread.some((m) => m && Number(m.seq) >= Number(item.seq));
+      const stillRelevant = Array.isArray(st.unread) && st.unread.some(m => m
+        && (qqMerge && isConversationReason(item.reason)
+          ? !m.recalled && !m.isSelf && Number(m.seq) === Number(item.seq)
+          : Number(m.seq) >= Number(item.seq)));
       if (stillRelevant) {
         relevantMsgs.push(item);
       } else {
@@ -926,13 +987,26 @@ export function createWakeSchedulerRuntime({
 
     if (relevantMsgs.length > 0) {
       const lastCallout = relevantMsgs.findLast((item) => isCalloutV2(item.reason));
-      relevantMsgs.sort((a, b) => wakePriorityV2(b.reason) - wakePriorityV2(a.reason));
+      const priority = qqMerge ? conversationPriority : wakePriorityV2;
+      relevantMsgs.sort((a, b) => priority(b.reason) - priority(a.reason));
       const best = relevantMsgs[0];
       if (hadFactCheckAuto && best.reason !== 'fact_check_auto') {
         rollbackFactCheckAutoCooldown(key, 'fact_check_auto');
       }
       log(`[reserved2] ${key} 补发繁忙期间积压的最高优先唤醒：${best.reason}@seq${best.seq}（合并队列共 ${relevantMsgs.length} 项）`);
-      scheduleWakeV2(key, best.reason, lastCallout ?? best);
+      let replay = lastCallout ?? best;
+      if (qqMerge && isConversationReason(best.reason)) {
+        // A later @ can upgrade the reason, but not restart the 12 s clock.
+        replay = best;
+        const sender = st.unread?.find(m => m?.seq === best.seq)?.userId;
+        if (sender) {
+          const same = new Set(st.unread.filter(m => m && !m.isSelf && !m.recalled && m.userId === sender).map(m => m.seq));
+          const times = relevantMsgs.filter(p => same.has(p.seq) && isConversationReason(p.reason)
+            && Number.isSafeInteger(p.queuedAt) && p.queuedAt > 0 && p.queuedAt <= Date.now()).map(p => p.queuedAt);
+          if (times.length) replay = { ...best, queuedAt: Math.min(...times) };
+        }
+      }
+      scheduleWakeV2(key, best.reason, replay);
       return { reason: best.reason, action: best.reason === 'bootstrap' || best.reason === 'admin' ? 'timer' : 'replayed' };
     }
     if (hadFactCheckAuto) {
@@ -1285,6 +1359,8 @@ export function createWakeTriggerAndDigestHelpers({
       recordCatchReplyParticipant(st, speakerUid);
       return 'atMention';
     }
+    if (!explicitAtSelf && !quoteTargetIsSelf && qqConversationMergeEnabled(cfg.socialV2?.wake, key)
+      && isQqFollowupReaction(st, speakerUid, event, incoming)) return null;
     const scCfg = cfg.socialV2?.smartChime;
     const hasSmartChime = Boolean(scCfg && typeof scCfg === 'object' && !Array.isArray(scCfg));
     const nowMs = Date.now();

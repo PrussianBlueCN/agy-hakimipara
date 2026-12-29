@@ -423,6 +423,8 @@ async function loadV2Config(options = {}) {
     if (cnThinkEl) cnThinkEl.checked = w.chineseThinkingEnabled !== false;
     const mmEl = document.getElementById('v2MessageMergeEnabled');
     if (mmEl) mmEl.checked = w.messageMergeEnabled !== false;
+    const qqMergeEl = document.getElementById('v2QqConversationMerge');
+    if (qqMergeEl) qqMergeEl.checked = w.qqConversationMerge === true;
     const mmWaitEl = document.getElementById('v2MessageMergeWaitSec');
     if (mmWaitEl) mmWaitEl.value = String(Math.round(((Number(w.messageMergeWaitMs) || 2000) / 1000) * 10) / 10);
     const pmSecVal = String(Math.round(((Number.isFinite(Number(w.privateMessageMergeWaitMs)) ? Number(w.privateMessageMergeWaitMs) : 600) / 1000) * 10) / 10);
@@ -1062,6 +1064,7 @@ const V2_SELF_SAVING_CONTROL_IDS = new Set([
   'v2PreSleepWaitCardMin',
   'v2PreSleepWaitMin',
   'v2MessageMergeWaitSec',
+  'v2QqConversationMerge',
   'v2PrivateMergeWaitCardSec',
   'v2MessageMergeMaxWaitSec',
   'v2GroupWelcomeMode',
